@@ -1,9 +1,10 @@
+"""Узлы камер для симуляционного профиля Webots."""
+
 import json
 
 from launch_ros.actions import Node
-from webots_ros2_driver.webots_controller import WebotsController
 
-from iiwa_utils.camera_spawner import load_camera_config, build_ros_urdf  # type: ignore
+from iiwa_utils.camera_config import load_camera_config, build_ros_urdf
 
 
 def make_simulation_nodes(settings) -> list:
@@ -13,6 +14,9 @@ def make_simulation_nodes(settings) -> list:
     """
     if not settings.digital_twin.webots.cameras:
         return []
+
+    # Импортируем Webots-контроллер только при наличии камер в симуляции.
+    from webots_ros2_driver.webots_controller import WebotsController
 
     camera_spawner = Node(
         package="iiwa_utils",

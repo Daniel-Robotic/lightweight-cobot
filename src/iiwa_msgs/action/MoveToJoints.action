@@ -1,11 +1,11 @@
-# Goal — 7 joint positions in radians
+# Цель: семь целевых положений суставов в радианах
 float64[7] joints
-# Velocity scaling 0.0–1.0
+# Масштаб скорости 0.0–1.0
 float32 speed
 ---
-# Result
+# Результат
 bool success
 string message
 ---
-# Feedback
-string state  # "planning" | "executing"
+# Обратная связь
+string state  # Состояние: "planning" | "executing"

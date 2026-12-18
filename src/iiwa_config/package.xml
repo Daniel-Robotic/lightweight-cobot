@@ -9,7 +9,10 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <!-- Runtime plugins referenced in YAML configs -->
+  <!-- Типы интерфейсов, используемые в api_endpoints.yaml -->
+  <exec_depend>iiwa_msgs</exec_depend>
+
+  <!-- Плагины времени выполнения из YAML-конфигураций -->
   <exec_depend>moveit_kinematics</exec_depend>
   <exec_depend>moveit_simple_controller_manager</exec_depend>
   <exec_depend>moveit_planners_ompl</exec_depend>

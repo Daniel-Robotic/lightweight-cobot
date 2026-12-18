@@ -1,3 +1,5 @@
+"""Launch-файл мира и драйвера Webots (только симуляционный профиль)."""
+
 import tempfile
 
 import yaml
@@ -10,13 +12,12 @@ from launch.actions import (
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
-from webots_ros2_driver.webots_controller import WebotsController
-from webots_ros2_driver.webots_launcher import WebotsLauncher
 
 from iiwa_utils import converter
 
 
 def _spawn_setup(context, *args, **kwargs):
+    """Готовит параметры драйвера и создаёт действия запуска Webots."""
     robot_name = LaunchConfiguration("robot_name").perform(context)
     description = LaunchConfiguration("description").perform(context)
     world = LaunchConfiguration("world").perform(context)
@@ -32,11 +33,12 @@ def _spawn_setup(context, *args, **kwargs):
         },
     )
 
-    # robot_description cannot be passed via -p key:=value: rcl's YAML parser
-    # chokes on XML content (quotes, angle brackets). Merge all params into one
-    # temp file and pass via --params-file. A minimal dict triggers --ros-args
-    # so WebotsController includes the required prefix in the command.
-    with open(controller, "r") as f:
+    # Описание робота нельзя передать через -p key:=value: YAML-парсер rcl
+    # не принимает XML с кавычками и угловыми скобками. Объединяем все
+    # параметры в один временный файл и передаём через --params-file.
+    # Минимальный словарь включает префикс --ros-args, необходимый
+    # WebotsController в командной строке.
+    with open(controller, "r", encoding="utf-8") as f:
         controller_cfg = yaml.safe_load(f) or {}
 
     combined = {
@@ -53,13 +55,17 @@ def _spawn_setup(context, *args, **kwargs):
         yaml.dump(combined, f, default_flow_style=False, allow_unicode=True)
         params_file = f.name
 
+    # Импортируем Webots только в симуляционном профиле.
+    from webots_ros2_driver.webots_controller import WebotsController
+    from webots_ros2_driver.webots_launcher import WebotsLauncher
+
     webots = WebotsLauncher(world=world, ros2_supervisor=True)
 
     driver = WebotsController(
         robot_name=robot_name,
         parameters=[
-            {"use_sim_time": True},  # dict → triggers --ros-args prefix
-            params_file,             # file → --params-file (robot_description + controllers)
+            {"use_sim_time": True},  # Словарь включает префикс --ros-args
+            params_file,             # Файл передаётся как --params-file
         ],
         respawn=True,
     )
@@ -77,4 +83,5 @@ def _spawn_setup(context, *args, **kwargs):
 
 
 def generate_launch_description():
+    """Регистрирует отложенную настройку запуска Webots."""
     return LaunchDescription([OpaqueFunction(function=_spawn_setup)])

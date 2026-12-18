@@ -1,21 +1,21 @@
-# Goal
+# Цель
 float64 x
 float64 y
 float64 z
-# ZYX Euler in radians (A=yaw, B=pitch, C=roll — KUKA ABC convention)
+# Углы Эйлера ZYX в радианах (A=рыскание, B=тангаж, C=крен — конвенция KUKA ABC)
 float64 a
 float64 b
 float64 c
-# Velocity scaling 0.0–1.0
+# Масштаб скорости 0.0–1.0
 float32 speed
-# Planner: ompl | ptp | lin | circ | chomp (default: ompl)
+# Планировщик: ompl | ptp | lin | circ | chomp (по умолчанию: ompl)
 string planner
-# Reference frame (default: base_link)
+# Система отсчёта (по умолчанию: base_link)
 string frame_id
 ---
-# Result
+# Результат
 bool success
 string message
 ---
-# Feedback
-string state  # "planning" | "executing"
+# Обратная связь
+string state  # Состояние: "planning" | "executing"

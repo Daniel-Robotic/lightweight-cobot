@@ -4,13 +4,24 @@ from moveit_configs_utils import MoveItConfigsBuilder
 
 def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool):
     """Возвращает (moveit_configs, [move_group, move_to_pose_server])."""
+    # Сопоставления XACRO должны соответствовать профилю оборудования:
+    # симуляция не должна получать FRI-плагин в описании робота.
+    mappings = {
+        "initial_positions_file": settings.controller.moveit.initial_positions,
+        "simulate": "true" if use_sim_time else "false",
+    }
+    if not use_sim_time:
+        mappings.update({
+            "robot_ip": settings.robot.ip,
+            "fri_port": str(settings.robot.port),
+            "joint_position_tau": str(settings.robot.joint_position_tau),
+        })
+
     moveit_configs = (
         MoveItConfigsBuilder("iiwa7", package_name="iiwa_config")
         .robot_description(
             file_path=settings.robot.description,
-            mappings={
-                "initial_positions_file": settings.controller.moveit.initial_positions
-            },
+            mappings=mappings,
         )
         .robot_description_semantic(file_path=settings.controller.moveit.srdf)
         .robot_description_kinematics(file_path=settings.controller.moveit.kinematics)

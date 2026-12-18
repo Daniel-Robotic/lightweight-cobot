@@ -1,3 +1,5 @@
+"""Основной launch-файл запуска робота в симуляции Webots или на FRI."""
+
 import os
 import sys
 
@@ -14,11 +16,11 @@ from iiwa_utils import converter, setting_loader
 
 from supported.moveit_nodes import make_moveit_nodes
 from supported.rviz_nodes import make_rviz_nodes
-from supported.simulation_nodes import make_simulation_nodes
 from supported.optional_nodes import make_foxglove_node, make_web_server_node
 
 
 def _runtime_setup(context, *args, **kwargs):
+    """Формирует действия запуска в зависимости от профиля simulate."""
     setup = []
 
     simulate = LaunchConfiguration("simulate").perform(context) in ("true", "1", "yes")
@@ -60,7 +62,7 @@ def _runtime_setup(context, *args, **kwargs):
         xacro_args=xacro_args,
     )
 
-    # Robot State Publisher
+    # Публикация описания робота
     setup.append(Node(
         package="robot_state_publisher",
         executable="robot_state_publisher",
@@ -72,7 +74,7 @@ def _runtime_setup(context, *args, **kwargs):
         ],
     ))
 
-    # Webots симуляция
+    # Профилизация оборудования: симулятор подключается только в режиме simulate
     if simulate:
         setup.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
@@ -92,9 +94,12 @@ def _runtime_setup(context, *args, **kwargs):
             }.items(),
         ))
 
+        # Ленивый импорт: физический профиль не загружает модули Webots.
+        from supported.simulation_nodes import make_simulation_nodes
+
         setup += make_simulation_nodes(settings)
 
-    # Controllers
+    # Контроллеры: профиль симуляции и физический профиль разделены аргументами
     if simulate:
         controller_args = {
             "robot_name": settings.robot.name,
@@ -113,9 +118,6 @@ def _runtime_setup(context, *args, **kwargs):
             "initial_positions_file": settings.controller.moveit.initial_positions,
             "controller_path": settings.controller.controller_path,
             "simulate": "false",
-            "transform": str(settings.digital_twin.webots.transform),
-            "rotation": str(settings.digital_twin.webots.rotation),
-            "controller_timer": str(settings.digital_twin.webots.controller_timer),
             "fri_cycle_ms": str(settings.robot.fri_cycle_ms),
             "joint_position_tau": str(settings.robot.joint_position_tau),
             "controller": settings.robot.active_controller,
@@ -130,11 +132,11 @@ def _runtime_setup(context, *args, **kwargs):
         launch_arguments={k: str(v) for k, v in controller_args.items()}.items(),
     ))
 
-    # MoveIt
+    # Узлы MoveIt
     moveit_configs, moveit_nodes = make_moveit_nodes(settings, robot_description, use_sim_time)
     setup += moveit_nodes
 
-    # RViz
+    # Узел визуализации RViz
     setup += make_rviz_nodes(settings, moveit_configs, joint_limits_ros2, kinematics_ros2, use_sim_time)
 
     # Опциональные сервисы
@@ -148,10 +150,11 @@ def _runtime_setup(context, *args, **kwargs):
 
 
 def generate_launch_description():
+    """Объявляет аргументы запуска и регистрирует функцию настройки."""
     declare_simulate = DeclareLaunchArgument(
         name="simulate",
         default_value="false",
-        description="true = Webots симуляция, false = реальный робот через FRI",
+        description="true = симуляция Webots, false = физический робот через FRI",
     )
 
     declare_rviz = DeclareLaunchArgument(
