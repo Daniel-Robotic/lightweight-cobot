@@ -14,4 +14,11 @@ install(
   PATTERN "*.pyc" EXCLUDE
 )
 
+# Узел-сторож готовности симуляции Gazebo.
+install(
+  PROGRAMS scripts/simulation_watchdog.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME simulation_watchdog
+)
+
 ament_package()

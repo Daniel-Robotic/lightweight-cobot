@@ -1,7 +1,17 @@
-"""Launch-файл контроллеров для симуляции Webots и физического профиля FRI."""
+"""Launch-файл контроллеров для симуляции Gazebo и физического профиля FRI."""
+
+from __future__ import annotations
+
+import math
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler
+from launch.actions import (
+    DeclareLaunchArgument,
+    LogInfo,
+    OpaqueFunction,
+    RegisterEventHandler,
+    Shutdown,
+)
 from launch.event_handlers import OnProcessExit
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -16,60 +26,59 @@ def _setup_controllers(context, *args, **kwargs):
     initial_positions_file = LaunchConfiguration("initial_positions_file").perform(context)
     simulate = LaunchConfiguration("simulate").perform(context).lower() in ("true", "1", "yes")
 
-    # Профиль симуляции Webots
+    # Профиль симуляции Gazebo: controller_manager уже создан системным плагином
+    # gz_ros2_control внутри сервера Gazebo; здесь только загружаем контроллеры.
     if simulate:
-        transform = LaunchConfiguration("transform").perform(context)
-        rotation = LaunchConfiguration("rotation").perform(context)
-        controller_timer = LaunchConfiguration("controller_timer").perform(context)
-
-        xacro_args = {
-            "initial_positions_file": initial_positions_file,
-            "simulate": "true",
-        }
-        robot_description = converter.load_robot_description(
-            model_path=description,
-            robot_name=robot_name,
-            xacro_args=xacro_args,
-        )
-
-        # Импортируем Webots только в симуляционном профиле.
-        from webots_ros2_driver.urdf_spawner import URDFSpawner
-
-        tmo = ["--controller-manager-timeout", str(controller_timer)]
-
-        spawner_urdf = URDFSpawner(
-            name=robot_name,
-            robot_description=robot_description,
-            translation=transform,
-            rotation=rotation,
-        )
-
-        jsb = Node(
-            package="controller_manager",
-            executable="spawner",
-            output="screen",
-            arguments=["joint_state_broadcaster"] + tmo,
-            parameters=[{"use_sim_time": True}],
-        )
-
-        jtc = Node(
-            package="controller_manager",
-            executable="spawner",
-            output="screen",
-            arguments=["iiwa_arm_controller"] + tmo,
-            parameters=[{"use_sim_time": True}],
-        )
-
-        jtc_after_jsb = RegisterEventHandler(
-            OnProcessExit(
-                target_action=jsb,
-                on_exit=[jtc],
+        timeout_raw = context.launch_configurations.get("simulation_timeout", "60")
+        try:
+            timeout = float(timeout_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Некорректный таймаут готовности симуляции Gazebo: {timeout_raw!r}"
+            ) from exc
+        if not math.isfinite(timeout) or timeout <= 0.0:
+            raise ValueError(
+                f"Таймаут готовности симуляции Gazebo должен быть положительным: {timeout_raw!r}"
             )
+
+        manager_timeout = max(int(math.ceil(timeout)) + 10, 15)
+        switch_timeout = max(int(math.ceil(timeout)) + 5, 10)
+
+        spawner = Node(
+            package="controller_manager",
+            executable="spawner",
+            name="gazebo_controller_spawner",
+            output="screen",
+            arguments=[
+                "joint_state_broadcaster",
+                "iiwa_arm_controller",
+                "--controller-manager",
+                "/controller_manager",
+                "--controller-manager-timeout",
+                str(manager_timeout),
+                "--switch-timeout",
+                str(switch_timeout),
+            ],
+            parameters=[{"use_sim_time": True}],
         )
 
-        return [spawner_urdf, jsb, jtc_after_jsb]
+        def _on_spawner_exit(event, _context):
+            """Сообщает русскую причину, если спавнер контроллеров завершился ошибкой."""
+            if event.returncode == 0 or event.returncode in (-2, -15, 130):
+                return []
+            reason = (
+                "Не удалось загрузить или активировать контроллеры "
+                "joint_state_broadcaster и iiwa_arm_controller "
+                f"(код {event.returncode}). Симуляция остановлена без перехода на FRI."
+            )
+            return [LogInfo(msg=reason), Shutdown(reason=reason)]
 
-    # Физический профиль FRI
+        return [
+            spawner,
+            RegisterEventHandler(OnProcessExit(target_action=spawner, on_exit=_on_spawner_exit)),
+        ]
+
+    # Физический профиль FRI сохраняет собственный controller_manager.
     controller_path = LaunchConfiguration("controller_path").perform(context)
     controller = LaunchConfiguration("controller").perform(context)  # Режим: "jtc" | "forward"
     fri_cycle_ms = int(LaunchConfiguration("fri_cycle_ms").perform(context))
@@ -161,5 +170,6 @@ def generate_launch_description():
         DeclareLaunchArgument("fri_cycle_ms", default_value="5"),
         DeclareLaunchArgument("joint_position_tau", default_value="0.04"),
         DeclareLaunchArgument("controller", default_value="jtc"),
+        DeclareLaunchArgument("simulation_timeout", default_value="60"),
         OpaqueFunction(function=_setup_controllers),
     ])

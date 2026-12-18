@@ -35,7 +35,7 @@ RESOURCE_OWNERS = {
         "paths": [
             "launch/iiwa.launch.py",
             "launch/supported/controllers.launch.py",
-            "launch/supported/webots_spawn.launch.py",
+            "launch/supported/simulation_nodes.py",
         ],
     },
     "config": {
@@ -50,7 +50,7 @@ RESOURCE_OWNERS = {
         "package": "iiwa_description",
         "paths": [
             "urdf/iiwa7.urdf.xacro",
-            "worlds/iiwa.wbt",
+            "gazebo/worlds/empty.sdf",
         ],
     },
     "interfaces": {
@@ -222,10 +222,27 @@ def test_resource_owner_map_and_manifest_boundaries() -> None:
     missing = expected_exec - bringup_exec
     assert not missing, f"В iiwa_bringup/package.xml не хватает exec_depend: {sorted(missing)}"
     bringup_build = _deps(bringup, "build_depend")
-    assert not ({"webots_ros2_driver", "webots_ros2_control"} & bringup_build), (
-        "Симуляционные зависимости iiwa_bringup не должны быть build_depend"
+    bringup_all = bringup_exec | bringup_build | _deps(bringup, "depend")
+    assert not ({"webots_ros2_driver", "webots_ros2_control", "webots_ros2_importer"} & bringup_all), (
+        "Симуляционные зависимости Webots не должны оставаться в активном iiwa_bringup"
     )
+    for dep in ("ros_gz_sim", "ros_gz_bridge", "ros_gz_image", "gz_ros2_control"):
+        assert dep in bringup_exec, (
+            f"В iiwa_bringup/package.xml не объявлена исполнительная зависимость Gazebo: {dep}"
+        )
     assert "iiwa_sunrise" not in bringup_exec, "iiwa_bringup не должен зависеть от iiwa_sunrise"
+
+    # Описание робота не должно возвращать Webots-зависимости.
+    description = _package_xml("iiwa_description")
+    description_all = {
+        node.text.strip()
+        for tag in ("depend", "build_depend", "exec_depend")
+        for node in description.findall(tag)
+        if node.text
+    }
+    assert not any("webots" in dep for dep in description_all), (
+        f"iiwa_description не должен зависеть от Webots: {sorted(description_all)}"
+    )
 
     # Конфигурация ссылается на типы iiwa_msgs и не зависит от bringup/утилит.
     config_exec = _deps(_package_xml("iiwa_config"), "exec_depend")
@@ -337,6 +354,17 @@ print(json.dumps({
                 f"Ресурс {category} не установлен в share {info['package']}: {relative}"
             )
 
+    # Исполняемый узел-сторож установлен в lib пакета и доступен из префикса.
+    watchdog = (
+        shares["iiwa_bringup"].parents[1]
+        / "lib"
+        / "iiwa_bringup"
+        / "simulation_watchdog"
+    )
+    assert watchdog.is_file() and os.access(watchdog, os.X_OK), (
+        f"Узел-сторож симуляции не установлен как исполняемый файл: {watchdog}"
+    )
+
     utils_file = Path(data["resolved"]["utils_file"]).resolve()
     assert utils_file.is_relative_to(install_root), (
         f"Модуль iiwa_utils импортирован не из временного префикса: {utils_file}"
@@ -384,7 +412,6 @@ print(json.dumps({
         "iiwa.launch.py",
         "__protospawner.launch.py",
         "controllers.launch.py",
-        "webots_spawn.launch.py",
     }, f"Неожиданный набор установленных launch-файлов: {sorted(installed_names)}"
 
     # pycache не должен устанавливаться вместе с launch-файлами.
@@ -465,7 +492,14 @@ class _BlockWebots:
             raise AssertionError(f"Физический профиль импортировал модуль Webots: {fullname}")
         return None
 
+class _BlockGazebo:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in ("ros_gz_sim", "ros_gz_bridge", "gz_ros2_control") or fullname.startswith("gz_ros2_control."):
+            raise AssertionError(f"Физический профиль импортировал модуль Gazebo: {fullname}")
+        return None
+
 sys.meta_path.insert(0, _BlockWebots())
+sys.meta_path.insert(0, _BlockGazebo())
 
 bringup_share = pathlib.Path(get_package_share_directory("iiwa_bringup"))
 config_share = pathlib.Path(get_package_share_directory("iiwa_config"))
@@ -483,6 +517,12 @@ controllers_launch = load_module(
     "controllers_launch_test", bringup_share / "launch" / "supported" / "controllers.launch.py"
 )
 assert not [name for name in sys.modules if name.startswith("webots")], "Webots импортирован в физическом профиле"
+assert not [name for name in sys.modules if name.startswith(("ros_gz", "gz_ros2_control"))], (
+    "Gazebo импортирован в физическом профиле"
+)
+assert "simulation_nodes" not in " ".join(sys.modules), (
+    "Физический профиль импортировал модуль симуляционных узлов"
+)
 
 ctx = LaunchContext()
 ctx.launch_configurations.update({
@@ -554,6 +594,8 @@ for pkg, exe, params in nodes:
             desc = str(param["robot_description"])
             assert "iiwa_controller/IIWAHardwareInterface" in desc, "В физическом URDF нет FRI-плагина"
             assert "webots_ros2_control" not in desc, "В физическом URDF есть плагин Webots"
+            assert "gz_ros2_control" not in desc, "В физическом URDF есть плагин Gazebo"
+            assert "GazeboSimSystem" not in desc, "В физическом URDF есть GazeboSimSystem"
 assert urdf_found, "В действиях физического профиля не найден robot_description"
 
 # Основной launch физического профиля также не должен включать симулятор.
@@ -583,6 +625,9 @@ includes = [
 assert not any("webots_spawn.launch.py" in path for path in includes), (
     f"Физический профиль включает запуск Webots: {includes}"
 )
+assert not any("gazebo" in path for path in includes), (
+    f"Физический профиль включает запуск Gazebo: {includes}"
+)
 assert any(path.endswith("controllers.launch.py") for path in includes), (
     f"Физический профиль не включает контроллеры: {includes}"
 )
@@ -590,6 +635,9 @@ for action in setup_actions:
     if isinstance(action, Node):
         pkg = getattr(action, "_Node__package", "") or ""
         assert "webots" not in pkg, f"Физический профиль создал узел Webots: {pkg}"
+        assert "ros_gz" not in pkg and "gz_ros2" not in pkg, (
+            f"Физический профиль создал узел Gazebo: {pkg}"
+        )
 print("physical-ok")
 """
     physical_out = _run_installed_python(ws, physical_code)
@@ -668,7 +716,7 @@ controllers_launch = load_module(
 iiwa_launch = load_module("iiwa_launch_sim_test", bringup_share / "launch" / "iiwa.launch.py")
 from iiwa_utils import converter
 
-# Симуляционный URDF не содержит FRI-плагина и порта FRI.
+# Симуляционный URDF использует официальный gz_ros2_control и не содержит Webots/FRI.
 sim_description = converter.load_robot_description(
     str(description_share / "urdf" / "iiwa7.urdf.xacro"),
     "iiwa7",
@@ -681,9 +729,21 @@ assert "iiwa_controller/IIWAHardwareInterface" not in sim_description, (
     "Симуляционный URDF содержит FRI-плагин"
 )
 assert "fri_port" not in sim_description, "Симуляционный URDF содержит параметр FRI"
-assert "webots_ros2_control" in sim_description, "Симуляционный URDF не содержит плагин Webots"
+assert "gz_ros2_control/GazeboSimSystem" in sim_description, (
+    "Симуляционный URDF не содержит gz_ros2_control/GazeboSimSystem"
+)
+assert "gz_ros2_control::GazeboSimROS2ControlPlugin" in sim_description, (
+    "Симуляционный URDF не содержит системный плагин GazeboSimROS2ControlPlugin"
+)
+assert "webots" not in sim_description.lower(), (
+    "Симуляционный URDF содержит разметку Webots"
+)
+assert not [name for name in sys.modules if name.startswith("webots")], (
+    "Симуляционный профиль импортировал модули Webots"
+)
 
-# Ветка контроллеров симуляции не должна обращаться к параметрам FRI вообще.
+# Ветка контроллеров симуляции не создаёт собственный controller_manager и не
+# повторно вычисляет robot_description: контроллеры живут в gz_ros2_control.
 captured = {}
 orig_loader = controllers_launch.converter.load_robot_description
 def _spy_loader(*args, **kwargs):
@@ -699,40 +759,59 @@ ctx.launch_configurations.update({
     "transform": "-0.25 0 0.79",
     "rotation": "0 0 1 0",
     "controller_timer": "50",
+    "simulation_timeout": "5",
     "simulate": "true",
 })
 actions = controllers_launch._setup_controllers(ctx)
-assert captured.get("simulate") == "true", f"Симуляционный запуск не передал simulate=true: {captured}"
-assert "fri_cycle_ms" not in captured and "joint_position_tau" not in captured, (
-    f"Симуляционный запуск использует параметры FRI: {captured}"
+assert captured == {}, (
+    f"Симуляционная ветка контроллеров повторно вычисляет robot_description: {captured}"
 )
 nodes = [
-    (getattr(a, "_Node__package", None), getattr(a, "_Node__node_executable", None))
+    (
+        getattr(a, "_Node__package", None),
+        getattr(a, "_Node__node_executable", None),
+        getattr(a, "_Node__arguments", []),
+    )
     for a in actions
     if isinstance(a, Node)
 ]
 assert nodes, "Симуляционный профиль не создал узлы запуска контроллеров"
-assert all(exe != "ros2_control_node" for _, exe in nodes), (
+assert any(pkg == "controller_manager" and exe == "spawner" for pkg, exe, _ in nodes), (
+    f"Симуляционный профиль не создал spawner controller_manager: {nodes}"
+)
+assert all(exe != "ros2_control_node" for _, exe, _ in nodes), (
     f"Симуляционный профиль создал физический ros2_control_node: {nodes}"
 )
-assert all(pkg != "iiwa_controller" for pkg, _ in nodes), (
+assert all(pkg != "iiwa_controller" for pkg, _, _ in nodes), (
     f"Симуляционный профиль создал узел FRI: {nodes}"
+)
+assert not any(type(a).__name__ == "URDFSpawner" for a in actions), (
+    "Симуляционный профиль использует URDFSpawner Webots"
 )
 for action in actions:
     if isinstance(action, Node):
         params = resolve_params(ctx, getattr(action, "_Node__parameters", []))
         text = json.dumps(params, default=str, ensure_ascii=False)
         assert "IIWAHardwareInterface" not in text, "Симуляционные действия содержат FRI-плагин"
-assert any(type(a).__name__ == "URDFSpawner" for a in actions), (
-    "Симуляционный профиль не создал URDFSpawner Webots"
-)
+        assert "gz_ros2_control" not in text, "Симуляционные действия содержат плагин Gazebo в параметрах"
+        if getattr(action, "_Node__node_executable", "") == "spawner":
+            args_text = json.dumps(
+                getattr(action, "_Node__arguments", []), default=str, ensure_ascii=False
+            )
+            assert "joint_state_broadcaster" in args_text and "iiwa_arm_controller" in args_text, (
+                f"Спавнер симуляции не задаёт контроллеры: {args_text}"
+            )
+            assert any(param.get("use_sim_time") is True for param in params), (
+                f"Спавнер симуляции не использует use_sim_time=true: {params}"
+            )
 
-# Основной launch симуляции не создаёт физических действий и FRI-описания.
+# Основной launch симуляции поднимает ros_gz_sim/ros_gz_bridge и watchdog, без FRI.
 launch_ctx = LaunchContext()
 launch_ctx.launch_configurations.update({
     "simulate": "true",
     "setting": str(config_share / "config" / "setting.yaml"),
     "rviz": "false",
+    "simulation_timeout": "5",
 })
 setup_actions = iiwa_launch._runtime_setup(launch_ctx)
 from launch.actions import IncludeLaunchDescription
@@ -748,21 +827,46 @@ includes = [
     for action in setup_actions
     if isinstance(action, IncludeLaunchDescription)
 ]
-assert any(path.endswith("webots_spawn.launch.py") for path in includes), (
-    f"Симуляционный профиль не включает Webots: {includes}"
+assert not any("webots" in path for path in includes), (
+    f"Симуляционный профиль включает Webots: {includes}"
 )
 assert any(path.endswith("controllers.launch.py") for path in includes), (
     f"Симуляционный профиль не включает контроллеры: {includes}"
+)
+top_nodes = [
+    (
+        getattr(action, "_Node__package", None),
+        getattr(action, "_Node__node_executable", None),
+    )
+    for action in setup_actions
+    if isinstance(action, Node)
+]
+assert any(pkg == "ros_gz_sim" and exe == "gzserver" for pkg, exe in top_nodes), (
+    f"Симуляционный профиль не запускает сервер ros_gz_sim: {top_nodes}"
+)
+assert any(pkg == "ros_gz_bridge" and exe == "parameter_bridge" for pkg, exe in top_nodes), (
+    f"Симуляционный профиль не запускает мост /clock ros_gz_bridge: {top_nodes}"
+)
+assert any(pkg == "ros_gz_sim" and exe == "create" for pkg, exe in top_nodes), (
+    f"Симуляционный профиль не создаёт модель через ros_gz_sim create: {top_nodes}"
+)
+assert any(pkg == "iiwa_bringup" and exe == "simulation_watchdog" for pkg, exe in top_nodes), (
+    f"Симуляционный профиль не запускает сторож готовности: {top_nodes}"
 )
 for action in setup_actions:
     if isinstance(action, Node):
         assert getattr(action, "_Node__node_executable", None) != "ros2_control_node", (
             "Симуляционный профиль создал ros2_control_node"
         )
+        assert getattr(action, "_Node__package", None) != "iiwa_controller", (
+            "Симуляционный профиль создал узел FRI"
+        )
         params = resolve_params(launch_ctx, getattr(action, "_Node__parameters", []))
         text = json.dumps(params, default=str, ensure_ascii=False)
         assert "IIWAHardwareInterface" not in text, "Симуляционный профиль содержит FRI-плагин"
         assert "fri_port" not in text, "Симуляционный профиль содержит порт FRI"
+        if getattr(action, "_Node__node_executable", None) == "gzserver":
+            assert "empty.sdf" in text, f"Сервер Gazebo запущен не с минимальным миром: {text}"
 print("simulation-ok")
 """
     simulation_out = _run_installed_python(ws, simulation_code)
@@ -935,7 +1039,7 @@ def test_new_code_comments_docstrings_and_interface_descriptions_are_russian() -
         SRC / "iiwa_bringup" / "launch" / "supported" / "optional_nodes.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "rviz_nodes.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "simulation_nodes.py",
-        SRC / "iiwa_bringup" / "launch" / "supported" / "webots_spawn.launch.py",
+        SRC / "iiwa_bringup" / "scripts" / "simulation_watchdog.py",
         SRC / "iiwa_utils" / "iiwa_utils" / "setting_loader.py",
         SRC / "iiwa_utils" / "iiwa_utils" / "converter.py",
         SRC / "iiwa_utils" / "iiwa_utils" / "camera_config.py",
@@ -948,6 +1052,9 @@ def test_new_code_comments_docstrings_and_interface_descriptions_are_russian() -
         for line, comment in comments:
             stripped = comment.strip()
             if not stripped or directive.match(stripped):
+                continue
+            # Shebang первой строки — техническая директива запуска, не проза.
+            if line == "1" and stripped.startswith("!"):
                 continue
             if not re.search(r"[A-Za-zА-Яа-яЁё]", stripped):
                 continue

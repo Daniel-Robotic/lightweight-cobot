@@ -19,8 +19,8 @@ runtime:
 
 digital_twin:
   gazebo:
-    # До этапа 03 мир временно указывает на существующий ресурс Webots.
-    world: pkg://iiwa_description/worlds/iiwa.wbt
+    # Минимальная сцена Gazebo Harmonic (этап 04 доработает сцену workspace).
+    world: pkg://iiwa_description/gazebo/worlds/empty.sdf
     pose:
       position: "-0.25 0 0.79"
       orientation: "0 0 1 0"

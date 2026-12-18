@@ -8,6 +8,8 @@
     <xacro:arg name="fri_port" default="30200"/>
     <xacro:arg name="joint_position_tau" default="0.04"/>
     <xacro:arg name="joint_velocity_tau" default="0.01"/>
+    <xacro:arg name="controller_config"
+               default="$(find iiwa_config)/config/moveit/iiwa_controller.yaml"/>
 
     <xacro:property name="initial_positions"
                     value="${xacro.load_yaml('$(arg initial_positions_file)')['initial_positions']}"/>
@@ -21,33 +23,11 @@
 
     <xacro:if value="$(arg simulate)">
 
-        <webots>
-            <plugin type="webots_ros2_control::Ros2Control"/>
-
-            <device reference="camera_rgb" type="Camera">
-                <ros>
-                    <topicName>/camera/color</topicName>
-                    <updateRate>30</updateRate>
-                    <alwaysOn>True</alwaysOn>
-                    <frameName>camera_optical_frame</frameName>
-                </ros>
-            </device>
-
-            <device reference="camera_depth" type="RangeFinder">
-                <ros>
-                    <topicName>/camera/depth</topicName>
-                    <updateRate>30</updateRate>
-                    <alwaysOn>True</alwaysOn>
-                    <frameName>camera_optical_frame</frameName>
-                </ros>
-            </device>
-
-        </webots>
-
+        <!-- Профиль Gazebo Harmonic: официальный системный плагин gz_ros2_control. -->
         <ros2_control name="iiwaGazeboControl" type="system">
 
             <hardware>
-                <plugin>webots_ros2_control::Ros2ControlSystem</plugin>
+                <plugin>gz_ros2_control/GazeboSimSystem</plugin>
             </hardware>
 
             <joint name="joint1">
@@ -135,6 +115,13 @@
             </joint>
 
         </ros2_control>
+
+        <gazebo>
+            <plugin filename="gz_ros2_control-system"
+                    name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+                <parameters>$(arg controller_config)</parameters>
+            </plugin>
+        </gazebo>
 
     </xacro:if>
 

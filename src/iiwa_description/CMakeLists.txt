@@ -9,7 +9,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 
 install(
-  DIRECTORY resource worlds urdf
+  DIRECTORY gazebo resource worlds urdf
   DESTINATION share/${PROJECT_NAME}
 )
 

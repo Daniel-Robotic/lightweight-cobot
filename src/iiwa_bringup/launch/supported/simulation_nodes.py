@@ -1,45 +1,252 @@
-"""Узлы камер для симуляционного профиля Webots."""
+"""Узлы симуляционного профиля Gazebo Harmonic.
 
-import json
+Запускает сервер ros_gz_sim, мост /clock GZ→ROS через ros_gz_bridge,
+создание модели робота из общего robot_description через ros_gz_sim create
+и узел-сторож готовности. MoveIt и остальные узлы запускаются только после
+подтверждения готовности; при ошибке или таймауте запуск завершается с
+понятной русской причиной и не переходит на физический профиль FRI.
+"""
 
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from launch.actions import (
+    LogInfo,
+    RegisterEventHandler,
+    SetEnvironmentVariable,
+    Shutdown,
+)
+from launch.event_handlers import OnProcessExit
 from launch_ros.actions import Node
 
-from iiwa_utils.camera_config import load_camera_config, build_ros_urdf
+
+def _axis_angle_to_rpy(
+    ax: float, ay: float, az: float, angle: float
+) -> tuple[float, float, float]:
+    """Преобразует ось и угол поворота настроек в roll, pitch, yaw для Gazebo."""
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if norm < 1e-12 or abs(angle) < 1e-12:
+        return 0.0, 0.0, 0.0
+    x, y, z = ax / norm, ay / norm, az / norm
+    half = angle / 2.0
+    s = math.sin(half)
+    qx, qy, qz, qw = x * s, y * s, z * s, math.cos(half)
+
+    sinr = 2.0 * (qw * qx + qy * qz)
+    cosr = 1.0 - 2.0 * (qx * qx + qy * qy)
+    roll = math.atan2(sinr, cosr)
+
+    sinp = 2.0 * (qw * qy - qz * qx)
+    if abs(sinp) >= 1.0:
+        pitch = math.copysign(math.pi / 2.0, sinp)
+    else:
+        pitch = math.asin(sinp)
+
+    siny = 2.0 * (qw * qz + qx * qy)
+    cosy = 1.0 - 2.0 * (qy * qy + qz * qz)
+    yaw = math.atan2(siny, cosy)
+    return roll, pitch, yaw
 
 
-def make_simulation_nodes(settings) -> list:
-    """Возвращает ноды камер для симуляции: [camera_spawner, *camera_controllers].
+def _pose_xyz_rpy(pose) -> tuple[float, float, float, float, float, float]:
+    """Разбирает позу digital_twin.gazebo.pose в x, y, z, roll, pitch, yaw."""
+    position_parts = str(pose.position).replace(",", " ").split()
+    if len(position_parts) != 3:
+        raise ValueError(
+            "Позиция робота Gazebo должна содержать три числа x y z, "
+            f"получено: {pose.position!r}"
+        )
+    try:
+        x, y, z = (float(part) for part in position_parts)
+    except ValueError as exc:
+        raise ValueError(
+            f"Некорректная позиция робота Gazebo: {pose.position!r}"
+        ) from exc
 
-    Если камеры не заданы в настройках — возвращает пустой список.
-    """
-    cameras = settings.digital_twin.gazebo.cameras
-    if not cameras:
-        return []
+    orientation_parts = str(pose.orientation).replace(",", " ").split()
+    try:
+        values = [float(part) for part in orientation_parts]
+    except ValueError as exc:
+        raise ValueError(
+            f"Некорректная ориентация робота Gazebo: {pose.orientation!r}"
+        ) from exc
+    if len(values) == 4:
+        roll, pitch, yaw = _axis_angle_to_rpy(*values)
+    elif len(values) == 3:
+        roll, pitch, yaw = values
+    else:
+        raise ValueError(
+            "Ориентация робота Gazebo должна быть задана осью и углом "
+            f"(четыре числа) или roll pitch yaw (три числа), получено: {pose.orientation!r}"
+        )
+    return x, y, z, roll, pitch, yaw
 
-    # Импортируем Webots-контроллер только при наличии камер в симуляции.
-    from webots_ros2_driver.webots_controller import WebotsController
 
-    camera_spawner = Node(
-        package="iiwa_utils",
-        executable="camera_spawner",
-        name="camera_spawner",
+def _simulation_environment() -> list:
+    """Готовит окружение Gazebo с установленным share описания робота и плагином."""
+    description_share = Path(get_package_share_directory("iiwa_description"))
+    resource_root = str(description_share.parent)
+    existing_resources = [
+        item
+        for item in os.environ.get("GZ_SIM_RESOURCE_PATH", "").split(os.pathsep)
+        if item
+    ]
+    if resource_root not in existing_resources:
+        existing_resources.append(resource_root)
+
+    gz_prefix = Path(get_package_prefix("gz_ros2_control"))
+    plugin_dirs = [
+        item
+        for item in os.environ.get("GZ_SIM_SYSTEM_PLUGIN_PATH", "").split(os.pathsep)
+        if item
+    ]
+    for candidate in (gz_prefix / "lib",):
+        candidate_text = str(candidate)
+        if candidate_text not in plugin_dirs:
+            plugin_dirs.append(candidate_text)
+
+    return [
+        SetEnvironmentVariable(
+            "GZ_SIM_RESOURCE_PATH",
+            os.pathsep.join(existing_resources),
+        ),
+        SetEnvironmentVariable(
+            "GZ_SIM_SYSTEM_PLUGIN_PATH",
+            os.pathsep.join(plugin_dirs),
+        ),
+    ]
+
+
+def make_simulation_nodes(
+    settings,
+    *,
+    timeout: float,
+    reason_file: str,
+    on_ready_actions: list | None = None,
+) -> list:
+    """Возвращает действия сервера Gazebo, моста /clock, спавна модели и сторожа."""
+    ready_actions = list(on_ready_actions or [])
+    world_path = str(settings.digital_twin.gazebo.world)
+    if not Path(world_path).is_file():
+        raise FileNotFoundError(f"Не найден файл мира Gazebo: {world_path}")
+
+    x, y, z, roll, pitch, yaw = _pose_xyz_rpy(settings.digital_twin.gazebo.pose)
+
+    server = Node(
+        package="ros_gz_sim",
+        executable="gzserver",
+        name="gazebo_server",
         output="screen",
         parameters=[{
-            "camera_configs": json.dumps(cameras)
+            "world_sdf_file": world_path,
+            "world_sdf_string": "",
+            "initial_sim_time": 0.0,
+            "verbosity_level": 3,
         }],
     )
 
-    camera_controllers = []
-    for cam_path in cameras:
-        cam_cfg = load_camera_config(cam_path)
-        camera_controllers.append(WebotsController(
-            robot_name=f"{cam_cfg.name}_robot",
-            parameters=[{
-                "robot_description": build_ros_urdf(cam_cfg),
-                "use_sim_time": True,
-                "set_robot_state_publisher": False,
-            }],
-            respawn=True,
-        ))
+    clock_bridge = Node(
+        package="ros_gz_bridge",
+        executable="parameter_bridge",
+        name="gazebo_clock_bridge",
+        output="screen",
+        arguments=["/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock"],
+        parameters=[{"use_sim_time": True}],
+    )
 
-    return [camera_spawner, *camera_controllers]
+    spawn_model = Node(
+        package="ros_gz_sim",
+        executable="create",
+        name="gazebo_spawn_model",
+        output="screen",
+        parameters=[{
+            "name": str(settings.robot.name),
+            "topic": "/robot_description",
+            "x": x,
+            "y": y,
+            "z": z,
+            "R": roll,
+            "P": pitch,
+            "Y": yaw,
+            "use_sim_time": True,
+        }],
+    )
+
+    watchdog = Node(
+        package="iiwa_bringup",
+        executable="simulation_watchdog",
+        name="simulation_watchdog",
+        output="screen",
+        arguments=[
+            "--timeout",
+            f"{float(timeout):.3f}",
+            "--reason-file",
+            str(reason_file),
+        ],
+        parameters=[{"use_sim_time": False}],
+    )
+
+    def _read_reason(default: str) -> str:
+        path = Path(reason_file)
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            text = ""
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return text or default
+
+    def _on_server_exit(event, _context):
+        if event.returncode in (0, -2, -15, 130):
+            return []
+        reason = (
+            f"Сервер Gazebo завершился с ошибкой (код {event.returncode}). "
+            "Симуляция остановлена, переход на физический профиль FRI не выполняется."
+        )
+        return [LogInfo(msg=reason), Shutdown(reason=reason)]
+
+    def _on_spawn_exit(event, _context):
+        if event.returncode == 0:
+            return [LogInfo(msg="Модель робота создана в Gazebo из robot_description.")]
+        reason = (
+            f"Не удалось создать модель робота в Gazebo (код {event.returncode}). "
+            "Симуляция остановлена, переход на физический профиль FRI не выполняется."
+        )
+        return [LogInfo(msg=reason), Shutdown(reason=reason)]
+
+    def _on_watchdog_exit(event, _context):
+        if event.returncode == 0:
+            try:
+                Path(reason_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return [
+                LogInfo(msg="Готовность Gazebo подтверждена, запуск узлов MoveIt."),
+                *ready_actions,
+            ]
+        if event.returncode in (-2, -15, 130, -9):
+            return []
+        reason = _read_reason(
+            "Таймаут готовности симуляции Gazebo: узел-сторож завершился "
+            f"с кодом {event.returncode}. Переход на физический профиль FRI не выполняется."
+        )
+        return [LogInfo(msg=reason), Shutdown(reason=reason)]
+
+    actions = [
+        *_simulation_environment(),
+        server,
+        clock_bridge,
+        spawn_model,
+        watchdog,
+        RegisterEventHandler(OnProcessExit(target_action=server, on_exit=_on_server_exit)),
+        RegisterEventHandler(OnProcessExit(target_action=spawn_model, on_exit=_on_spawn_exit)),
+        RegisterEventHandler(OnProcessExit(target_action=watchdog, on_exit=_on_watchdog_exit)),
+    ]
+    return actions

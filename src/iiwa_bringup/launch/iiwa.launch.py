@@ -1,7 +1,9 @@
-"""Основной launch-файл запуска робота в симуляции Webots или на FRI."""
+"""Основной launch-файл запуска робота в симуляции Gazebo или на FRI."""
 
+import math
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -17,10 +19,6 @@ from iiwa_utils import converter, setting_loader
 from supported.moveit_nodes import make_moveit_nodes
 from supported.rviz_nodes import make_rviz_nodes
 from supported.optional_nodes import make_foxglove_node, make_web_server_node
-
-
-# Таймер контроллера для текущего запуска Webots до перехода на Gazebo на этапе 03.
-_WEBOTS_CONTROLLER_TIMER = "50"
 
 
 def _context_value(context, name: str) -> str:
@@ -62,6 +60,22 @@ def resolve_launch_settings(context):
     )
 
 
+def _simulation_timeout(context) -> float:
+    """Читает и проверяет настраиваемый таймаут готовности симуляции."""
+    raw = _context_value(context, "simulation_timeout").strip() or "60"
+    try:
+        timeout = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Некорректный таймаут готовности симуляции Gazebo: {raw!r}"
+        ) from exc
+    if not math.isfinite(timeout) or timeout <= 0.0:
+        raise ValueError(
+            f"Таймаут готовности симуляции Gazebo должен быть положительным: {raw!r}"
+        )
+    return timeout
+
+
 def _runtime_setup(context, *args, **kwargs):
     """Формирует действия запуска в зависимости от эффективного профиля runtime."""
     setup = []
@@ -85,6 +99,7 @@ def _runtime_setup(context, *args, **kwargs):
         xacro_args = {
             "initial_positions_file": settings.controller.moveit.initial_positions,
             "simulate": "true",
+            "controller_config": settings.controller.controller_path,
         }
     else:
         xacro_args = {
@@ -95,6 +110,7 @@ def _runtime_setup(context, *args, **kwargs):
             "joint_position_tau": str(settings.robot.joint_position_tau),
         }
 
+    # Один XACRO и один robot_description для публикации, Gazebo и MoveIt.
     robot_description = converter.load_robot_description(
         model_path=description_path,
         robot_name=settings.robot.name,
@@ -113,32 +129,9 @@ def _runtime_setup(context, *args, **kwargs):
         ],
     ))
 
-    # Профилизация оборудования: симулятор подключается только в режиме simulate
-    if simulate:
-        setup.append(IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                PathJoinSubstitution([
-                    FindPackageShare("iiwa_bringup"), "launch", "supported", "webots_spawn.launch.py",
-                ])
-            ),
-            launch_arguments={
-                "robot_name": str(settings.robot.name),
-                "description": str(settings.robot.description),
-                "world": str(settings.digital_twin.gazebo.world),
-                "transform": str(settings.digital_twin.gazebo.pose.position),
-                "rotation": str(settings.digital_twin.gazebo.pose.orientation),
-                "controller_timer": _WEBOTS_CONTROLLER_TIMER,
-                "controller": str(settings.controller.controller_path),
-                "initial_positions_file": str(settings.controller.moveit.initial_positions),
-            }.items(),
-        ))
+    simulation_timeout = _simulation_timeout(context) if simulate else 0.0
 
-        # Ленивый импорт: физический профиль не загружает модули Webots.
-        from supported.simulation_nodes import make_simulation_nodes
-
-        setup += make_simulation_nodes(settings)
-
-    # Контроллеры: профиль симуляции и физический профиль разделены аргументами
+    # Контроллеры: профиль симуляции Gazebo и физический профиль разделены аргументами
     if simulate:
         controller_args = {
             "robot_name": settings.robot.name,
@@ -146,9 +139,7 @@ def _runtime_setup(context, *args, **kwargs):
             "initial_positions_file": settings.controller.moveit.initial_positions,
             "controller_path": settings.controller.controller_path,
             "simulate": "true",
-            "transform": str(settings.digital_twin.gazebo.pose.position),
-            "rotation": str(settings.digital_twin.gazebo.pose.orientation),
-            "controller_timer": _WEBOTS_CONTROLLER_TIMER,
+            "simulation_timeout": str(simulation_timeout),
         }
     else:
         controller_args = {
@@ -162,28 +153,55 @@ def _runtime_setup(context, *args, **kwargs):
             "controller": settings.robot.active_controller,
         }
 
-    setup.append(IncludeLaunchDescription(
+    controllers_include = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([
                 FindPackageShare("iiwa_bringup"), "launch", "supported", "controllers.launch.py",
             ])
         ),
         launch_arguments={k: str(v) for k, v in controller_args.items()}.items(),
-    ))
+    )
 
     # Узлы MoveIt
     moveit_configs, moveit_nodes = make_moveit_nodes(settings, robot_description, use_sim_time)
-    setup += moveit_nodes
 
     # Узел визуализации RViz
-    setup += make_rviz_nodes(settings, moveit_configs, joint_limits_ros2, kinematics_ros2, use_sim_time)
+    rviz_nodes = make_rviz_nodes(
+        settings,
+        moveit_configs,
+        joint_limits_ros2,
+        kinematics_ros2,
+        use_sim_time,
+    )
 
     # Опциональные сервисы
+    optional_nodes = []
     if settings.foxglove.enabled:
-        setup.append(make_foxglove_node(settings, use_sim_time))
+        optional_nodes.append(make_foxglove_node(settings, use_sim_time))
 
     if settings.web.enabled:
-        setup.append(make_web_server_node(settings, use_sim_time))
+        optional_nodes.append(make_web_server_node(settings, use_sim_time))
+
+    if simulate:
+        # Узлы движения запускаются только после подтверждения готовности Gazebo.
+        fd, reason_file = tempfile.mkstemp(prefix="iiwa7_gazebo_ready_", suffix=".reason")
+        os.close(fd)
+
+        # Ленивый импорт: физический профиль не загружает модули Gazebo.
+        from supported.simulation_nodes import make_simulation_nodes
+
+        setup.append(controllers_include)
+        setup += make_simulation_nodes(
+            settings,
+            timeout=simulation_timeout,
+            reason_file=reason_file,
+            on_ready_actions=[*moveit_nodes, *rviz_nodes, *optional_nodes],
+        )
+    else:
+        setup.append(controllers_include)
+        setup += moveit_nodes
+        setup += rviz_nodes
+        setup += optional_nodes
 
     return setup
 
@@ -193,7 +211,7 @@ def generate_launch_description():
     declare_simulate = DeclareLaunchArgument(
         name="simulate",
         default_value="false",
-        description="true = симуляция Webots, false = физический робот через FRI",
+        description="true = симуляция Gazebo, false = физический робот через FRI",
     )
 
     declare_rviz = DeclareLaunchArgument(
@@ -228,6 +246,12 @@ def generate_launch_description():
         description="Временное переопределение runtime.viewer: web | gui | headless",
     )
 
+    declare_simulation_timeout = DeclareLaunchArgument(
+        name="simulation_timeout",
+        default_value="60",
+        description="Таймаут готовности симуляции Gazebo (секунды, системные часы)",
+    )
+
     return LaunchDescription([
         declare_simulate,
         declare_rviz,
@@ -235,5 +259,6 @@ def generate_launch_description():
         declare_runtime_mode,
         declare_runtime_backend,
         declare_runtime_viewer,
+        declare_simulation_timeout,
         OpaqueFunction(function=_runtime_setup),
     ])

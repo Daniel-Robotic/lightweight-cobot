@@ -3,7 +3,7 @@
 <package format="3">
   <name>iiwa_bringup</name>
   <version>2026.5.31</version>
-  <description>Launch files for cobot: Webots simulation, real robot via FRI, MoveIt motion planning and RViz visualization</description>
+  <description>Launch files for cobot: Gazebo Harmonic simulation, real robot via FRI, MoveIt motion planning and RViz visualization</description>
   <maintainer email="grabardm@ml-dev.ru">daniel</maintainer>
   <license>Apache-2.0</license>
 
@@ -34,10 +34,11 @@
   <exec_depend>joint_trajectory_controller</exec_depend>
   <exec_depend>forward_command_controller</exec_depend>
 
-  <!-- Webots (только симуляционный профиль) -->
-  <exec_depend>webots_ros2_driver</exec_depend>
-  <exec_depend>webots_ros2_control</exec_depend>
-  <exec_depend>webots_ros2_importer</exec_depend>
+  <!-- Gazebo Harmonic (только симуляционный профиль) -->
+  <exec_depend>ros_gz_sim</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
+  <exec_depend>ros_gz_image</exec_depend>
+  <exec_depend>gz_ros2_control</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
