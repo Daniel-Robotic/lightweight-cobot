@@ -1,0 +1,15 @@
+# Операция: status | pause | resume | step | reset | set_speed_factor
+string operation
+# Положительный коэффициент скорости для set_speed_factor
+float64 speed_factor
+# Число тактов для step (0 или 1 — один физический такт)
+uint32 steps
+---
+# Успешность операции
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Состояние после операции
+iiwa_msgs/SimulationStatus status

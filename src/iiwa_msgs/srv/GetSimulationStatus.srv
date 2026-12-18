@@ -1,0 +1,10 @@
+# Запрос состояния симуляции
+---
+# Успешность чтения статуса
+bool success
+# Машинный код
+string code
+# Русское описание
+string message
+# Полное состояние симуляции
+iiwa_msgs/SimulationStatus status

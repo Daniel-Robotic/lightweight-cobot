@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
@@ -121,6 +122,18 @@ def _simulation_environment() -> list:
     ]
 
 
+def _world_name_from_sdf(world_path: str) -> str:
+    """Определяет имя мира Gazebo из файла SDF."""
+    try:
+        root = ET.parse(world_path).getroot()
+        world = root.find("world")
+        if world is not None and world.get("name"):
+            return str(world.get("name"))
+    except Exception:
+        pass
+    return Path(world_path).stem or "workspace"
+
+
 def make_simulation_nodes(
     settings,
     *,
@@ -133,6 +146,7 @@ def make_simulation_nodes(
     world_path = str(settings.digital_twin.gazebo.world)
     if not Path(world_path).is_file():
         raise FileNotFoundError(f"Не найден файл мира Gazebo: {world_path}")
+    world_name = _world_name_from_sdf(world_path)
 
     x, y, z, roll, pitch, yaw = _pose_xyz_rpy(settings.digital_twin.gazebo.pose)
 
@@ -175,6 +189,56 @@ def make_simulation_nodes(
             "use_sim_time": True,
         }],
     )
+
+    # Мост сервисов мира и потока поз с изолированными именами ROS-сервисов.
+    gazebo_bridge_prefix = f"/gazebo_bridge/{world_name}"
+    simulation_bridge = Node(
+        package="ros_gz_bridge",
+        executable="parameter_bridge",
+        name="gazebo_simulation_bridge",
+        output="screen",
+        arguments=[
+            f"/world/{world_name}/control@ros_gz_interfaces/srv/ControlWorld",
+            f"/world/{world_name}/create@ros_gz_interfaces/srv/SpawnEntity",
+            f"/world/{world_name}/remove@ros_gz_interfaces/srv/DeleteEntity",
+            f"/world/{world_name}/set_pose@ros_gz_interfaces/srv/SetEntityPose",
+            f"/world/{world_name}/pose/info@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V",
+            "--ros-args",
+            "-r", f"/world/{world_name}/control:={gazebo_bridge_prefix}/control",
+            "-r", f"/world/{world_name}/create:={gazebo_bridge_prefix}/create",
+            "-r", f"/world/{world_name}/remove:={gazebo_bridge_prefix}/remove",
+            "-r", f"/world/{world_name}/set_pose:={gazebo_bridge_prefix}/set_pose",
+            "-r", f"/world/{world_name}/pose/info:={gazebo_bridge_prefix}/pose_info",
+        ],
+    )
+
+    simulation_node = Node(
+        package="iiwa_simulation",
+        executable="iiwa_simulation",
+        name="iiwa_simulation",
+        output="screen",
+        parameters=[{
+            "mode": "simulation",
+            "world_name": world_name,
+            "world_path": world_path,
+            "planning_frame": "world",
+            "robot_name": settings.robot.name,
+            "tool_link": settings.planning.pose_link,
+            "robot_base_x": x,
+            "robot_base_y": y,
+            "robot_base_z": z,
+            "robot_base_roll": roll,
+            "robot_base_pitch": pitch,
+            "robot_base_yaw": yaw,
+            "control_service": f"{gazebo_bridge_prefix}/control",
+            "create_service": f"{gazebo_bridge_prefix}/create",
+            "delete_service": f"{gazebo_bridge_prefix}/remove",
+            "set_pose_service": f"{gazebo_bridge_prefix}/set_pose",
+            "pose_bridge_topic": f"{gazebo_bridge_prefix}/pose_info",
+            "use_sim_time": False,
+        }],
+    )
+    ready_actions.append(simulation_node)
 
     watchdog = Node(
         package="iiwa_bringup",
@@ -243,6 +307,7 @@ def make_simulation_nodes(
         *_simulation_environment(),
         server,
         clock_bridge,
+        simulation_bridge,
         spawn_model,
         watchdog,
         RegisterEventHandler(OnProcessExit(target_action=server, on_exit=_on_server_exit)),

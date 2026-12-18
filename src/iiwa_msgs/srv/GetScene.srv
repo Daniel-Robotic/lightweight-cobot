@@ -1,0 +1,10 @@
+# Запрос полного снимка сцены
+---
+# Успешность чтения сцены
+bool success
+# Стабильный машинный код
+string code
+# Русское описание
+string message
+# Полный снимок сцены
+iiwa_msgs/SceneSnapshot snapshot

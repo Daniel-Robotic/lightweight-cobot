@@ -1,0 +1,17 @@
+# Описание обновляемого объекта; id обязателен
+iiwa_msgs/SceneObject object
+---
+# Успешность операции
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Номер ревизии после подтверждения
+uint32 revision
+# Номер эпохи мира
+uint32 epoch
+# Полное состояние симуляции
+iiwa_msgs/SimulationStatus status
+# Подтверждённый объект сцены
+iiwa_msgs/SceneObject object

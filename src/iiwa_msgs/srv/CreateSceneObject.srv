@@ -1,0 +1,19 @@
+# Описание создаваемого объекта
+iiwa_msgs/SceneObject object
+# Заменить существующий объект с тем же id
+bool replace
+---
+# Успешность операции
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Номер ревизии после подтверждения
+uint32 revision
+# Номер эпохи мира
+uint32 epoch
+# Полное состояние симуляции
+iiwa_msgs/SimulationStatus status
+# Подтверждённый объект сцены
+iiwa_msgs/SceneObject object

@@ -1,0 +1,23 @@
+# Ожидаемая ревизия сцены (0 — не проверять)
+uint32 expected_revision
+# Ожидаемая эпоха мира (0 — не проверять)
+uint32 expected_epoch
+# Точки проверяемого пути TCP в кадре планирования
+geometry_msgs/Pose[] poses
+# Радиус сферы коллизии вокруг TCP
+float64 radius
+---
+# Путь допустим и сцена актуальна
+bool valid
+# Есть пересечение со сценой
+bool collided
+# Стабильный машинный код
+string code
+# Русская причина отказа
+string message
+# Обнаруженный объект столкновения
+string collision_object_id
+# Текущая ревизия сцены
+uint32 revision
+# Текущая эпоха мира
+uint32 epoch

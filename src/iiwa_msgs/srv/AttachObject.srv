@@ -1,0 +1,23 @@
+# Стабильный идентификатор объекта
+string id
+# Ссылка инструмента, к которой прикрепляется объект
+string link_name
+# Поза объекта относительно ссылки
+geometry_msgs/Pose relative_pose
+# Использовать relative_pose; false — рассчитать относительно текущей позы
+bool use_relative_pose
+---
+# Успешность операции
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Номер ревизии после подтверждения
+uint32 revision
+# Номер эпохи мира
+uint32 epoch
+# Полное состояние симуляции
+iiwa_msgs/SimulationStatus status
+# Подтверждённый объект сцены
+iiwa_msgs/SceneObject object
