@@ -69,7 +69,7 @@ PROTO WorkspaceLimiter [
                 metalness 0
               }
               geometry Mesh {
-                url ["./meshes/WorkspaceLimiter/fence.obj"]
+                url ["../../meshes/environment/WorkspaceLimiter/fence.obj"]
               }
             }
           ]

@@ -13,7 +13,7 @@
         <visual>
             <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/table/TableFrame.obj"/>
+                <mesh filename="package://iiwa_description/meshes/environment/TableFrame.obj"/>
             </geometry>
             <material name="table_metal">
                 <color rgba="0.57 0.57 0.57 1.0"/>
@@ -83,7 +83,7 @@
         <visual>
             <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/table/PlateUnderRobot.obj"/>
+                <mesh filename="package://iiwa_description/meshes/environment/PlateUnderRobot.obj"/>
             </geometry>
             <material name="table_metal"><color rgba="0.57 0.57 0.57 1.0"/></material>
         </visual>
@@ -103,7 +103,7 @@
         <visual>
             <origin xyz="0.0 0.0 0.0" rpy="1.57 0.0 1.57"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/table/CabinetFrame.obj"/>
+                <mesh filename="package://iiwa_description/meshes/environment/CabinetFrame.obj"/>
             </geometry>
             <material name="table_metal"><color rgba="0.57 0.57 0.57 1.0"/></material>
         </visual>
@@ -119,7 +119,7 @@
         <visual>
             <origin xyz="0.0 0.31 0.0" rpy="1.57 0.0 -1.57"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/table/ElectricCabinet.obj"/>
+                <mesh filename="package://iiwa_description/meshes/environment/ElectricCabinet.obj"/>
             </geometry>
             <material name="cabinet_dark"><color rgba="0.2 0.2 0.22 1.0"/></material>
         </visual>

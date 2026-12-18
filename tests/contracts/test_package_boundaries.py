@@ -50,6 +50,7 @@ RESOURCE_OWNERS = {
         "package": "iiwa_description",
         "paths": [
             "urdf/iiwa7.urdf.xacro",
+            "gazebo/worlds/workspace.sdf",
             "gazebo/worlds/empty.sdf",
         ],
     },
@@ -866,7 +867,7 @@ for action in setup_actions:
         assert "IIWAHardwareInterface" not in text, "Симуляционный профиль содержит FRI-плагин"
         assert "fri_port" not in text, "Симуляционный профиль содержит порт FRI"
         if getattr(action, "_Node__node_executable", None) == "gzserver":
-            assert "empty.sdf" in text, f"Сервер Gazebo запущен не с минимальным миром: {text}"
+            assert "workspace.sdf" in text, f"Сервер Gazebo запущен не с рабочим миром: {text}"
 print("simulation-ok")
 """
     simulation_out = _run_installed_python(ws, simulation_code)

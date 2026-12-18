@@ -11,7 +11,7 @@
         <visual name="">
             <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/tools/CameraHolder.dae" />
+                <mesh filename="package://iiwa_description/meshes/tools/CameraHolder.dae" />
             </geometry>
         </visual>
         <collision>
@@ -38,7 +38,7 @@
         <visual name="">
             <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/tools/patron.dae" />
+                <mesh filename="package://iiwa_description/meshes/tools/patron.dae" />
             </geometry>
         </visual>
         <collision>
@@ -59,7 +59,7 @@
         <visual name="">
             <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/tools/camera_corner.dae" />
+                <mesh filename="package://iiwa_description/meshes/tools/camera_corner.dae" />
             </geometry>
         </visual>
         <collision>
@@ -80,7 +80,7 @@
         <visual>
             <origin xyz="-0.06 0.0 0.0" rpy="0.0 0.0 0.0"/>
             <geometry>
-                <mesh filename="package://iiwa_description/resource/meshes/tools/cameraD455.dae" />
+                <mesh filename="package://iiwa_description/meshes/tools/cameraD455.dae" />
             </geometry>
         </visual>
         <collision>

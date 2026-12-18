@@ -1,0 +1,95 @@
+<?xml version="1.0"?>
+<!-- Локальная офлайн-модель стола CollaborativeRobotTable (эталон db2751b). -->
+<sdf version="1.6">
+  <model name="collaborative_robot_table">
+    <static>true</static>
+    <pose>0 0 -0.007 0 0 0</pose>
+    <link name="table">
+      <pose>0 0 0 0 0 0</pose>
+      <collision name="table_collision">
+        <pose>0 0 0.4035 0 0 0</pose>
+        <geometry>
+          <box><size>1.28 1.08 0.7926</size></box>
+        </geometry>
+      </collision>
+      <collision name="cabinet_collision">
+        <pose>-0.78 4.97601e-06 0.609998 1.5707939582711434 0 -1.5707922262251308</pose>
+        <geometry>
+          <box><size>0.66 0.96 0.28</size></box>
+        </geometry>
+      </collision>
+      <visual name="tabletop">
+        <pose>0 0 0.79 0 0 0</pose>
+        <geometry>
+          <box><size>1.28 1.08 0.02</size></box>
+        </geometry>
+        <material>
+          <ambient>0.8 0.8 0.8 1</ambient>
+          <diffuse>0.8 0.8 0.8 1</diffuse>
+          <specular>0.02 0.02 0.02 1</specular>
+          <pbr>
+            <metal>
+              <roughness>1.0</roughness>
+              <metalness>0.0</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <visual name="table_frame">
+        <pose>0 0 0 0 0 0</pose>
+        <geometry>
+          <mesh>
+            <uri>package://iiwa_description/meshes/environment/TableFrame.obj</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.57 0.57 0.57 1</ambient>
+          <diffuse>0.57 0.57 0.57 1</diffuse>
+          <specular>0.02 0.02 0.02 1</specular>
+        </material>
+      </visual>
+      <visual name="plate_under_robot">
+        <pose>-0.263 0 0.8 0 0 0</pose>
+        <geometry>
+          <mesh>
+            <uri>package://iiwa_description/meshes/environment/PlateUnderRobot.obj</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.517647 0.513726 0.568627 1</ambient>
+          <diffuse>0.517647 0.513726 0.568627 1</diffuse>
+          <specular>0.02 0.02 0.02 1</specular>
+        </material>
+      </visual>
+    </link>
+    <link name="cabinet">
+      <pose>-0.66 4.26e-06 0.099998 1.5707939582711434 0 -1.5707922262251308</pose>
+      <visual name="electric_cabinet">
+        <pose>-0.3135 0.19 0 0 0 0</pose>
+        <geometry>
+          <mesh>
+            <uri>package://iiwa_description/meshes/environment/ElectricCabinet.obj</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.57 0.57 0.57 1</ambient>
+          <diffuse>0.57 0.57 0.57 1</diffuse>
+          <specular>0.02 0.02 0.02 1</specular>
+        </material>
+      </visual>
+      <visual name="cabinet_frame">
+        <pose>0 0 0 0 0 0</pose>
+        <geometry>
+          <mesh>
+            <uri>package://iiwa_description/meshes/environment/CabinetFrame.obj</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.57 0.57 0.57 1</ambient>
+          <diffuse>0.57 0.57 0.57 1</diffuse>
+          <specular>0.02 0.02 0.02 1</specular>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

@@ -46,7 +46,7 @@ PROTO CollaborativeRobotTable [
                     }
                     geometry Mesh {
                       url [
-                        "./meshes/iiwaTable/ElectricCabinet.obj"
+                        "../../meshes/environment/iiwaTable/ElectricCabinet.obj"
                       ]
                     }
                   }
@@ -60,7 +60,7 @@ PROTO CollaborativeRobotTable [
                 }
                 geometry Mesh {
                   url [
-                    "./meshes/iiwaTable/CabinetFrame.obj"
+                    "../../meshes/environment/iiwaTable/CabinetFrame.obj"
                   ]
                 }
               }
@@ -95,7 +95,7 @@ PROTO CollaborativeRobotTable [
                 }
                 geometry Mesh {
                   url [
-                    "./meshes/iiwaTable/TableFrame.obj"
+                    "../../meshes/environment/iiwaTable/TableFrame.obj"
                   ]
                 }
               }
@@ -109,7 +109,7 @@ PROTO CollaborativeRobotTable [
                     }
                     geometry Mesh {
                       url [
-                        "./meshes/iiwaTable/PlateUnderRobot.obj"
+                        "../../meshes/environment/iiwaTable/PlateUnderRobot.obj"
                       ]
                     }
                   }

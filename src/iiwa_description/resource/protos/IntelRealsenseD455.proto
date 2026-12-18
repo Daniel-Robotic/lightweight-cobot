@@ -91,7 +91,7 @@ PROTO IntelRealsenseD455 [
         children [
           CadShape {
             url [
-              "./meshes/cameras/visual/IntelRealsenseD455.dae"
+              "../../meshes/tools/cameras/visual/IntelRealsenseD455.dae"
             ]
           }
         ]

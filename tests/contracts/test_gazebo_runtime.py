@@ -87,7 +87,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
         / "iiwa_description"
         / "gazebo"
         / "worlds"
-        / "empty.sdf",
+        / "workspace.sdf",
     ]
     if all(path.exists() for path in required_installed):
         return InstalledWorkspace(
@@ -688,14 +688,14 @@ def simulation_session(
         session.stop()
 
 
-def test_profile_points_to_installed_gazebo_empty_world(
+def test_profile_points_to_installed_gazebo_workspace_world(
     installed_workspace: InstalledWorkspace,
 ) -> None:
-    """Профиль iiwa_config указывает на установленный минимальный мир Gazebo."""
+    """Профиль iiwa_config указывает на установленный рабочий мир Gazebo."""
     setting = yaml.safe_load(_installed_setting(installed_workspace).read_text(encoding="utf-8"))
     world = setting["digital_twin"]["gazebo"]["world"]
-    assert world == "pkg://iiwa_description/gazebo/worlds/empty.sdf", (
-        f"Профиль iiwa_config должен ссылаться на pkg://iiwa_description/gazebo/worlds/empty.sdf, получено: {world}"
+    assert world == "pkg://iiwa_description/gazebo/worlds/workspace.sdf", (
+        f"Профиль iiwa_config должен ссылаться на pkg://iiwa_description/gazebo/worlds/workspace.sdf, получено: {world}"
     )
     installed_world = (
         installed_workspace.install
@@ -704,9 +704,11 @@ def test_profile_points_to_installed_gazebo_empty_world(
         / "iiwa_description"
         / "gazebo"
         / "worlds"
-        / "empty.sdf"
+        / "workspace.sdf"
     )
     assert installed_world.is_file(), f"Мир Gazebo не установлен в share: {installed_world}"
+    empty_world = installed_world.parent / "empty.sdf"
+    assert empty_world.is_file(), f"Минимальный мир empty.sdf не установлен: {empty_world}"
     root_setting = yaml.safe_load((REPO / "cobot-setting.yaml").read_text(encoding="utf-8"))
     assert root_setting["digital_twin"]["gazebo"]["world"] == world, (
         "cobot-setting.yaml и профиль iiwa_config должны указывать один и тот же мир Gazebo"
@@ -854,9 +856,8 @@ def test_unified_controller_clock_states_tf_and_trajectory(
     mesh_file = (
         description_parent
         / "iiwa_description"
-        / "resource"
         / "meshes"
-        / "iiwa"
+        / "robot"
         / "visual"
         / "base_link.DAE"
     )
@@ -1006,7 +1007,7 @@ def _set_pause(ws: InstalledWorkspace, env: dict[str, str], paused: bool) -> Non
     result = _bash(
         ws,
         env,
-        "gz service -s /world/empty/control "
+        "gz service -s /world/workspace/control "
         "--reqtype gz.msgs.WorldControl --reptype gz.msgs.Boolean "
         f"--timeout 5000 --req 'pause: {value}'",
         timeout=15,
