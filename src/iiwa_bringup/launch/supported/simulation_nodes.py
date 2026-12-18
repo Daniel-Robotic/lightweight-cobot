@@ -9,8 +9,11 @@
 
 from __future__ import annotations
 
+import atexit
+import json
 import math
 import os
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -140,6 +143,8 @@ def make_simulation_nodes(
     timeout: float,
     reason_file: str,
     on_ready_actions: list | None = None,
+    cameras: list | None = None,
+    camera_link_map: dict | None = None,
 ) -> list:
     """Возвращает действия сервера Gazebo, моста /clock, спавна модели и сторожа."""
     ready_actions = list(on_ready_actions or [])
@@ -147,6 +152,46 @@ def make_simulation_nodes(
     if not Path(world_path).is_file():
         raise FileNotFoundError(f"Не найден файл мира Gazebo: {world_path}")
     world_name = _world_name_from_sdf(world_path)
+
+    # Подготовка активных камер: сенсоры добавляются только во временный мир
+    # и/или URDF; выключенные камеры не создают сенсоров Gazebo.
+    from iiwa_utils.camera_profile import (
+        build_camera_node_payload,
+        prepare_runtime_world,
+        resolve_camera_configs,
+    )
+
+    if cameras is None:
+        entries = list(settings.digital_twin.gazebo.camera_entries)
+        cameras = resolve_camera_configs(
+            [entry.path for entry in entries],
+            [entry.points_enabled for entry in entries],
+        )
+    runtime_world_path = world_path
+    runtime_world_tmp = ""
+    runtime_world_dir = ""
+    if cameras:
+        runtime_world_dir = tempfile.mkdtemp(prefix="iiwa_cameras_world_")
+        # Имя файла мира сохраняется, чтобы диагностика и проверки видели
+        # исходный мир (например, workspace.sdf), но содержимое — с сенсорами.
+        runtime_world_tmp = os.path.join(runtime_world_dir, Path(world_path).name)
+        prepare_runtime_world(world_path, runtime_world_tmp, cameras)
+        runtime_world_path = runtime_world_tmp
+
+        def _cleanup_runtime_world() -> None:
+            """Удаляет временный мир с сенсорами камер и его каталог."""
+            if runtime_world_tmp:
+                try:
+                    Path(runtime_world_tmp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if runtime_world_dir:
+                try:
+                    os.rmdir(runtime_world_dir)
+                except OSError:
+                    pass
+
+        atexit.register(_cleanup_runtime_world)
 
     x, y, z, roll, pitch, yaw = _pose_xyz_rpy(settings.digital_twin.gazebo.pose)
 
@@ -156,7 +201,7 @@ def make_simulation_nodes(
         name="gazebo_server",
         output="screen",
         parameters=[{
-            "world_sdf_file": world_path,
+            "world_sdf_file": runtime_world_path,
             "world_sdf_string": "",
             "initial_sim_time": 0.0,
             "verbosity_level": 3,
@@ -240,6 +285,25 @@ def make_simulation_nodes(
     )
     ready_actions.append(simulation_node)
 
+    camera_node = None
+    if cameras:
+        payload = build_camera_node_payload(
+            cameras,
+            world_name,
+            str(settings.robot.name),
+            gazebo_link_map=camera_link_map,
+        )
+        camera_node = Node(
+            package="iiwa_simulation",
+            executable="iiwa_cameras",
+            name="iiwa_cameras",
+            output="screen",
+            parameters=[{
+                "camera_configs": json.dumps(payload, ensure_ascii=False),
+                "use_sim_time": True,
+            }],
+        )
+
     watchdog = Node(
         package="iiwa_bringup",
         executable="simulation_watchdog",
@@ -309,6 +373,7 @@ def make_simulation_nodes(
         clock_bridge,
         simulation_bridge,
         spawn_model,
+        *( [camera_node] if camera_node is not None else [] ),
         watchdog,
         RegisterEventHandler(OnProcessExit(target_action=server, on_exit=_on_server_exit)),
         RegisterEventHandler(OnProcessExit(target_action=spawn_model, on_exit=_on_spawn_exit)),

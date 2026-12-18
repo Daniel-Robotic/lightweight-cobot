@@ -130,48 +130,7 @@
         <child link="camera_optical_frame"/>
     </joint>
 
-    <gazebo reference="camera_optical_frame">
-        <sensor type="camera" name="camera_rgb">
-            <camera>
-                <horizontal_fov>1.3089969</horizontal_fov>
-                <image>
-                    <width>640</width>
-                    <height>480</height>
-                    <format>R8G8B8</format>
-                </image>
-                <clip>
-                    <near>0.1</near>
-                    <far>10.0</far>
-                </clip>
-                <noise>
-                    <type>gaussian</type>
-                    <stddev>0.005</stddev>
-                </noise>
-            </camera>
-        </sensor>
-
-        <sensor type="depth" name="camera_depth">
-            <camera>
-                <horizontal_fov>1.3089969</horizontal_fov>
-                <image>
-                    <width>640</width>
-                    <height>480</height>
-                </image>
-                <clip>
-                    <near>0.52</near>
-                    <far>6.0</far>
-                </clip>
-            </camera>
-            <range>
-                <min>0.52</min>
-                <max>6.0</max>
-                <resolution>0.001</resolution>
-            </range>
-            <noise>
-                <type>gaussian</type>
-                <stddev>0.02</stddev>
-            </noise>
-        </sensor>
-    </gazebo> 
+    <!-- Сенсор D455 ручной камеры добавляется из профиля камеры при запуске
+         симуляции (сенсор не запускается, если камера выключена). -->
 
 </robot>

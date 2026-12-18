@@ -26,8 +26,12 @@ digital_twin:
       position: "-0.25 0 0.79"
       orientation: "0 0 1 0"
     cameras:
+      - path: pkg://iiwa_config/config/cameras/d455_hand.yaml
+        enabled: true
+        points_enabled: true
       - path: pkg://iiwa_config/config/cameras/d455_top.yaml
         enabled: true
+        points_enabled: true
 
   rviz:
     config: pkg://iiwa_config/config/rviz/rviz_moveit.rviz

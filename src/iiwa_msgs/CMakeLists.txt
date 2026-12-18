@@ -13,6 +13,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/SceneSnapshot.msg"
   "srv/GetSimulationStatus.srv"
   "srv/ControlSimulation.srv"
+  "srv/ControlCamera.srv"
   "srv/CreateSceneObject.srv"
   "srv/UpdateSceneObject.srv"
   "srv/DeleteSceneObject.srv"

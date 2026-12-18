@@ -1,0 +1,28 @@
+# Профиль ручной камеры Intel RealSense D455 на инструменте patron.
+# Оптический кадр camera_optical_frame сохранён от этапа 04; сенсор
+# привязывается к нему при запуске через URDF/Gazebo.
+name: d455_hand
+id: d455_hand
+description: "Ручная D455 на patron; оптический кадр camera_optical_frame."
+enabled: true
+points_enabled: true
+optical_frame: camera_optical_frame
+mount:
+  type: link
+  link: camera_optical_frame
+  parent_link: camera_hand
+  # Сенсор совпадает с optical_frame; поворот под конвенцию Gazebo задаёт запуск.
+  position: [0.0, 0.0, 0.0]
+  orientation: [0.0, 0.0, 0.0, 1.0]
+camera:
+  width: 640
+  height: 480
+  horizontal_fov: 1.047
+  rgb_rate: 30.0
+  depth_rate: 30.0
+  clip_near: 0.1
+  clip_far: 6.0
+  depth_min: 0.1
+  depth_max: 6.0
+  rgb_noise_stddev: 0.0
+  depth_noise_stddev: 0.0

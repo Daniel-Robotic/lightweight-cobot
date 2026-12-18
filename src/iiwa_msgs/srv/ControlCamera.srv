@@ -1,0 +1,15 @@
+# Идентификатор камеры (например, d455_top или d455_hand)
+string id
+# Операция: status | enable | disable | enable_points | disable_points
+string operation
+---
+# Успешность операции
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Камера включена
+bool enabled
+# Поток облака точек включён
+bool points_enabled

@@ -78,3 +78,38 @@ Planning Scene не дублируются.
 `NOT_PAUSED`, `INVALID_SPEED_FACTOR`, `INVALID_OBJECT_ID`, `INVALID_SHAPE`,
 `INVALID_DIMENSIONS`, `INVALID_POSE`, `INVALID_PATH`, `INVALID_RADIUS`,
 `PATH_COLLISION`, `STALE_SCENE_REVISION`, `STALE_SCENE_EPOCH`.
+
+## Камеры RGB-D D455 (этап 06)
+
+Активные камеры задаются списком `digital_twin.gazebo.cameras` в настройках
+запуска. Запись поддерживает строку пути или словарь `{path, enabled,
+points_enabled}`; для выключенной камеры файл профиля не требуется.
+Профили `d455_hand.yaml` и `d455_top.yaml` лежат в
+`iiwa_config/config/cameras/` и задают разрешение 640×480, FOV, частоты,
+границы отсечения/диапазон глубины, нулевой шум, optical_frame, крепление и
+независимые флаги `enabled`/`points_enabled`.
+
+В симуляции сенсоры `rgbd_camera` добавляются только для включённых камер:
+верхняя — в копию мира (модель `d455_top`, оптическая ось +Z вниз), ручная —
+в URDF-описание робота на звено `camera_optical_frame` (цепочка
+`camera_hand` → `camera_optical_frame` сохранена). Выключенная камера не
+создаёт сенсор Gazebo и ROS-публикаторы.
+
+| Топик | Тип | Назначение |
+|---|---|---|
+| `/cameras/{id}/rgb` | `sensor_msgs/msg/Image` | RGB-кадр (`rgb8`, 640×480), метка симуляционного времени кадра. |
+| `/cameras/{id}/depth` | `sensor_msgs/msg/Image` | Глубина `32FC1` в метрах; невалидные/далёкие пиксели — `NaN`. |
+| `/cameras/{id}/camera_info` | `sensor_msgs/msg/CameraInfo` | Калибровка `K/D/R/P`, `frame_id` = optical_frame профиля. |
+| `/cameras/{id}/points` | `sensor_msgs/msg/PointCloud2` | Опциональное облако XYZ (`FLOAT32`) в оптическом кадре; только при `points_enabled: true`. |
+
+TF: верхняя камера публикует статический `world → d455_top_optical_frame`
+из профиля; ручная камера следует `base_link → … → camera_hand →
+camera_optical_frame` через `robot_state_publisher`. Верхняя частота по
+симуляционным меткам — 30 Гц RGB и 15 Гц глубина (прореживание по меткам).
+
+Сервис `/cameras/control` (`iiwa_msgs/srv/ControlCamera`) принимает `id` и
+операцию `status | enable | disable | enable_points | disable_points` и
+независимо управляет камерой и потоком точек. Отключение отписывает узел
+от gz-transport и убирает публикаторы, поэтому старые кадры не выдаются как
+новые. В headless-режиме без `DISPLAY` Ogre2 автоматически переходит на
+программный EGL-рендер; отдельный X-сервер не требуется.

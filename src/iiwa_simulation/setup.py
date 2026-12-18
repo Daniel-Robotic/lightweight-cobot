@@ -19,6 +19,7 @@ setup(
     entry_points={
         "console_scripts": [
             "iiwa_simulation = iiwa_simulation.node:main",
+            "iiwa_cameras = iiwa_simulation.cameras_node:main",
         ],
     },
 )

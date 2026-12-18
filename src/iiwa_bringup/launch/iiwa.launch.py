@@ -94,8 +94,24 @@ def _runtime_setup(context, *args, **kwargs):
 
     description_path = settings.robot.description
     use_sim_time = simulate
+    active_cameras = []
+    camera_link_map = {}
 
     if simulate:
+        # Камеры разрешаются только в симуляционном профиле; выключенные
+        # записи не создают сенсоров и публикаторов.
+        from iiwa_utils.camera_profile import (
+            inject_link_cameras_into_urdf,
+            resolve_camera_configs,
+            resolve_gazebo_link_map,
+        )
+
+        entries = list(settings.digital_twin.gazebo.camera_entries)
+        active_cameras = resolve_camera_configs(
+            [entry.path for entry in entries],
+            [entry.points_enabled for entry in entries],
+        )
+        camera_link_map = {}
         xacro_args = {
             "initial_positions_file": settings.controller.moveit.initial_positions,
             "simulate": "true",
@@ -116,6 +132,11 @@ def _runtime_setup(context, *args, **kwargs):
         robot_name=settings.robot.name,
         xacro_args=xacro_args,
     )
+    if simulate and active_cameras:
+        robot_description = inject_link_cameras_into_urdf(
+            robot_description, active_cameras
+        )
+        camera_link_map = resolve_gazebo_link_map(robot_description, active_cameras)
 
     # Публикация описания робота
     setup.append(Node(
@@ -196,6 +217,8 @@ def _runtime_setup(context, *args, **kwargs):
             timeout=simulation_timeout,
             reason_file=reason_file,
             on_ready_actions=[*moveit_nodes, *rviz_nodes, *optional_nodes],
+            cameras=active_cameras,
+            camera_link_map=camera_link_map,
         )
     else:
         setup.append(controllers_include)

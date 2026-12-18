@@ -10,11 +10,13 @@ import copy
 import math
 import os
 import warnings
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
 import yaml
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
+
+from .camera_profile import CameraProfileError, load_camera_profile
 
 T = TypeVar("T")
 
@@ -79,12 +81,21 @@ class PoseCfg:
 
 
 @dataclass(frozen=True)
+class CameraOptionCfg:
+    """Активная запись камеры из digital_twin.gazebo.cameras."""
+
+    path: str
+    points_enabled: Optional[bool] = None
+
+
+@dataclass(frozen=True)
 class GazeboCfg:
     """Параметры мира, позы и камер цифрового двойника Gazebo."""
 
     world: str
     pose: PoseCfg
     cameras: List[str]
+    camera_entries: List[CameraOptionCfg] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -784,18 +795,37 @@ def _parse_pose(raw: Any, key: str) -> PoseCfg:
     return PoseCfg(position=position, orientation=orientation)
 
 
-def _parse_cameras(raw: Any, settings_dir: str, key: str) -> List[str]:
-    """Разбирает список камер, пропуская выключенные записи без файлов."""
+def _parse_cameras(
+    raw: Any,
+    settings_dir: str,
+    key: str,
+) -> Tuple[List[str], List[CameraOptionCfg]]:
+    """Разбирает список камер, пропуская выключенные записи без файлов.
+
+    Поддерживается обратная совместимость со строкой пути и словарём
+    {path, enabled}; дополнительный ключ points_enabled (или publish_points)
+    независимо управляет потоком облака точек.
+    """
     values = _as_list(raw if raw is not None else [], key)
     cameras: List[str] = []
+    entries: List[CameraOptionCfg] = []
     for index, item in enumerate(values):
         item_key = f"{key}[{index}]"
+        points_enabled: Optional[bool] = None
         if isinstance(item, str):
             enabled = True
             raw_path: Any = item
             path_key = item_key
         elif isinstance(item, dict):
             enabled = _as_bool(item.get("enabled", True), f"{item_key}.enabled")
+            if "points_enabled" in item:
+                points_enabled = _as_bool(
+                    item.get("points_enabled"), f"{item_key}.points_enabled"
+                )
+            elif "publish_points" in item:
+                points_enabled = _as_bool(
+                    item.get("publish_points"), f"{item_key}.publish_points"
+                )
             if not enabled:
                 continue
             raw_path = item.get("path", item.get("config", item.get("file")))
@@ -812,10 +842,10 @@ def _parse_cameras(raw: Any, settings_dir: str, key: str) -> List[str]:
             )
         if not enabled:
             continue
-        cameras.append(
-            resolve_path(_as_str(raw_path, path_key), settings_dir, key=path_key)
-        )
-    return cameras
+        resolved = resolve_path(_as_str(raw_path, path_key), settings_dir, key=path_key)
+        cameras.append(resolved)
+        entries.append(CameraOptionCfg(path=resolved, points_enabled=points_enabled))
+    return cameras, entries
 
 
 def _parse_web(raw: Optional[Dict[str, Any]], settings_dir: str) -> WebCfg:
@@ -1025,7 +1055,7 @@ def build_settings(
     dt_raw = _require_mapping(raw, "digital_twin")
     gazebo_raw = _require_mapping(dt_raw, "gazebo")
     world_key = "digital_twin.gazebo.world"
-    cameras = _parse_cameras(
+    cameras, camera_entries = _parse_cameras(
         gazebo_raw.get("cameras", []),
         settings_dir,
         "digital_twin.gazebo.cameras",
@@ -1038,6 +1068,7 @@ def build_settings(
         ),
         pose=_parse_pose(gazebo_raw.get("pose"), "digital_twin.gazebo.pose"),
         cameras=cameras,
+        camera_entries=camera_entries,
     )
     rviz_raw = _require_mapping(dt_raw, "rviz")
     rviz = RvizCfg(
@@ -1188,8 +1219,16 @@ def build_settings(
         object.__setattr__(settings, "_migration_hints", migration_hints)
 
     if check_files:
-        for index, cam_path in enumerate(settings.digital_twin.gazebo.cameras):
-            assert_file(cam_path, f"digital_twin.gazebo.cameras[{index}]")
+        for index, entry in enumerate(settings.digital_twin.gazebo.camera_entries):
+            key = f"digital_twin.gazebo.cameras[{index}]"
+            assert_file(entry.path, key)
+            try:
+                load_camera_profile(entry.path)
+            except CameraProfileError as exc:
+                raise SettingsError(
+                    SettingsErrorCode.INVALID_VALUE,
+                    f"Некорректный профиль камеры '{key}' ({entry.path}): {exc}",
+                ) from exc
 
         assert_file(settings.robot.description, "robot.description")
         assert_file(settings.digital_twin.gazebo.world, "digital_twin.gazebo.world")
