@@ -19,16 +19,55 @@ from supported.rviz_nodes import make_rviz_nodes
 from supported.optional_nodes import make_foxglove_node, make_web_server_node
 
 
+# Таймер контроллера для текущего запуска Webots до перехода на Gazebo на этапе 03.
+_WEBOTS_CONTROLLER_TIMER = "50"
+
+
+def _context_value(context, name: str) -> str:
+    """Возвращает значение аргумента запуска или пустую строку, если он не задан."""
+    value = context.launch_configurations.get(name)
+    return "" if value is None else str(value)
+
+
+def _runtime_overrides(context) -> dict:
+    """Собирает временные переопределения runtime из аргументов запуска."""
+    overrides = {}
+    runtime_mode = _context_value(context, "runtime_mode").strip()
+    runtime_backend = _context_value(context, "runtime_backend").strip()
+    runtime_viewer = _context_value(context, "runtime_viewer").strip()
+    if runtime_mode:
+        overrides["runtime.mode"] = runtime_mode
+    else:
+        simulate = _context_value(context, "simulate").strip().lower()
+        if simulate != "":
+            overrides["runtime.mode"] = (
+                "simulation" if simulate in ("true", "1", "yes", "да") else "real"
+            )
+    if runtime_backend:
+        overrides["runtime.backend"] = runtime_backend
+    if runtime_viewer:
+        overrides["runtime.viewer"] = runtime_viewer
+    return overrides
+
+
+def resolve_launch_settings(context):
+    """Единый резолвер эффективных настроек launch без записи в YAML."""
+    settings_path = _context_value(context, "setting")
+    if not settings_path:
+        settings_path = LaunchConfiguration("setting").perform(context)
+    return setting_loader.build_settings(
+        settings_path=settings_path,
+        check_files=True,
+        overrides=_runtime_overrides(context),
+    )
+
+
 def _runtime_setup(context, *args, **kwargs):
-    """Формирует действия запуска в зависимости от профиля simulate."""
+    """Формирует действия запуска в зависимости от эффективного профиля runtime."""
     setup = []
 
-    simulate = LaunchConfiguration("simulate").perform(context) in ("true", "1", "yes")
-
-    settings = setting_loader.build_settings(
-        settings_path=LaunchConfiguration("setting").perform(context),
-        check_files=True,
-    )
+    settings = resolve_launch_settings(context)
+    simulate = settings.runtime.mode == "simulation"
 
     joint_limits_ros2 = converter.wrap_for_ros2_params(
         settings.controller.moveit.joint_limits,
@@ -85,10 +124,10 @@ def _runtime_setup(context, *args, **kwargs):
             launch_arguments={
                 "robot_name": str(settings.robot.name),
                 "description": str(settings.robot.description),
-                "world": str(settings.digital_twin.webots.world),
-                "transform": str(settings.digital_twin.webots.transform),
-                "rotation": str(settings.digital_twin.webots.rotation),
-                "controller_timer": str(settings.digital_twin.webots.controller_timer),
+                "world": str(settings.digital_twin.gazebo.world),
+                "transform": str(settings.digital_twin.gazebo.pose.position),
+                "rotation": str(settings.digital_twin.gazebo.pose.orientation),
+                "controller_timer": _WEBOTS_CONTROLLER_TIMER,
                 "controller": str(settings.controller.controller_path),
                 "initial_positions_file": str(settings.controller.moveit.initial_positions),
             }.items(),
@@ -107,9 +146,9 @@ def _runtime_setup(context, *args, **kwargs):
             "initial_positions_file": settings.controller.moveit.initial_positions,
             "controller_path": settings.controller.controller_path,
             "simulate": "true",
-            "transform": str(settings.digital_twin.webots.transform),
-            "rotation": str(settings.digital_twin.webots.rotation),
-            "controller_timer": str(settings.digital_twin.webots.controller_timer),
+            "transform": str(settings.digital_twin.gazebo.pose.position),
+            "rotation": str(settings.digital_twin.gazebo.pose.orientation),
+            "controller_timer": _WEBOTS_CONTROLLER_TIMER,
         }
     else:
         controller_args = {
@@ -171,9 +210,30 @@ def generate_launch_description():
         description="Путь к файлу настроек",
     )
 
+    declare_runtime_mode = DeclareLaunchArgument(
+        name="runtime_mode",
+        default_value="",
+        description="Временное переопределение runtime.mode: simulation | real",
+    )
+
+    declare_runtime_backend = DeclareLaunchArgument(
+        name="runtime_backend",
+        default_value="",
+        description="Временное переопределение runtime.backend: local | docker",
+    )
+
+    declare_runtime_viewer = DeclareLaunchArgument(
+        name="runtime_viewer",
+        default_value="",
+        description="Временное переопределение runtime.viewer: web | gui | headless",
+    )
+
     return LaunchDescription([
         declare_simulate,
         declare_rviz,
         declare_setting,
+        declare_runtime_mode,
+        declare_runtime_backend,
+        declare_runtime_viewer,
         OpaqueFunction(function=_runtime_setup),
     ])

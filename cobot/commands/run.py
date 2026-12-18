@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from cobot import process, ui
-from cobot import privilege
+from cobot import privilege, runtime_settings
 from cobot.ui import done, header
 from cobot.commands.local_setup import (
     _WEBOTS_VERSION,
@@ -110,16 +110,42 @@ def _find_image(candidates: List[str]) -> Optional[str]:
     return None
 
 
+def _resolve_launch_settings(mode: str, backend: str):
+    """Проверяет эффективные настройки CLI до запуска любых процессов.
+
+    Временные переопределения runtime передаются в общий загрузчик и не
+    записываются в cobot-setting.yaml.
+    """
+    runtime_mode = "simulation" if mode == "webots" else "real"
+    try:
+        return runtime_settings.resolve_runtime_settings(
+            _CONFIG_PATH,
+            mode=runtime_mode,
+            backend=backend,
+            check_files=True,
+        )
+    except Exception as exc:
+        ui.error(f"Настройки запуска отклонены: {exc}")
+        raise SystemExit(2) from exc
+
+
 # Local (non-Docker) launch
 # Локальный (не Docker) запуск
-def _run_local(mode: str) -> None:
+def _run_local(mode: str, settings=None) -> None:
     """Launch iiwa.launch.py natively. The whole ros2 launch tree runs in its own
     session so a single Ctrl-C tears down every node cleanly.
     Запускает iiwa.launch.py нативно. Всё дерево ros2 launch работает в своей сессии,
     поэтому один Ctrl-C аккуратно завершает каждый узел.
     """
+    if settings is None:
+        settings = _resolve_launch_settings(mode, "local")
     config = str(_CONFIG_PATH)
-    ros_cmd = f"ros2 launch iiwa_bringup iiwa.launch.py setting:={config}"
+    ros_cmd = (
+        f"ros2 launch iiwa_bringup iiwa.launch.py setting:={config} "
+        f"runtime_mode:={settings.runtime.mode} "
+        f"runtime_backend:={settings.runtime.backend} "
+        f"runtime_viewer:={settings.runtime.viewer}"
+    )
     if mode == "webots":
         ros_cmd += " simulate:=1"
 
@@ -150,17 +176,22 @@ def _run_local(mode: str) -> None:
 
 # Docker launch
 # Запуск в Docker
-def _run_docker(image: str, mode: str, gpu: str) -> None:
+def _run_docker(image: str, mode: str, gpu: str, settings=None) -> None:
     """Launch iiwa.launch.py inside a Docker container, forwarding X11/GPU for Webots.
     The container is stopped with ``docker kill`` on Ctrl-C.
     Запускает iiwa.launch.py внутри Docker-контейнера, пробрасывая X11/GPU для Webots.
     Контейнер останавливается через ``docker kill`` по Ctrl-C.
     """
+    if settings is None:
+        settings = _resolve_launch_settings(mode, "docker")
     container = _CONTAINER_WEBOTS if mode == "webots" else _CONTAINER_CONTROLLER
 
     ros_cmd = (
         "source /ros2_ws/install/setup.bash && "
-        f"ros2 launch iiwa_bringup iiwa.launch.py setting:={_CONFIG_IN_CONTAINER}"
+        f"ros2 launch iiwa_bringup iiwa.launch.py setting:={_CONFIG_IN_CONTAINER} "
+        f"runtime_mode:={settings.runtime.mode} "
+        f"runtime_backend:={settings.runtime.backend} "
+        f"runtime_viewer:={settings.runtime.viewer}"
     )
     if mode == "webots":
         ros_cmd += " simulate:=1"
@@ -235,6 +266,7 @@ def _local_flow(args: argparse.Namespace) -> None:
     if mode_v is None:
         return
     mode = "webots" if mode_v == "Симулятор Webots" else "controller"
+    settings = _resolve_launch_settings(mode, "local")
 
     if mode == "webots" and not webots_installed():
         if not ui.confirm(f"Webots {_WEBOTS_VERSION} не установлен. Установить сейчас?",
@@ -255,7 +287,7 @@ def _local_flow(args: argparse.Namespace) -> None:
         if not privilege.ensure_sudo() or not build_workspace():
             return
 
-    _run_local(mode)
+    _run_local(mode, settings)
 
 
 def _docker_flow(args: argparse.Namespace) -> None:
@@ -274,6 +306,7 @@ def _docker_flow(args: argparse.Namespace) -> None:
     if mode_v is None:
         return
     mode = "webots" if mode_v == "Симулятор Webots" else "controller"
+    settings = _resolve_launch_settings(mode, "docker")
 
     candidates = _WEBOTS_IMAGES if mode == "webots" else _CONTROLLER_IMAGES
     image = _find_image(candidates)
@@ -287,7 +320,7 @@ def _docker_flow(args: argparse.Namespace) -> None:
         return
 
     gpu = _detect_gpu() if mode == "webots" else "software"
-    _run_docker(image, mode, gpu)
+    _run_docker(image, mode, gpu, settings)
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:

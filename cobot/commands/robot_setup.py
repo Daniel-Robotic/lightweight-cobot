@@ -124,12 +124,23 @@ _BLOCKS: List[_Block] = [
         ],
     ),
     _Block(
-        yaml_key="digital_twin",
-        title="Цифровой двойник (Webots / RViz)",
+        yaml_key="runtime",
+        title="Режим запуска",
         fields=[
-            _Field("webots.transform", "Трансформ робота в сцене Webots (x y z, метры):", "-0.25 0 0.79"),
-            _Field("webots.rotation", "Поворот робота в сцене Webots (ax ay az угол):", "0 0 1 0"),
-            _Field("webots.controller_timer", "Шаг таймера контроллера Webots (мс):", "50"),
+            _Field("mode", "Режим оборудования:", "simulation",
+                   options=["simulation", "real"]),
+            _Field("backend", "Среда запуска:", "local",
+                   options=["local", "docker"]),
+            _Field("viewer", "Отображение:", "web",
+                   options=["web", "gui", "headless"]),
+        ],
+    ),
+    _Block(
+        yaml_key="digital_twin",
+        title="Цифровой двойник (Gazebo / RViz)",
+        fields=[
+            _Field("gazebo.pose.position", "Позиция робота в сцене Gazebo (x y z, метры):", "-0.25 0 0.79"),
+            _Field("gazebo.pose.orientation", "Ориентация робота в сцене Gazebo (ось и угол):", "0 0 1 0"),
         ],
     ),
     _Block(
@@ -259,6 +270,8 @@ def _run_wizard(data: Any, blocks: List[_Block]) -> bool:
         ui.header(f"Блок {bi + 1}/{total}", block.title)
         if not ui.confirm(f"Настроить {block.title}?", default=True):
             continue
+        if block.yaml_key not in data or data[block.yaml_key] is None:
+            data[block.yaml_key] = {}
         for fi, f in enumerate(block.fields):
             yaml_val = _get_nested(data[block.yaml_key], f.key)
             current = str(yaml_val) if yaml_val is not None else str(f.default)

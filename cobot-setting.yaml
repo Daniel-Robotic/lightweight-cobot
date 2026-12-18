@@ -1,3 +1,8 @@
+# Пользовательская точка входа настроек запуска.
+# Приоритет: CLI выше этого файла, этот файл выше профиля iiwa_config,
+# профиль выше встроенных значений. Вложенные списки заменяются целиком.
+profile: pkg://iiwa_config/config/setting.yaml
+
 robot:
   name: "iiwa7"
   ip: "192.170.10.2"
@@ -8,17 +13,21 @@ robot:
   active_controller: "jtc"  # "jtc" = MoveIt/JointTrajectoryController, "forward" = ForwardCommandController
   description: pkg://iiwa_description/urdf/iiwa7.urdf.xacro
 
+runtime:
+  mode: "simulation"   # simulation | real
+  backend: "local"     # local | docker
+  viewer: "web"        # web | gui | headless
 
 digital_twin:
-  webots:
+  gazebo:
+    # До этапа 03 мир временно указывает на существующий ресурс Webots.
     world: pkg://iiwa_description/worlds/iiwa.wbt
-    # world: pkg://iiwa_description/worlds/simple_world.wbt
-    transform: "-0.25 0 0.79"
-    rotation: "0 0 1 0"
-    controller_timer: "50"
-
+    pose:
+      position: "-0.25 0 0.79"
+      orientation: "0 0 1 0"
     cameras:
-    - pkg://iiwa_config/config/cameras/d455_top.yaml
+      - path: pkg://iiwa_config/config/cameras/d455_top.yaml
+        enabled: true
 
   rviz:
     config: pkg://iiwa_config/config/rviz/rviz_moveit.rviz
@@ -34,7 +43,6 @@ controller:
     initial_positions: pkg://iiwa_config/config/moveit/initial_positions.yaml
     moveit_controllers: pkg://iiwa_config/config/moveit/moveit_controllers.yaml
     moveit_cpp: pkg://iiwa_config/config/moveit/moveit_cpp.yaml
-
 
 tool:
   active: "patron"            # Активный инструмент: none | patron | ... (из tools.yaml)
@@ -59,8 +67,8 @@ foxglove:
   debug: false # Включить подробное логирование bridge-процесса
   address: 0.0.0.0  # Адрес, на котором слушает сервер. 0.0.0.0 — все интерфейсы, 127.0.0.1 — только локально
   tls: false # Включить TLS-шифрование соединения (нужны certfile + keyfile)
-  certfile: "" # Путь к SSL-сертификату (нужен только при tls: true)Путь к SSL-сертификату (нужен только при tls: true)
-  keyfile: "" # Путь к SSL-сертификату (нужен только при tls: true)
+  certfile: "" # Путь к SSL-сертификату (нужен только при tls: true)
+  keyfile: "" # Путь к приватному ключу SSL (нужен только при tls: true)
   topic_whitelist: ['.*'] # Regex-список топиков, которые bridge публикует клиенту
   param_whitelist: ['.*'] # Regex-список ROS-параметров, видимых клиенту
   service_whitelist: ['.*'] # Regex-список сервисов, доступных клиенту
@@ -71,12 +79,12 @@ foxglove:
   send_buffer_limit: 10000000 # Максимальный размер буфера отправки в байтах (защита от OOM при медленном клиенте)
   use_sim_time: false # Использовать симуляционное время /clock вместо системного
   capabilities:  # Список возможностей, открытых клиенту
-  - clientPublish
-  - parameters
-  - parametersSubscribe
-  - services
-  - connectionGraph
-  - assets
+    - clientPublish
+    - parameters
+    - parametersSubscribe
+    - services
+    - connectionGraph
+    - assets
   include_hidden: false # Показывать клиенту скрытые топики и сервисы (начинаются с _)
   asset_uri_allowlist: ['^package://(?:[-\w%]+/)*[-\w%.]+\.(?:dae|fbx|glb|gltf|jpeg|jpg|mtl|obj|png|stl|tif|tiff|urdf|webp|xacro)$'] # Regex-список URI вида package://..., из которых bridge разрешает отдавать файлы-ассеты (URDF, mesh и т.п.)
   ignore_unresponsive_param_nodes: true # Не падать, если нода не отвечает на запросы параметров (защита от зависания при старте)

@@ -12,7 +12,8 @@ def make_simulation_nodes(settings) -> list:
 
     Если камеры не заданы в настройках — возвращает пустой список.
     """
-    if not settings.digital_twin.webots.cameras:
+    cameras = settings.digital_twin.gazebo.cameras
+    if not cameras:
         return []
 
     # Импортируем Webots-контроллер только при наличии камер в симуляции.
@@ -24,12 +25,12 @@ def make_simulation_nodes(settings) -> list:
         name="camera_spawner",
         output="screen",
         parameters=[{
-            "camera_configs": json.dumps(settings.digital_twin.webots.cameras)
+            "camera_configs": json.dumps(cameras)
         }],
     )
 
     camera_controllers = []
-    for cam_path in settings.digital_twin.webots.cameras:
+    for cam_path in cameras:
         cam_cfg = load_camera_config(cam_path)
         camera_controllers.append(WebotsController(
             robot_name=f"{cam_cfg.name}_robot",
