@@ -80,9 +80,12 @@ def _simulation_timeout(context) -> float:
 def _motion_manager_settings(context, simulate: bool) -> tuple[bool, int, str]:
     """Читает явное включение Motion Manager и вычисляет домен привода.
 
-    По умолчанию новый путь исполнения выключен до приёмки этапа 09.
-    В изолированном симуляционном профиле motion_manager:=true включает
-    диспетчер движения и помещает контроллер привода в отдельный ROS_DOMAIN_ID.
+    В симуляционном профиле motion_manager:=true включает Motion Manager
+    этапа 09 и помещает контроллер привода в отдельный ROS_DOMAIN_ID.
+    Явное включение сохранено после приёмки 09: контракты этапов 03/06/07
+    проверяют прямой доступ к контроллеру в едином домене и не должны
+    ослабляться; физический профиль FRI не затрагивается, а этапы 12/15
+    используют motion_manager:=true как штатный путь симуляционного исполнения.
     """
     raw = _context_value(context, "motion_manager").strip().lower()
     enabled = raw in ("true", "1", "yes", "да", "on")
@@ -343,7 +346,7 @@ def generate_launch_description():
     declare_motion_manager = DeclareLaunchArgument(
         name="motion_manager",
         default_value="false",
-        description="Явно включить Motion Manager и изоляцию привода (только симуляция)",
+        description="Явно включить Motion Manager этапа 09 и изоляцию привода (только симуляция; штатный путь этапов 12/15)",
     )
 
     declare_motion_drive_domain = DeclareLaunchArgument(

@@ -1,0 +1,28 @@
+# Расчёт тормозного профиля Ruckig с конечными v=a=0
+float64[] initial_position
+float64[] initial_velocity
+float64[] initial_acceleration
+float64[] max_velocity
+float64[] max_acceleration
+float64[] max_jerk
+float64[] min_position
+float64[] max_position
+# Период дискретизации траектории [с]
+float64 sample_period
+# Запас до границ положения [рад]
+float64 path_margin
+# Максимальная допустимая длительность торможения [с]
+float64 max_duration
+---
+bool success
+string code
+string message
+moveit_msgs/RobotTrajectory trajectory
+float64 duration
+float64[] stop_positions
+float64[] stop_velocities
+float64[] stop_accelerations
+float64[] path_length
+float64 max_velocity
+float64 max_acceleration
+float64 max_jerk

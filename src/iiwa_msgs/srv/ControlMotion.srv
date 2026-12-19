@@ -1,5 +1,5 @@
 # Управление диспетчером движения
-# Операция: status | lock | unlock | stop | stop_and_lock | reset_fault | clear_tasks
+# Операция: status | lock | unlock | stop | stop_and_lock | reset | reset_fault | clear_tasks
 string operation
 # Причина операции для журнала
 string reason

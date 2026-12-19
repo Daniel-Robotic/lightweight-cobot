@@ -129,6 +129,7 @@ class MoveitCfg:
     initial_positions: str
     moveit_controllers: str
     moveit_cpp: str
+    controlled_stop: str
 
 
 @dataclass(frozen=True)
@@ -1156,6 +1157,18 @@ def build_settings(
             settings_dir,
             key="controller.moveit.moveit_cpp",
         ),
+        controlled_stop=resolve_path(
+            _as_str(
+                require(
+                    moveit_raw,
+                    "controlled_stop",
+                    "controller.moveit.controlled_stop",
+                ),
+                "controller.moveit.controlled_stop",
+            ),
+            settings_dir,
+            key="controller.moveit.controlled_stop",
+        ),
     )
     controller = ControllerCfg(
         controller_path=resolve_path(
@@ -1247,6 +1260,10 @@ def build_settings(
             "controller.moveit.moveit_controllers",
         )
         assert_file(settings.controller.moveit.moveit_cpp, "controller.moveit.moveit_cpp")
+        assert_file(
+            settings.controller.moveit.controlled_stop,
+            "controller.moveit.controlled_stop",
+        )
         if settings.web.enabled:
             assert_file(settings.web.endpoints, "web.endpoints")
             assert_file(settings.web.joint_limits, "web.joint_limits")

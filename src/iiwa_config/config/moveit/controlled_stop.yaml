@@ -1,0 +1,148 @@
+# Профиль управляемого торможения (этап 09).
+# Единицы: положение — рад, скорость — рад/с, ускорение — рад/с^2,
+# рывок — рад/с^3, время — с. Пределы по суставам согласованы с
+# joint_limits.yaml и паспортными ограничениями KUKA LBR iiwa 7 R800;
+# braking.* задаёт долю использования этих пределов (1.0 — полный предел).
+# Значения зафиксированы до прогонов приёмки и не подбираются по тестам.
+schema: controlled-stop-profile-v1
+units:
+  position: "рад"
+  velocity: "рад/с"
+  acceleration: "рад/с^2"
+  jerk: "рад/с^3"
+  time: "с"
+
+# Пределы соответствуют src/iiwa_config/config/moveit/joint_limits.yaml.
+joint_limits:
+  joint1:
+    min_position: -2.97
+    max_position: 2.97
+    max_velocity: 1.71
+    max_acceleration: 8.5521
+    max_jerk: 85.0
+  joint2:
+    min_position: -2.10
+    max_position: 2.10
+    max_velocity: 1.71
+    max_acceleration: 8.5521
+    max_jerk: 85.0
+  joint3:
+    min_position: -2.97
+    max_position: 2.97
+    max_velocity: 1.75
+    max_acceleration: 8.7266
+    max_jerk: 87.0
+  joint4:
+    min_position: -2.10
+    max_position: 2.10
+    max_velocity: 2.27
+    max_acceleration: 11.3446
+    max_jerk: 113.0
+  joint5:
+    min_position: -2.97
+    max_position: 2.97
+    max_velocity: 2.44
+    max_acceleration: 12.2173
+    max_jerk: 122.0
+  joint6:
+    min_position: -2.10
+    max_position: 2.10
+    max_velocity: 3.14
+    max_acceleration: 15.7080
+    max_jerk: 157.0
+  joint7:
+    min_position: -3.05
+    max_position: 3.05
+    max_velocity: 3.14
+    max_acceleration: 15.7080
+    max_jerk: 157.0
+
+braking:
+  # Доля от паспортных пределов, используемая Ruckig для торможения.
+  velocity_scale: 1.0
+  acceleration_scale: 1.0
+  jerk_scale: 1.0
+
+# Циклический уровень: 200 Гц команда (совпадает с update_rate контроллера),
+# 50 Гц контроль обратной связи и запись трассы.
+sampling:
+  trajectory_period: 0.005
+  feedback_period: 0.02
+  trace_period: 0.02
+
+# Оценка производных по измерениям /joint_states:
+# q — позиция из сообщения, v — скорость из сообщения (при отсутствии —
+# центральная разность позиций), a — наклон линейной регрессии v(t) по окну
+# acceleration_window методом наименьших квадратов, j — наклон регрессии
+# a(t) по окну jerk_window. Это фильтрует шум квантования 50 Гц.
+# Формулы оценки производных по измерениям:
+#   q_i(t_k) — position из /joint_states;
+#   v_i(t_k) — velocity из /joint_states (при отсутствии — разность q);
+#   a_i = sum((t_k - t_mean) * (v_i(t_k) - v_mean)) /
+#         sum((t_k - t_mean)^2) по окну acceleration_window;
+#   j_i — такой же наклон линейной регрессии a_i(t) по окну jerk_window.
+derivatives:
+  position_source: joint_states_position
+  velocity_source: joint_states_velocity
+  acceleration_method: least_squares_slope_of_velocity
+  acceleration_window: 0.12
+  jerk_method: least_squares_slope_of_acceleration
+  jerk_window: 0.12
+  min_samples: 3
+
+# Задержки, рассогласование команды и измерения, свежесть обратной связи.
+# Оценка задержки: подбор сдвига lag в [0; max_command_measurement_delay],
+# минимизирующий max_i |q_cmd(t_now - lag) - q_meas(t_now)|; затем прогноз
+# измеренного состояния на lag вперёд сравнивается с последней командой
+# по q, v, a с допусками command_*_mismatch.
+# Переход к торможению: Ruckig получает состояние из согласованной команды
+# (или прогноза измерения) и строит позиционный профиль с конечными v=a=0,
+# покомпонентными max_velocity/max_acceleration/max_jerk и проверкой всего
+# тормозного пути с запасом limits.path_margin до границ суставов.
+feedback:
+  # Нет свежих данных хотя бы по одному суставу дольше этого времени — FAULT.
+  stale_timeout: 0.30
+  # Максимальная оцениваемая задержка между командой и измерением [с].
+  max_command_measurement_delay: 0.15
+  # Априорная задержка измерительного тракта для прогноза [с].
+  transport_delay: 0.02
+  # Допустимое рассогласование последней заданной и измеренной скорости/ускорения.
+  command_position_mismatch: 0.08
+  command_velocity_mismatch: 0.35
+  command_acceleration_mismatch: 2.50
+
+# Контроль следования тормозному профилю во время торможения.
+tracking:
+  max_position_error: 0.12
+  max_velocity_error: 0.50
+
+# Подтверждение покоя: свежие измерения всех семи осей, |v| не выше порога,
+# дрейф положения не выше порога непрерывно в течение окна:
+#   age_j = t_sim - t_stamp_j <= feedback.stale_timeout;
+#   max_j |v_j| <= rest.velocity_threshold;
+#   max_j |q_j(t) - q_j(t_anchor)| <= rest.position_drift_threshold
+# непрерывно не менее rest.window (плюс один период обратной связи).
+rest:
+  velocity_threshold: 0.02
+  position_drift_threshold: 0.003
+  window: 0.30
+  settle_timeout: 1.50
+
+# Таймауты стадии торможения и останова в целом.
+timeouts:
+  braking: 3.00
+  stop: 4.50
+
+# Проверка всего тормозного пути: запас до границ положения и допуски
+# измерения/проверки лимитов.
+limits:
+  path_margin: 0.05
+  position_tolerance: 0.002
+  velocity_tolerance: 0.05
+  acceleration_tolerance: 0.30
+  jerk_tolerance: 5.00
+
+# Запись трасс: файл JSON Lines, каталог задаётся параметром узла stop_trace_dir.
+trace:
+  format: iiwa-motion-trace-v1
+  keep: 20

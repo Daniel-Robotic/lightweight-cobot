@@ -223,19 +223,49 @@ async def send_csv_trajectory(
     return {"status": "sent", "points": len(rows), "filename": file.filename, **result}
 
 
-def send_stop_trajectory() -> None:
-    """Останавливает движение через контролируемый останов Motion Manager."""
+def request_motion_stop(
+    reason: str = "Останов движения из веб-интерфейса",
+    operation: str = "stop",
+) -> dict:
+    """Единый останов через Motion Manager: запрос и отличие от результата."""
     request = ControlMotion.Request()
-    request.operation = "stop"
-    request.reason = "Останов движения из веб-интерфейса"
+    request.operation = str(operation or "stop")
+    request.reason = str(reason or "Останов движения из веб-интерфейса")
     try:
         response = get_bridge().call_service(
-            ControlMotion, "/motion/control", request, timeout=10.0
+            ControlMotion, "/motion/control", request, timeout=15.0
         )
     except (RuntimeError, TimeoutError) as exc:
-        _log(f"[stop] Motion Manager недоступен: {exc}")
-        return
+        message = f"Motion Manager недоступен для останова: {exc}"
+        _log(f"[stop] отказ: {message}")
+        return {
+            "success": False,
+            "code": "MOTION_MANAGER_UNAVAILABLE",
+            "message": message,
+            "state": "",
+            "stop_phase": "",
+            "stop_confirmed": False,
+            "stop_request_id": "",
+            "stop_request_accepted": False,
+            "fault_code": "",
+        }
+    status = response.status
     _log(f"[stop] {response.code}: {response.message}")
+    return {
+        "success": bool(response.success),
+        "code": str(response.code),
+        "message": str(response.message),
+        "state": str(status.state),
+        "locked": bool(status.locked),
+        "stop_phase": str(status.stop_phase),
+        "stop_confirmed": bool(status.stop_confirmed),
+        "stop_request_id": str(status.stop_request_id),
+        "stop_request_accepted": bool(status.stop_request_accepted),
+        "fault_code": str(status.fault_code),
+        "fault_message": str(status.fault_message),
+        "safety_stop_requested": bool(status.safety_stop_requested),
+        "safety_stop_confirmed": bool(status.safety_stop_confirmed),
+    }
 
 
 @router.get("/logs", summary="Последние лог-записи траекторного модуля")

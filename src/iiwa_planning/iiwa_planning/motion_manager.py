@@ -12,8 +12,10 @@
   доступа к контроллеру, а обмен идёт через внутренний шлюз;
 - содержит точку расширения контролируемого останова для этапа 09.
 
-Новый путь исполнения включается только явным launch-аргументом
-motion_manager:=true в изолированных проверках до приёмки этапа 09.
+Путь исполнения включается явным launch-аргументом motion_manager:=true:
+контракты этапов 03/06/07 проверяют прямой доступ к контроллеру в едином
+домене, поэтому включение по умолчанию оставлено явным; этапы 12/15
+запускают симуляцию с motion_manager:=true, не создавая второго владельца.
 """
 
 from __future__ import annotations
@@ -23,14 +25,17 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 import yaml
+from ament_index_python.packages import get_package_share_directory
 
 import rclpy
 from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -52,10 +57,12 @@ from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from iiwa_msgs.action import ExecuteMotion, MoveToJoints, MoveToPose
 from iiwa_msgs.msg import (
+    MotionFault,
     MotionGoal,
     MotionRequest,
     MotionStatus,
     MotionTask,
+    MotionTraceInfo,
     PlanCandidate,
     PlanRecord,
     PlanningGoal,
@@ -66,14 +73,18 @@ from iiwa_msgs.msg import (
 from iiwa_msgs.srv import (
     ControlMotion,
     GetMotionStatus,
+    GetMotionTrace,
     GetSceneSnapshot,
     ListMotionTasks,
     ManagePlan,
     MoveToNamedPose,
+    PlanBraking,
     PlanMotion,
+    RequestSafetyStop,
     StartServo,
     SubmitMotion,
 )
+from controller_manager_msgs.srv import ListControllers
 
 
 class MotionState:
@@ -124,6 +135,19 @@ class MotionCode:
     CANCELED = "CANCELED"
     NOT_IN_FAULT = "NOT_IN_FAULT"
     DRIVER_UNAVAILABLE = "DRIVER_UNAVAILABLE"
+    STOP_TIMEOUT = "STOP_TIMEOUT"
+    BRAKING_TIMEOUT = "BRAKING_TIMEOUT"
+    FEEDBACK_STALE = "FEEDBACK_STALE"
+    TRACKING_MISMATCH = "TRACKING_MISMATCH"
+    TRACKING_ERROR = "TRACKING_ERROR"
+    PROFILE_INFEASIBLE = "PROFILE_INFEASIBLE"
+    PROFILE_LIMIT_VIOLATION = "PROFILE_LIMIT_VIOLATION"
+    PROFILE_INVALID = "PROFILE_INVALID"
+    BRAKING_PLANNER_UNAVAILABLE = "BRAKING_PLANNER_UNAVAILABLE"
+    CONTROLLER_UNAVAILABLE = "CONTROLLER_UNAVAILABLE"
+    FAULT_STATE = "FAULT_STATE"
+    SAFETY_STOP_REQUESTED = "SAFETY_STOP_REQUESTED"
+    LOCKED = "LOCKED"
 
 
 _JOINT_NAMES = [f"joint{i}" for i in range(1, 8)]
@@ -213,6 +237,242 @@ def _matrix_to_pose_msg(matrix):
     return pose
 
 
+def _interp_command_points(points: list[dict], time_value: float) -> dict:
+    """Линейно интерполирует состояние команды в заданный момент времени."""
+    if not points:
+        return {"q": [0.0] * 7, "v": [0.0] * 7, "a": [0.0] * 7}
+    if time_value <= points[0]["t"]:
+        first = points[0]
+        return {"q": first["q"], "v": first["v"], "a": first["a"]}
+    if time_value >= points[-1]["t"]:
+        last = points[-1]
+        return {"q": last["q"], "v": last["v"], "a": last["a"]}
+    low = 0
+    high = len(points) - 1
+    while high - low > 1:
+        mid = (low + high) // 2
+        if points[mid]["t"] <= time_value:
+            low = mid
+        else:
+            high = mid
+    p0 = points[low]
+    p1 = points[high]
+    dt = max(1e-9, p1["t"] - p0["t"])
+    alpha = max(0.0, min(1.0, (time_value - p0["t"]) / dt))
+    return {
+        "q": [a + (b - a) * alpha for a, b in zip(p0["q"], p1["q"])],
+        "v": [a + (b - a) * alpha for a, b in zip(p0["v"], p1["v"])],
+        "a": [a + (b - a) * alpha for a, b in zip(p0["a"], p1["a"])],
+    }
+
+
+def _trajectory_points_from_joint_trajectory(joint_trajectory) -> list[dict]:
+    """Преобразует JointTrajectory в список точек с каноническим порядком осей."""
+    names = list(joint_trajectory.joint_names) or list(_JOINT_NAMES)
+    index = {str(name): idx for idx, name in enumerate(names)}
+    points = []
+    for point in joint_trajectory.points:
+        positions = list(point.positions)
+        if len(positions) != len(names) or not all(n in index for n in _JOINT_NAMES):
+            continue
+        ordered_q = [float(positions[index[name]]) for name in _JOINT_NAMES]
+        velocities = list(point.velocities)
+        accelerations = list(point.accelerations)
+        ordered_v = (
+            [float(velocities[index[name]]) for name in _JOINT_NAMES]
+            if len(velocities) == len(names)
+            else [0.0] * 7
+        )
+        ordered_a = (
+            [float(accelerations[index[name]]) for name in _JOINT_NAMES]
+            if len(accelerations) == len(names)
+            else [0.0] * 7
+        )
+        time_value = (
+            float(point.time_from_start.sec)
+            + float(point.time_from_start.nanosec) * 1e-9
+        )
+        points.append({"t": time_value, "q": ordered_q, "v": ordered_v, "a": ordered_a})
+    points.sort(key=lambda item: item["t"])
+    return points
+
+
+def _validate_controlled_stop_profile(profile: dict) -> dict:
+    """Проверяет структуру профиля торможения и возвращает нормализованные значения."""
+    if not isinstance(profile, dict):
+        raise ValueError("Профиль управляемого торможения должен быть словарём")
+    schema = str(profile.get("schema") or "")
+    if schema != "controlled-stop-profile-v1":
+        raise ValueError(f"Неизвестная схема профиля торможения: {schema!r}")
+    units = profile.get("units")
+    if not isinstance(units, dict):
+        raise ValueError("В профиле торможения отсутствует секция units")
+    for key in ("position", "velocity", "acceleration", "jerk", "time"):
+        if key not in units:
+            raise ValueError(f"В профиле торможения не указаны единицы {key}")
+    joints = profile.get("joint_limits")
+    if not isinstance(joints, dict):
+        raise ValueError("В профиле торможения отсутствует секция joint_limits")
+    braking = profile.get("braking")
+    if not isinstance(braking, dict):
+        raise ValueError("В профиле торможения отсутствует секция braking")
+    velocity_scale = float(braking.get("velocity_scale", 1.0))
+    acceleration_scale = float(braking.get("acceleration_scale", 1.0))
+    jerk_scale = float(braking.get("jerk_scale", 1.0))
+    for name, value in (
+        ("velocity_scale", velocity_scale),
+        ("acceleration_scale", acceleration_scale),
+        ("jerk_scale", jerk_scale),
+    ):
+        if not math.isfinite(value) or value <= 0.0 or value > 1.0:
+            raise ValueError(f"Недопустимый масштаб {name} в профиле торможения: {value}")
+    normalized = {
+        "raw": profile,
+        "joint_limits": {},
+        "max_velocity": [],
+        "max_acceleration": [],
+        "max_jerk": [],
+        "min_position": [],
+        "max_position": [],
+        "velocity_scale": velocity_scale,
+        "acceleration_scale": acceleration_scale,
+        "jerk_scale": jerk_scale,
+    }
+    for name in _JOINT_NAMES:
+        entry = joints.get(name)
+        if not isinstance(entry, dict):
+            raise ValueError(f"В профиле торможения отсутствует запись сустава {name}")
+        try:
+            values = {
+                "min_position": float(entry["min_position"]),
+                "max_position": float(entry["max_position"]),
+                "max_velocity": float(entry["max_velocity"]),
+                "max_acceleration": float(entry["max_acceleration"]),
+                "max_jerk": float(entry["max_jerk"]),
+            }
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Некорректные пределы сустава {name}: {exc}") from exc
+        if (
+            not all(math.isfinite(v) for v in values.values())
+            or values["min_position"] >= values["max_position"]
+            or values["max_velocity"] <= 0.0
+            or values["max_acceleration"] <= 0.0
+            or values["max_jerk"] <= 0.0
+        ):
+            raise ValueError(f"Недопустимые пределы сустава {name} в профиле торможения")
+        normalized["joint_limits"][name] = dict(values)
+        normalized["max_velocity"].append(values["max_velocity"] * velocity_scale)
+        normalized["max_acceleration"].append(values["max_acceleration"] * acceleration_scale)
+        normalized["max_jerk"].append(values["max_jerk"] * jerk_scale)
+        normalized["min_position"].append(values["min_position"])
+        normalized["max_position"].append(values["max_position"])
+
+    def section(name: str) -> dict:
+        value = profile.get(name)
+        if not isinstance(value, dict):
+            raise ValueError(f"В профиле торможения отсутствует секция {name}")
+        return value
+
+    sampling = section("sampling")
+    derivative = section("derivatives")
+    feedback = section("feedback")
+    tracking = section("tracking")
+    rest = section("rest")
+    timeouts = section("timeouts")
+    limits = section("limits")
+    trace_cfg = profile.get("trace") or {}
+
+    def positive(section_data: dict, key: str, section_name: str, allow_zero: bool = False) -> float:
+        try:
+            value = float(section_data[key])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"В секции {section_name} отсутствует числовое поле {key}") from exc
+        if not math.isfinite(value) or (value < 0.0 if allow_zero else value <= 0.0):
+            raise ValueError(f"Недопустимое значение {section_name}.{key}: {value}")
+        return value
+
+    normalized.update({
+        "sample_period": positive(sampling, "trajectory_period", "sampling"),
+        "feedback_period": positive(sampling, "feedback_period", "sampling"),
+        "trace_period": positive(sampling, "trace_period", "sampling"),
+        "stale_timeout": positive(feedback, "stale_timeout", "feedback"),
+        "max_command_delay": positive(feedback, "max_command_measurement_delay", "feedback", allow_zero=True),
+        "transport_delay": positive(feedback, "transport_delay", "feedback", allow_zero=True),
+        "command_position_mismatch": positive(feedback, "command_position_mismatch", "feedback"),
+        "command_velocity_mismatch": positive(feedback, "command_velocity_mismatch", "feedback"),
+        "command_acceleration_mismatch": positive(feedback, "command_acceleration_mismatch", "feedback"),
+        "max_tracking_position_error": positive(tracking, "max_position_error", "tracking"),
+        "max_tracking_velocity_error": positive(tracking, "max_velocity_error", "tracking"),
+        "rest_velocity_threshold": positive(rest, "velocity_threshold", "rest", allow_zero=True),
+        "rest_position_drift_threshold": positive(rest, "position_drift_threshold", "rest", allow_zero=True),
+        "rest_window": positive(rest, "window", "rest"),
+        "rest_settle_timeout": positive(rest, "settle_timeout", "rest"),
+        "timeout_braking": positive(timeouts, "braking", "timeouts"),
+        "timeout_stop": positive(timeouts, "stop", "timeouts"),
+        "path_margin": positive(limits, "path_margin", "limits", allow_zero=True),
+        "position_tolerance": positive(limits, "position_tolerance", "limits", allow_zero=True),
+        "velocity_tolerance": positive(limits, "velocity_tolerance", "limits", allow_zero=True),
+        "acceleration_tolerance": positive(limits, "acceleration_tolerance", "limits", allow_zero=True),
+        "jerk_tolerance": positive(limits, "jerk_tolerance", "limits", allow_zero=True),
+        "acceleration_window": positive(derivative, "acceleration_window", "derivatives"),
+        "jerk_window": positive(derivative, "jerk_window", "derivatives"),
+        "derivative_min_samples": int(positive(derivative, "min_samples", "derivatives")),
+        "acceleration_method": str(derivative.get("acceleration_method", "")),
+        "jerk_method": str(derivative.get("jerk_method", "")),
+        "trace_format": str(trace_cfg.get("format", "iiwa-motion-trace-v1")),
+        "trace_keep": max(1, int(trace_cfg.get("keep", 20))),
+    })
+    return normalized
+
+
+def load_controlled_stop_profile(path: str, joint_limits_path: str = "") -> dict:
+    """Загружает YAML-профиль торможения и сверяет пределы с joint_limits.yaml."""
+    profile_path = Path(str(path or ""))
+    if not profile_path.is_file():
+        raise ValueError(f"Файл профиля управляемого торможения не найден: {path!r}")
+    try:
+        data = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Не удалось прочитать профиль торможения {path}: {exc}") from exc
+    normalized = _validate_controlled_stop_profile(data)
+    if joint_limits_path and Path(joint_limits_path).is_file():
+        try:
+            limits_data = yaml.safe_load(Path(joint_limits_path).read_text(encoding="utf-8")) or {}
+            joint_entries = limits_data.get("joint_limits", {})
+            for name in _JOINT_NAMES:
+                entry = joint_entries.get(name)
+                if not isinstance(entry, dict):
+                    continue
+                profile_entry = normalized["joint_limits"][name]
+                pairs = (
+                    ("max_velocity", "max_velocity"),
+                    ("max_acceleration", "max_acceleration"),
+                    ("max_jerk", "max_jerk"),
+                )
+                for profile_key, limits_key in pairs:
+                    if limits_key in entry:
+                        limit_value = float(entry[limits_key])
+                        if profile_entry[profile_key] > limit_value + 1e-6:
+                            raise ValueError(
+                                f"Предел {profile_key} сустава {name} в профиле торможения "
+                                f"({profile_entry[profile_key]}) превышает joint_limits.yaml "
+                                f"({limit_value})"
+                            )
+                for key in ("min_position", "max_position"):
+                    if key in entry:
+                        if abs(float(entry[key]) - profile_entry[key]) > 0.05:
+                            raise ValueError(
+                                f"Граница {key} сустава {name} в профиле торможения не "
+                                f"согласована с joint_limits.yaml"
+                            )
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Не удалось проверить профиль по joint_limits.yaml: {exc}") from exc
+    normalized["path"] = str(profile_path)
+    return normalized
+
+
 @dataclass
 class StopOutcome:
     """Результат контролируемого останова для перехода состояния."""
@@ -223,24 +483,30 @@ class StopOutcome:
     confirmed: bool
     max_velocity: float
     elapsed: float
+    branch: str = "stop"
+    fault_code: str = ""
+    source: str = ""
+    joint_name: str = ""
+    planned_duration: float = 0.0
+    path_length: list = field(default_factory=list)
+    profile: dict = field(default_factory=dict)
 
 
 class StopController:
-    """Контроллер контролируемого останова — чистая точка расширения этапа 09.
+    """Единый контролируемый останов с тормозным профилем Ruckig.
 
-    Этап 08 выполняет реальный останов привода (пауза Servo, отмена цели JTC,
-    удержание текущей позиции) и подтверждает останов по обратной связи
-    /joint_states. Этап 09 расширяет методы begin/apply/verify трассами семи
-    осей, торможением по производным, приоритетом stop и ветвями
-    stop -> IDLE / stop-and-lock -> LOCKED без переделки Motion Manager.
+    Торможение строится в C++ сервисе /planning/plan_braking библиотекой
+    Ruckig по согласованным последней команде и измерению, публикуется в JTC
+    как непрерывная траектория без промежуточной отмены в hold, а завершение
+    подтверждается свежими измерениями покоя всех семи осей.
     """
 
     def __init__(
         self,
         manager: "MotionManager",
         *,
-        velocity_tolerance: float,
-        timeout: float,
+        velocity_tolerance: float = 0.02,
+        timeout: float = 4.5,
         settle_samples: int = 2,
     ) -> None:
         self._manager = manager
@@ -248,127 +514,706 @@ class StopController:
         self._timeout = float(timeout)
         self._settle_samples = max(1, int(settle_samples))
 
-    def begin(self, context: dict) -> None:
-        """Начинает останов: переводит драйвер в безопасное удержание."""
-        manager = self._manager
-        gateway = manager._gateway
-        if gateway is None:
-            return
-        if context.get("owner") == "servo" or context.get("mode") == "servo":
-            try:
-                gateway.servo_pause(True)
-            except Exception:
-                pass
-        try:
-            gateway.stop_trajectory()
-        except Exception:
-            pass
-        joints = manager.current_joints()
-        if joints is not None:
-            try:
-                gateway.send_hold_trajectory(joints, duration=0.0)
-            except Exception:
-                pass
-        manager._publish_stop_feedback(
-            phase="braking",
-            branch=context["branch"],
-            confirmed=False,
-            elapsed=0.0,
-            max_velocity=0.0,
-            code=context.get("code", MotionCode.STOP_REQUESTED),
-            message=context.get("message", "Выполняется контролируемый останов"),
-        )
-
-    def apply(self, context: dict) -> dict:
-        """Этап 09 может переопределить торможение и трассы семи осей."""
-        return context
-
-    def verify(self, context: dict) -> StopOutcome:
-        """Проверяет останов по реальной обратной связи скоростей суставов."""
-        started = context["started"]
-        deadline = started + self._timeout
-        stable_count = 0
-        max_velocity = float("inf")
-        while time.monotonic() < deadline:
-            joints = self._manager.current_joint_state()
-            if joints is None:
-                velocities = None
-            else:
-                velocities = [abs(float(v)) for v in joints.get("velocity", [])]
-                if len(velocities) < 7:
-                    velocities = None
-            if velocities is not None:
-                max_velocity = max(velocities)
-                if max_velocity <= self._velocity_tolerance:
-                    stable_count += 1
-                else:
-                    stable_count = 0
-            else:
-                max_velocity = float("inf")
-            elapsed = time.monotonic() - started
-            self._manager._publish_stop_feedback(
-                phase="settling",
-                branch=context["branch"],
-                confirmed=False,
-                elapsed=elapsed,
-                max_velocity=0.0 if math.isinf(max_velocity) else max_velocity,
-                code=context.get("code", MotionCode.STOP_REQUESTED),
-                message="Ожидается подтверждение останова по скоростям суставов",
-                joints=joints,
-            )
-            if stable_count >= self._settle_samples:
-                elapsed = time.monotonic() - started
-                if elapsed < 0.15:
-                    time.sleep(min(0.15 - elapsed, max(0.0, deadline - time.monotonic())))
-                    elapsed = time.monotonic() - started
-                return StopOutcome(
-                    success=True,
-                    code=context.get("code", MotionCode.STOP_REQUESTED),
-                    message="Контролируемый останов подтверждён: скорости суставов в допуске",
-                    confirmed=True,
-                    max_velocity=0.0 if math.isinf(max_velocity) else max_velocity,
-                    elapsed=elapsed,
-                )
-            time.sleep(0.02)
-        elapsed = time.monotonic() - started
+    def _outcome_fault(
+        self,
+        *,
+        code: str,
+        message: str,
+        source: str,
+        elapsed: float,
+        branch: str,
+        joint_name: str = "",
+        profile: Optional[dict] = None,
+    ) -> StopOutcome:
+        """Формирует отказ останова с русской причиной и источником."""
         return StopOutcome(
             success=False,
-            code=MotionCode.STOP_FAILED,
-            message=(
-                "Контролируемый останов не подтверждён за отведённый таймаут "
-                f"{self._timeout:.3f} с: максимальная скорость суставов "
-                f"{0.0 if math.isinf(max_velocity) else max_velocity:.4f} рад/с"
-            ),
+            code=code,
+            message=message,
             confirmed=False,
-            max_velocity=0.0 if math.isinf(max_velocity) else max_velocity,
-            elapsed=elapsed,
+            max_velocity=float("inf"),
+            elapsed=float(elapsed),
+            branch=branch,
+            fault_code=code,
+            source=source,
+            joint_name=joint_name,
+            profile=profile or {},
         )
-
-    def finish(self, context: dict, outcome: StopOutcome) -> StopOutcome:
-        """Завершает останов и публикует итоговую обратную связь."""
-        self._manager._publish_stop_feedback(
-            phase="stopped" if outcome.success else "fault",
-            branch=context["branch"],
-            confirmed=outcome.confirmed,
-            elapsed=outcome.elapsed,
-            max_velocity=outcome.max_velocity,
-            code=outcome.code,
-            message=outcome.message,
-            joints=self._manager.current_joint_state(),
-        )
-        return outcome
 
     def execute(self, context: dict) -> StopOutcome:
-        """Выполняет полный цикл контролируемого останова."""
-        context["started"] = time.monotonic()
-        self.begin(context)
-        context = self.apply(context)
-        outcome = self.verify(context)
-        return self.finish(context, outcome)
+        """Выполняет останов: согласование, Ruckig, выдача в JTC, контроль покоя."""
+        manager = self._manager
+        gateway = manager._gateway
+
+        def sim_now() -> float:
+            return manager._sim_now()
+
+        started = sim_now()
+        branch_getter = getattr(manager, "_current_stop_branch", None)
+        branch = branch_getter() if callable(branch_getter) else str(context.get("branch", "stop"))
+        request_id = str(context.get("request_id", ""))
+        trace_id = str(context.get("trace_id", ""))
+        profile = None
+        try:
+            profile = manager._load_stop_profile()
+        except Exception as exc:
+            return self._outcome_fault(
+                code=MotionCode.PROFILE_INVALID,
+                message=f"Профиль управляемого торможения недействителен: {exc}",
+                source="profile",
+                elapsed=sim_now() - started,
+                branch=branch,
+            )
+        timeout_getter = getattr(manager, "_current_stop_timeout", None)
+        stop_timeout = timeout_getter(profile) if callable(timeout_getter) else min(
+            self._timeout, profile["timeout_stop"]
+        )
+        if not math.isfinite(stop_timeout) or stop_timeout <= 0.0:
+            return self._outcome_fault(
+                code=MotionCode.STOP_TIMEOUT,
+                message=f"Недопустимый срок останова: {stop_timeout}",
+                source="timeout",
+                elapsed=sim_now() - started,
+                branch=branch,
+                profile=profile,
+            )
+        gateway = manager._gateway
+        if gateway is None:
+            return self._outcome_fault(
+                code=MotionCode.DRIVER_UNAVAILABLE,
+                message="Внутренний шлюз привода недоступен для контролируемого останова",
+                source="driver",
+                elapsed=sim_now() - started,
+                branch=branch,
+                profile=profile,
+            )
+
+        owner = str(context.get("owner") or "")
+        is_servo_stop = owner == "servo" or str(context.get("mode") or "") == "servo"
+        if is_servo_stop:
+            if not gateway.servo_pause(True):
+                return self._outcome_fault(
+                    code=MotionCode.DRIVER_UNAVAILABLE,
+                    message="Не удалось поставить Servo на паузу для передачи владения торможению",
+                    source="driver",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    profile=profile,
+                )
+
+        now = sim_now()
+        gateway_now = gateway.sim_now()
+        measurement = gateway.measurement_state(profile)
+        if not measurement or not measurement.get("valid"):
+            return self._outcome_fault(
+                code=MotionCode.FEEDBACK_STALE,
+                message="Нет корректных свежих измерений всех семи суставов для торможения",
+                source="feedback",
+                elapsed=now - started,
+                branch=branch,
+                joint_name=(measurement or {}).get("stale_joints", [""])[0] if measurement else "",
+                profile=profile,
+            )
+        if not measurement.get("fresh"):
+            stale = list(measurement.get("stale_joints") or [])
+            joint_name = stale[0] if stale else ""
+            return self._outcome_fault(
+                code=MotionCode.FEEDBACK_STALE,
+                message=(
+                    "Обратная связь устарела по суставам: "
+                    + ", ".join(stale)
+                    + f" (порог {profile['stale_timeout']:.3f} с)"
+                ),
+                source="feedback",
+                elapsed=now - started,
+                branch=branch,
+                joint_name=joint_name,
+                profile=profile,
+            )
+        q_meas = list(measurement["q"])
+        v_meas = list(measurement["v"])
+        a_meas = list(measurement["a"])
+        sample_age = float(measurement.get("sample_age", 0.0))
+        command_ref = gateway.command_reference(gateway_now)
+        command_active = bool(
+            command_ref
+            and command_ref.get("active")
+            and command_ref.get("kind") in ("action", "braking")
+        )
+        delay_est = sample_age + profile["transport_delay"]
+        if command_active:
+            delay_est = float(
+                gateway.estimate_command_delay(
+                    q_meas,
+                    gateway_now,
+                    profile["max_command_delay"],
+                    profile["sample_period"],
+                )
+            )
+        delay_est = max(0.0, min(profile["max_command_delay"], float(delay_est)))
+        q_pred = [
+            q_meas[i] + v_meas[i] * delay_est + 0.5 * a_meas[i] * delay_est * delay_est
+            for i in range(7)
+        ]
+        v_pred = [v_meas[i] + a_meas[i] * delay_est for i in range(7)]
+        a_pred = list(a_meas)
+        if command_active:
+            q_cmd_ref = list(command_ref["q"])
+            v_cmd_ref = list(command_ref["v"])
+            a_cmd_ref = list(command_ref["a"])
+            mismatch_q = [abs(q_pred[i] - q_cmd_ref[i]) for i in range(7)]
+            mismatch_v = [abs(v_pred[i] - v_cmd_ref[i]) for i in range(7)]
+            mismatch_a = [abs(a_pred[i] - a_cmd_ref[i]) for i in range(7)]
+            max_q = max(mismatch_q)
+            max_v = max(mismatch_v)
+            max_a = max(mismatch_a)
+            worst_joint = max(range(7), key=lambda i: mismatch_q[i])
+            if (
+                max_q > profile["command_position_mismatch"]
+                or max_v > profile["command_velocity_mismatch"]
+                or max_a > profile["command_acceleration_mismatch"]
+            ):
+                return self._outcome_fault(
+                    code=MotionCode.TRACKING_MISMATCH,
+                    message=(
+                        "Рассогласование последней команды и измерения выше допустимого: "
+                        f"dq={max_q:.4f} рад, dv={max_v:.4f} рад/с, "
+                        f"da={max_a:.4f} рад/с^2; сустав {_JOINT_NAMES[worst_joint]}, "
+                        f"оценённая задержка {delay_est:.4f} с"
+                    ),
+                    source="tracking",
+                    elapsed=now - started,
+                    branch=branch,
+                    joint_name=_JOINT_NAMES[worst_joint],
+                    profile=profile,
+                )
+            q0 = list(q_cmd_ref)
+            v0 = list(v_cmd_ref)
+            a0 = list(a_cmd_ref)
+        else:
+            q0 = q_pred
+            v0 = v_pred
+            a0 = a_pred
+        for i in range(7):
+            if not all(math.isfinite(v) for v in (q0[i], v0[i], a0[i])):
+                return self._outcome_fault(
+                    code=MotionCode.FEEDBACK_STALE,
+                    message=f"Нечисловое состояние сустава {_JOINT_NAMES[i]} при согласовании торможения",
+                    source="feedback",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    joint_name=_JOINT_NAMES[i],
+                    profile=profile,
+                )
+            velocity_clamped = False
+            if is_servo_stop and abs(v0[i]) > profile["max_velocity"][i]:
+                v0[i] = math.copysign(profile["max_velocity"][i], v0[i])
+                velocity_clamped = True
+            elif abs(v0[i]) > profile["max_velocity"][i] + profile["velocity_tolerance"]:
+                return self._outcome_fault(
+                    code=MotionCode.PROFILE_LIMIT_VIOLATION,
+                    message=(
+                        f"Скорость сустава {_JOINT_NAMES[i]} ({abs(v0[i]):.4f} рад/с) "
+                        f"превышает предел профиля {profile['max_velocity'][i]:.4f} рад/с"
+                    ),
+                    source="profile",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    joint_name=_JOINT_NAMES[i],
+                    profile=profile,
+                )
+            if is_servo_stop and abs(a0[i]) > profile["max_acceleration"][i]:
+                a0[i] = math.copysign(profile["max_acceleration"][i], a0[i])
+            elif abs(a0[i]) > profile["max_acceleration"][i] + profile["acceleration_tolerance"]:
+                return self._outcome_fault(
+                    code=MotionCode.PROFILE_LIMIT_VIOLATION,
+                    message=(
+                        f"Ускорение сустава {_JOINT_NAMES[i]} ({abs(a0[i]):.4f} рад/с^2) "
+                        f"превышает предел профиля {profile['max_acceleration'][i]:.4f} рад/с^2"
+                    ),
+                    source="profile",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    joint_name=_JOINT_NAMES[i],
+                    profile=profile,
+                )
+            if abs(a0[i]) > profile["max_acceleration"][i]:
+                a0[i] = math.copysign(profile["max_acceleration"][i], a0[i])
+            if is_servo_stop and (
+                velocity_clamped
+                or (
+                    abs(v0[i]) >= profile["max_velocity"][i] * (1.0 - 1e-6)
+                    and v0[i] * a0[i] > 0.0
+                )
+            ):
+                a0[i] = 0.0
+        at_rest = (
+            all(abs(v_meas[i]) <= profile["rest_velocity_threshold"] for i in range(7))
+            and all(abs(v0[i]) <= profile["rest_velocity_threshold"] for i in range(7))
+            and max(abs(a_meas[i]) for i in range(7)) <= 0.5
+        )
+        needs_braking = bool(command_active or not at_rest)
+        planned_points: list[dict] = []
+        duration = 0.0
+        path_length: list[float] = [0.0] * 7
+        planned_trajectory = None
+        if needs_braking:
+            max_braking_duration = min(
+                profile["timeout_braking"],
+                stop_timeout - profile["rest_window"] - 0.05,
+            )
+            if max_braking_duration <= 0.0:
+                return self._outcome_fault(
+                    code=MotionCode.STOP_TIMEOUT,
+                    message=(
+                        "Срок останова слишком мал для торможения и окна покоя: "
+                        f"{stop_timeout:.3f} с"
+                    ),
+                    source="timeout",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            request = PlanBraking.Request()
+            request.initial_position = [float(v) for v in q0]
+            request.initial_velocity = [float(v) for v in v0]
+            request.initial_acceleration = [float(v) for v in a0]
+            request.max_velocity = [float(v) for v in profile["max_velocity"]]
+            request.max_acceleration = [float(v) for v in profile["max_acceleration"]]
+            request.max_jerk = [float(v) for v in profile["max_jerk"]]
+            request.min_position = [float(v) for v in profile["min_position"]]
+            request.max_position = [float(v) for v in profile["max_position"]]
+            request.sample_period = float(profile["sample_period"])
+            request.path_margin = float(profile["path_margin"])
+            request.max_duration = float(max_braking_duration)
+            response, error = manager._call_service_sync(
+                manager._braking_client,
+                request,
+                timeout=2.0,
+                service_name="/planning/plan_braking",
+            )
+            if error or response is None:
+                return self._outcome_fault(
+                    code=MotionCode.BRAKING_PLANNER_UNAVAILABLE,
+                    message=(
+                        "Сервис расчёта тормозного профиля Ruckig недоступен: "
+                        + (error or "нет ответа")
+                    ),
+                    source="driver",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            if not response.success:
+                code = MotionCode.PROFILE_INFEASIBLE
+                if str(response.code) == "LIMIT_VIOLATION":
+                    code = MotionCode.PROFILE_LIMIT_VIOLATION
+                return self._outcome_fault(
+                    code=code,
+                    message=(
+                        "Тормозной профиль невыполним: "
+                        + (response.message or response.code or "Ruckig отклонил профиль")
+                    ),
+                    source="profile",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            planned_trajectory = response.trajectory
+            planned_points = _trajectory_points_from_joint_trajectory(
+                planned_trajectory.joint_trajectory
+            )
+            duration = float(response.duration)
+            if (
+                len(planned_points) < 2
+                or not math.isfinite(duration)
+                or duration <= 0.0
+                or duration > max_braking_duration + 1e-6
+            ):
+                return self._outcome_fault(
+                    code=MotionCode.PROFILE_INFEASIBLE,
+                    message=(
+                        "Тормозной профиль Ruckig должен содержать минимум две точки "
+                        f"и конечную длительность в пределах срока; получено точек "
+                        f"{len(planned_points)}, длительность {duration:.4f} с"
+                    ),
+                    source="profile",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            previous_time = -1.0
+            for point_idx, point in enumerate(planned_points):
+                if (
+                    len(point["q"]) != 7
+                    or len(point["v"]) != 7
+                    or len(point["a"]) != 7
+                    or point["t"] + 1e-9 < previous_time
+                ):
+                    return self._outcome_fault(
+                        code=MotionCode.PROFILE_INFEASIBLE,
+                        message=f"Точка {point_idx} тормозного профиля некорректна",
+                        source="profile",
+                        elapsed=sim_now() - started,
+                        branch=branch,
+                        profile=profile,
+                    )
+                previous_time = point["t"]
+                for i in range(7):
+                    if not all(
+                        math.isfinite(v)
+                        for v in (point["q"][i], point["v"][i], point["a"][i])
+                    ):
+                        return self._outcome_fault(
+                            code=MotionCode.PROFILE_INFEASIBLE,
+                            message=f"Точка {point_idx} тормозного профиля содержит нечисловое значение",
+                            source="profile",
+                            elapsed=sim_now() - started,
+                            branch=branch,
+                            profile=profile,
+                        )
+                    if not (
+                        profile["min_position"][i] + profile["path_margin"] - profile["position_tolerance"]
+                        <= point["q"][i]
+                        <= profile["max_position"][i] - profile["path_margin"] + profile["position_tolerance"]
+                    ):
+                        return self._outcome_fault(
+                            code=MotionCode.PROFILE_INFEASIBLE,
+                            message=(
+                                f"Тормозной путь сустава {_JOINT_NAMES[i]} выходит за границы "
+                                f"с запасом {profile['path_margin']:.4f} рад"
+                            ),
+                            source="profile",
+                            elapsed=sim_now() - started,
+                            branch=branch,
+                            joint_name=_JOINT_NAMES[i],
+                            profile=profile,
+                        )
+                    if abs(point["v"][i]) > profile["max_velocity"][i] + profile["velocity_tolerance"]:
+                        return self._outcome_fault(
+                            code=MotionCode.PROFILE_LIMIT_VIOLATION,
+                            message=f"Тормозной профиль нарушает предел скорости сустава {_JOINT_NAMES[i]}",
+                            source="profile",
+                            elapsed=sim_now() - started,
+                            branch=branch,
+                            joint_name=_JOINT_NAMES[i],
+                            profile=profile,
+                        )
+                    if abs(point["a"][i]) > profile["max_acceleration"][i] + profile["acceleration_tolerance"]:
+                        return self._outcome_fault(
+                            code=MotionCode.PROFILE_LIMIT_VIOLATION,
+                            message=f"Тормозной профиль нарушает предел ускорения сустава {_JOINT_NAMES[i]}",
+                            source="profile",
+                            elapsed=sim_now() - started,
+                            branch=branch,
+                            joint_name=_JOINT_NAMES[i],
+                            profile=profile,
+                        )
+            if (
+                max(abs(v) for v in planned_points[-1]["v"]) > 1e-4
+                or max(abs(a) for a in planned_points[-1]["a"]) > 1e-3
+            ):
+                return self._outcome_fault(
+                    code=MotionCode.PROFILE_INFEASIBLE,
+                    message="Конечные скорость и ускорение тормозного профиля должны быть нулевыми",
+                    source="profile",
+                    elapsed=sim_now() - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            path_length = [float(v) for v in response.path_length] if len(response.path_length) == 7 else [0.0] * 7
+            manager._trace_event(
+                "braking_plan",
+                request_id=request_id,
+                branch=manager._current_stop_branch(),
+                duration=duration,
+                stop_positions=list(response.stop_positions),
+                path_length=path_length,
+                max_velocity=float(response.max_velocity),
+                max_acceleration=float(response.max_acceleration),
+                max_jerk=float(response.max_jerk),
+                limits={
+                    "max_velocity": list(profile["max_velocity"]),
+                    "max_acceleration": list(profile["max_acceleration"]),
+                    "max_jerk": list(profile["max_jerk"]),
+                    "path_margin": profile["path_margin"],
+                },
+                initial_state={
+                    "q": q0,
+                    "v": v0,
+                    "a": a0,
+                    "delay": delay_est,
+                    "measured_q": q_meas,
+                    "measured_v": v_meas,
+                    "measured_a": a_meas,
+                    "command_active": command_active,
+                },
+            )
+            manager._trace_command_trajectory(
+                planned_points, source="braking_ruckig", duration=duration
+            )
+
+        manager._publish_stop_feedback(
+            phase="braking" if needs_braking else "settling",
+            branch=manager._current_stop_branch(),
+            confirmed=False,
+            elapsed=sim_now() - started,
+            max_velocity=max(abs(float(v)) for v in v_meas),
+            code=context.get("code", MotionCode.STOP_REQUESTED),
+            message="Выполняется контролируемый останов",
+            request_id=request_id,
+            request_accepted=True,
+            latched=manager._stop_escalated,
+            trace_id=trace_id,
+        )
+        manager._trace_event(
+            "stop_requested",
+            request_id=request_id,
+            request_accepted=True,
+            branch=manager._current_stop_branch(),
+            latched=bool(manager._stop_escalated),
+            delay=delay_est,
+            phase="braking" if needs_braking else "settling",
+        )
+        send_time = sim_now()
+        if needs_braking:
+            if planned_trajectory is None or not planned_points:
+                return self._outcome_fault(
+                    code=MotionCode.PROFILE_INFEASIBLE,
+                    message="Тормозной профиль отсутствует для движущегося робота",
+                    source="profile",
+                    elapsed=sim_now() - started,
+                    branch=manager._current_stop_branch(),
+                    profile=profile,
+                )
+            if not gateway.publish_braking_trajectory(planned_trajectory):
+                return self._outcome_fault(
+                    code=MotionCode.DRIVER_UNAVAILABLE,
+                    message="Не удалось передать тормозной профиль контроллеру JTC",
+                    source="driver",
+                    elapsed=sim_now() - started,
+                    branch=manager._current_stop_branch(),
+                    profile=profile,
+                )
+            manager._trace_event(
+                "braking_start",
+                request_id=request_id,
+                duration=duration,
+                phase="braking",
+                branch=manager._current_stop_branch(),
+            )
+            phase = "braking"
+            braking_ends_at = send_time + duration
+            braking_deadline = send_time + min(profile["timeout_braking"], stop_timeout)
+        else:
+            phase = "settling"
+            braking_ends_at = send_time
+            braking_deadline = send_time + min(profile["rest_settle_timeout"], stop_timeout)
+            manager._trace_event(
+                "rest_settling",
+                request_id=request_id,
+                phase="settling",
+                branch=manager._current_stop_branch(),
+            )
+
+        deadline = started + stop_timeout
+        rest_since = None
+        rest_anchor = None
+        last_feedback = 0.0
+        last_max_velocity = max(abs(float(v)) for v in v_meas)
+        while True:
+            now = sim_now()
+            branch = manager._current_stop_branch()
+            if now > deadline:
+                return self._outcome_fault(
+                    code=MotionCode.STOP_TIMEOUT,
+                    message=(
+                        "Превышен срок контролируемого останова "
+                        f"{stop_timeout:.3f} с; подтверждение покоя не получено"
+                    ),
+                    source="timeout",
+                    elapsed=now - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            if needs_braking and phase == "braking" and now > braking_deadline:
+                return self._outcome_fault(
+                    code=MotionCode.BRAKING_TIMEOUT,
+                    message=(
+                        "Превышен срок торможения "
+                        f"{min(profile['timeout_braking'], stop_timeout):.3f} с"
+                    ),
+                    source="timeout",
+                    elapsed=now - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            measurement = gateway.measurement_state(profile)
+            if not measurement or not measurement.get("valid"):
+                return self._outcome_fault(
+                    code=MotionCode.FEEDBACK_STALE,
+                    message="Потеряны корректные измерения всех семи суставов во время останова",
+                    source="feedback",
+                    elapsed=now - started,
+                    branch=branch,
+                    profile=profile,
+                )
+            if not measurement.get("fresh"):
+                stale = list(measurement.get("stale_joints") or [])
+                return self._outcome_fault(
+                    code=MotionCode.FEEDBACK_STALE,
+                    message=(
+                        "Потеря свежей обратной связи во время останова: "
+                        + ", ".join(stale)
+                    ),
+                    source="feedback",
+                    elapsed=now - started,
+                    branch=branch,
+                    joint_name=(stale[0] if stale else ""),
+                    profile=profile,
+                )
+            q_now = list(measurement["q"])
+            v_now = list(measurement["v"])
+            a_now = list(measurement["a"])
+            max_velocity = max(abs(float(v)) for v in v_now)
+            last_max_velocity = max_velocity
+            elapsed = now - started
+            if needs_braking and phase == "braking":
+                if now >= braking_ends_at:
+                    phase = "settling"
+                    rest_since = None
+                    rest_anchor = None
+                    manager._trace_event(
+                        "braking_end", request_id=request_id, duration=duration,
+                        phase="settling", branch=branch,
+                    )
+                else:
+                    command_time = max(0.0, (now - send_time) - delay_est)
+                    expected = _interp_command_points(
+                        planned_points, min(duration, command_time)
+                    )
+                    error_q = max(
+                        abs(q_now[i] - expected["q"][i]) for i in range(7)
+                    )
+                    error_v = max(
+                        abs(v_now[i] - expected["v"][i]) for i in range(7)
+                    )
+                    if not is_servo_stop and (
+                        error_q > profile["max_tracking_position_error"]
+                        or error_v > profile["max_tracking_velocity_error"]
+                    ):
+                        worst = max(
+                            range(7), key=lambda i: abs(q_now[i] - expected["q"][i])
+                        )
+                        worst_v = max(
+                            range(7), key=lambda i: abs(v_now[i] - expected["v"][i])
+                        )
+                        return self._outcome_fault(
+                            code=MotionCode.TRACKING_ERROR,
+                            message=(
+                                "Отклонение от тормозного профиля выше допустимого: "
+                                f"dq={error_q:.4f} рад, dv={error_v:.4f} рад/с; "
+                                f"сустав {_JOINT_NAMES[worst]}; скорость "
+                                f"{_JOINT_NAMES[worst_v]}: измерено {v_now[worst_v]:.4f}, "
+                                f"профиль {expected['v'][worst_v]:.4f}, "
+                                f"время {now - send_time:.4f} с, задержка {delay_est:.4f} с"
+                            ),
+                            source="tracking",
+                            elapsed=elapsed,
+                            branch=branch,
+                            joint_name=_JOINT_NAMES[worst],
+                            profile=profile,
+                        )
+                    if not is_servo_stop:
+                        for i in range(7):
+                            if abs(v_now[i]) > profile["max_velocity"][i] + profile["velocity_tolerance"]:
+                                return self._outcome_fault(
+                                    code=MotionCode.PROFILE_LIMIT_VIOLATION,
+                                    message=(
+                                        f"Скорость сустава {_JOINT_NAMES[i]} во время торможения "
+                                        f"превышает предел профиля: {abs(v_now[i]):.4f} рад/с"
+                                    ),
+                                    source="tracking",
+                                    elapsed=elapsed,
+                                    branch=branch,
+                                    joint_name=_JOINT_NAMES[i],
+                                    profile=profile,
+                                )
+                            if abs(a_now[i]) > profile["max_acceleration"][i] + profile["acceleration_tolerance"]:
+                                return self._outcome_fault(
+                                    code=MotionCode.PROFILE_LIMIT_VIOLATION,
+                                    message=(
+                                        f"Ускорение сустава {_JOINT_NAMES[i]} во время торможения "
+                                        f"превышает предел профиля: {abs(a_now[i]):.4f} рад/с^2"
+                                    ),
+                                    source="tracking",
+                                    elapsed=elapsed,
+                                    branch=branch,
+                                    joint_name=_JOINT_NAMES[i],
+                                    profile=profile,
+                                )
+            if phase == "settling":
+                if rest_since is None:
+                    rest_since = now
+                    rest_anchor = list(q_now)
+                drift = max(abs(q_now[i] - rest_anchor[i]) for i in range(7))
+                if (
+                    max_velocity <= profile["rest_velocity_threshold"]
+                    and drift <= profile["rest_position_drift_threshold"]
+                ):
+                    if now - rest_since >= profile["rest_window"] + profile["feedback_period"]:
+                        manager._trace_event(
+                            "rest_confirmed",
+                            request_id=request_id,
+                            phase="stopped",
+                            confirmed=True,
+                            max_velocity=max_velocity,
+                            elapsed=elapsed,
+                            branch=branch,
+                        )
+                        return StopOutcome(
+                            success=True,
+                            code=str(context.get("code", MotionCode.STOP_REQUESTED)),
+                            message=(
+                                "Контролируемый останов подтверждён свежими измерениями "
+                                "неподвижности всех семи суставов"
+                            ),
+                            confirmed=True,
+                            max_velocity=max_velocity,
+                            elapsed=elapsed,
+                            branch=manager._current_stop_branch(),
+                            planned_duration=duration,
+                            path_length=path_length,
+                            profile=profile,
+                        )
+                else:
+                    rest_since = now
+                    rest_anchor = list(q_now)
+            if now - last_feedback >= 0.05:
+                last_feedback = now
+                manager._publish_stop_feedback(
+                    phase=phase,
+                    branch=branch,
+                    confirmed=False,
+                    elapsed=elapsed,
+                    max_velocity=last_max_velocity,
+                    code=context.get("code", MotionCode.STOP_REQUESTED),
+                    message=(
+                        "Торможение по профилю Ruckig"
+                        if phase == "braking"
+                        else "Ожидается подтверждение покоя всех семи осей"
+                    ),
+                    request_id=request_id,
+                    request_accepted=True,
+                    latched=bool(manager._stop_escalated),
+                    trace_id=trace_id,
+                )
+                manager._publish_status()
+            time.sleep(min(profile["feedback_period"], 0.02))
 
 
 class DriveGatewayNode(Node):
-    """Внутренний узел в домене привода: наблюдает счётчик и исполняет команды."""
+    """Внутренний узел в домене привода: измерения, команды, счётчик, безопасность."""
 
     def __init__(self, manager: "MotionManager") -> None:
         super().__init__(
@@ -377,27 +1222,29 @@ class DriveGatewayNode(Node):
             use_global_arguments=False,
         )
         self._manager = manager
-        self._lock = threading.Lock()
-        self._latest_joints = None
+        self._lock = threading.RLock()
         self._command_count = 0
         self._seen_goal_ids: set[bytes] = set()
         self._active_goal_handle = None
+        self._deferred_goal_handle = None
         self._servo_type: Optional[int] = None
+        self._joint_values = {
+            name: {"q": None, "v": None, "last_seen": 0.0, "last_stamp": 0.0}
+            for name in _JOINT_NAMES
+        }
+        self._samples: deque[dict] = deque(maxlen=400)
+        self._sim_time = 0.0
+        self._sim_time_wall = 0.0
+        self._real_time_factor = 0.2
+        self._last_rtf_stamp = 0.0
+        self._last_rtf_wall = 0.0
+        self._active_action_command: Optional[dict] = None
+        self._braking_command: Optional[dict] = None
+        self._topic_command: Optional[dict] = None
         self._cb_group = ReentrantCallbackGroup()
 
         qos_cmd = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
-        qos_joint = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
-        qos_clock = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
-        qos_scene = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
-        qos_tf = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE)
-        qos_tf_static = QoSProfile(
-            depth=10,
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-
-        # Репликацию /clock, /tf и Planning Scene выполняет motion_domain_bridge;
-        # шлюз менеджера отвечает только за команды привода и их учёт.
+        qos_joint = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
         self._joint_jog_pub = self.create_publisher(
             JointJog, "/servo_node/delta_joint_cmds", qos_cmd
         )
@@ -407,12 +1254,10 @@ class DriveGatewayNode(Node):
         self._pose_pub = self.create_publisher(
             PoseStamped, "/servo_node/pose_target_cmds", qos_cmd
         )
-        self._hold_pub = self.create_publisher(
+        self._command_pub = self.create_publisher(
             JointTrajectory, "/iiwa_arm_controller/joint_trajectory", qos_cmd
         )
 
-        # Наблюдатель внутреннего графа привода: считает реально доставленные
-        # команды JTC (топик команд и принятые цели action-сервера).
         self.create_subscription(
             JointState, "/joint_states", self._on_joint_states, qos_joint,
             callback_group=self._cb_group,
@@ -437,6 +1282,14 @@ class DriveGatewayNode(Node):
             ServoCommandType, "/servo_node/switch_command_type",
             callback_group=self._cb_group,
         )
+        self._safety_client = self.create_client(
+            RequestSafetyStop, "/motion_drive/safety_stop",
+            callback_group=self._cb_group,
+        )
+        self._controllers_client = self.create_client(
+            ListControllers, "/controller_manager/list_controllers",
+            callback_group=self._cb_group,
+        )
         ServoStatus = __import__(
             "moveit_msgs.msg", fromlist=["ServoStatus"]
         ).ServoStatus
@@ -453,20 +1306,85 @@ class DriveGatewayNode(Node):
         except Exception:
             pass
 
-    def _on_joint_states(self, msg: JointState) -> None:
-        """Сохраняет свежее состояние суставов привода для проверок менеджера."""
-        with self._lock:
-            self._latest_joints = {
-                "name": list(msg.name),
-                "position": [float(v) for v in msg.position],
-                "velocity": [float(v) for v in msg.velocity],
-            }
-        return None
+    def sim_now(self) -> float:
+        """Оценивает текущее симуляционное время по свежим /joint_states и RTF."""
+        sim_time = self._sim_time
+        if sim_time <= 0.0:
+            return time.monotonic()
+        elapsed_wall = max(0.0, time.monotonic() - self._sim_time_wall)
+        factor = max(0.0, min(5.0, float(self._real_time_factor)))
+        return sim_time + elapsed_wall * factor
 
-    def _on_controller_command(self, _msg: JointTrajectory) -> None:
-        """Учитывает реальное сообщение команды, принятое приводом в его домене."""
+    def _on_joint_states(self, msg: JointState) -> None:
+        """Сохраняет измерения по каждому суставу с отметкой времени приёма."""
+        now = time.monotonic()
+        stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        if stamp <= 0.0:
+            stamp = self.sim_now()
+        positions = list(msg.position)
+        velocities = list(msg.velocity)
+        names = list(msg.name)
+        if not names and len(positions) >= 7:
+            names = list(_JOINT_NAMES)
+        with self._lock:
+            if (
+                self._last_rtf_stamp > 0.0
+                and stamp > self._last_rtf_stamp
+                and now > self._last_rtf_wall
+            ):
+                dt_sim = stamp - self._last_rtf_stamp
+                dt_wall = now - self._last_rtf_wall
+                if dt_wall > 1e-3:
+                    instantaneous = max(0.0, min(5.0, dt_sim / dt_wall))
+                    self._real_time_factor = (
+                        0.8 * self._real_time_factor + 0.2 * instantaneous
+                    )
+            self._last_rtf_stamp = stamp
+            self._last_rtf_wall = now
+            self._sim_time = stamp
+            self._sim_time_wall = now
+        q_present: dict[str, float] = {}
+        v_present: dict[str, float] = {}
+        for index, raw_name in enumerate(names):
+            name = str(raw_name)
+            if name not in _JOINT_NAMES or index >= len(positions):
+                continue
+            position = float(positions[index])
+            if not math.isfinite(position):
+                continue
+            q_present[name] = position
+            velocity = None
+            if index < len(velocities):
+                candidate = float(velocities[index])
+                if math.isfinite(candidate):
+                    velocity = candidate
+                    v_present[name] = candidate
+            with self._lock:
+                entry = self._joint_values[name]
+                entry["q"] = position
+                if velocity is not None:
+                    entry["v"] = velocity
+                entry["last_seen"] = now
+                entry["last_stamp"] = stamp
+        with self._lock:
+            self._samples.append({
+                "wall": now,
+                "stamp": stamp,
+                "q": q_present,
+                "v": v_present,
+            })
+
+    def _on_controller_command(self, msg: JointTrajectory) -> None:
+        """Учитывает реальную команду приводу и сохраняет её как опорную."""
+        points = _trajectory_points_from_joint_trajectory(msg)
         with self._lock:
             self._command_count += 1
+            if points:
+                self._topic_command = {
+                    "points": points,
+                    "received_sim": self.sim_now(),
+                    "duration": points[-1]["t"],
+                }
 
     def _on_action_status(self, msg: GoalStatusArray) -> None:
         """Учитывает новые цели, реально принятые action-сервером контроллера."""
@@ -490,9 +1408,118 @@ class DriveGatewayNode(Node):
             return int(self._command_count)
 
     def latest_joints(self):
-        """Возвращает последнее состояние суставов внутреннего домена."""
+        """Возвращает последнее известное состояние суставов в каноническом порядке."""
+        now = time.monotonic()
         with self._lock:
-            return copy.deepcopy(self._latest_joints)
+            if any(self._joint_values[name]["q"] is None for name in _JOINT_NAMES):
+                return None
+            positions = [float(self._joint_values[name]["q"]) for name in _JOINT_NAMES]
+            velocities = [
+                float(self._joint_values[name]["v"] or 0.0) for name in _JOINT_NAMES
+            ]
+            sim = self.sim_now()
+            ages = {
+                name: sim - float(self._joint_values[name]["last_stamp"])
+                if self._joint_values[name]["last_stamp"] > 0.0
+                else float("inf")
+                for name in _JOINT_NAMES
+            }
+            return {
+                "name": list(_JOINT_NAMES),
+                "position": positions,
+                "velocity": velocities,
+                "ages": ages,
+                "fresh": all(age <= 0.3 for age in ages.values()),
+            }
+
+    @staticmethod
+    def _slope(points: list[tuple[float, float]]) -> float:
+        """Вычисляет наклон прямой методом наименьших квадратов."""
+        if len(points) < 2:
+            return 0.0
+        t_mean = sum(item[0] for item in points) / len(points)
+        y_mean = sum(item[1] for item in points) / len(points)
+        denominator = sum((item[0] - t_mean) ** 2 for item in points)
+        if denominator <= 1e-12:
+            return 0.0
+        numerator = sum(
+            (item[0] - t_mean) * (item[1] - y_mean) for item in points
+        )
+        return float(numerator / denominator)
+
+    def measurement_state(self, profile: dict) -> dict:
+        """Возвращает q, v, оценённое ускорение и свежесть по всем семи осям."""
+        now = time.monotonic()
+        sim_now = self.sim_now()
+        with self._lock:
+            entries = {
+                name: dict(self._joint_values[name]) for name in _JOINT_NAMES
+            }
+            samples = list(self._samples)
+        ages = []
+        stale_joints = []
+        q_values = []
+        v_values = []
+        valid = True
+        for name in _JOINT_NAMES:
+            entry = entries[name]
+            if entry["q"] is None or entry["v"] is None:
+                valid = False
+                q_values.append(float("nan"))
+                v_values.append(float("nan"))
+                ages.append(float("inf"))
+                stale_joints.append(name)
+                continue
+            if entry["last_stamp"] > 0.0 and sim_now > 0.0:
+                age = sim_now - float(entry["last_stamp"])
+            else:
+                age = now - float(entry["last_seen"]) if entry["last_seen"] > 0.0 else float("inf")
+            ages.append(max(0.0, age))
+            if age > float(profile["stale_timeout"]):
+                stale_joints.append(name)
+            q_values.append(float(entry["q"]))
+            v_values.append(float(entry["v"]))
+        fresh = bool(valid and not stale_joints)
+        window = float(profile["acceleration_window"])
+        min_samples = int(profile.get("derivative_min_samples", 3))
+        latest_t = max(
+            (float(sample["stamp"]) if float(sample["stamp"]) > 0.0 else float(sample["wall"])
+             for sample in samples),
+            default=sim_now,
+        )
+        accelerations = []
+        for name in _JOINT_NAMES:
+            points = []
+            for sample in samples:
+                if name not in sample["v"]:
+                    continue
+                t = float(sample["stamp"]) if float(sample["stamp"]) > 0.0 else float(sample["wall"])
+                if t < latest_t - window - 1e-6:
+                    continue
+                points.append((t, float(sample["v"][name])))
+            if len(points) >= min_samples:
+                accelerations.append(self._slope(points))
+            elif len(points) >= 2:
+                accelerations.append(self._slope(points))
+            else:
+                accelerations.append(0.0)
+        if not valid:
+            accelerations = [0.0] * 7
+        sample_age = max(ages) if ages else float("inf")
+        if not math.isfinite(sample_age):
+            sample_age = 0.0 if valid else float("inf")
+        return {
+            "q": q_values,
+            "v": v_values,
+            "a": accelerations,
+            "ages": ages,
+            "valid": bool(valid),
+            "fresh": bool(fresh),
+            "stale_joints": stale_joints,
+            "sample_age": float(sample_age),
+            "wall": now,
+            "sim_time": float(sim_now),
+        }
 
     @staticmethod
     def _wait_future(future, timeout: float) -> bool:
@@ -554,29 +1581,183 @@ class DriveGatewayNode(Node):
         """Публикует разрешённую команду Pose в домен привода."""
         self._pose_pub.publish(msg)
 
-    def send_hold_trajectory(self, joints: list[float], duration: float = 0.0) -> None:
-        """Отправляет удерживающую точку в JTC для реального останова."""
-        msg = JointTrajectory()
-        msg.joint_names = list(_JOINT_NAMES)
-        point = JointTrajectoryPoint()
-        point.positions = [float(v) for v in joints[:7]]
-        point.velocities = [0.0] * 7
-        point.accelerations = [0.0] * 7
-        sec = int(duration)
-        point.time_from_start.sec = sec
-        point.time_from_start.nanosec = int(round((duration - sec) * 1e9))
-        msg.points.append(point)
-        self._hold_pub.publish(msg)
+    def request_safety_stop(
+        self,
+        *,
+        fault_code: str,
+        reason: str,
+        task_id: str,
+        plan_id: str,
+        hold_positions: Optional[list[float]] = None,
+    ) -> dict:
+        """Запрашивает независимый защитный останов у отдельного узла в домене привода."""
+        request = RequestSafetyStop.Request()
+        request.fault_code = str(fault_code)
+        request.reason = str(reason)
+        request.task_id = str(task_id)
+        request.plan_id = str(plan_id)
+        request.hold_positions = [float(v) for v in (hold_positions or [])]
+        response = self._call_service(self._safety_client, request, timeout=2.5)
+        if response is None:
+            return {
+                "success": False,
+                "code": "SAFETY_UNAVAILABLE",
+                "message": "Независимый узел защитного останова недоступен в домене привода",
+                "command_sent": False,
+                "stop_confirmed": False,
+                "positions": [],
+                "max_velocity": float("inf"),
+            }
+        return {
+            "success": bool(response.success),
+            "code": str(response.code),
+            "message": str(response.message),
+            "command_sent": bool(response.command_sent),
+            "stop_confirmed": bool(response.stop_confirmed),
+            "positions": list(response.positions),
+            "max_velocity": float(response.max_velocity),
+        }
 
-    def stop_trajectory(self) -> None:
-        """Отменяет активную цель FollowJointTrajectory в домене привода."""
+    def controllers_healthy(self) -> tuple[bool, str]:
+        """Проверяет активность контроллеров JSB и JTC в домене привода."""
+        response = self._call_service(
+            self._controllers_client, ListControllers.Request(), timeout=1.5
+        )
+        if response is None:
+            return False, "Сервис /controller_manager/list_controllers недоступен"
+        states = {str(item.name): str(item.state) for item in response.controller}
+        arm = states.get("iiwa_arm_controller")
+        jsb = states.get("joint_state_broadcaster")
+        if arm == "active" and jsb == "active":
+            return True, "Контроллеры iiwa_arm_controller и joint_state_broadcaster активны"
+        return False, (
+            "Контроллеры неисправны: iiwa_arm_controller="
+            f"'{arm or 'нет'}', joint_state_broadcaster='{jsb or 'нет'}'"
+        )
+
+    def command_reference(self, now: Optional[float] = None, max_topic_age: float = 0.35) -> Optional[dict]:
+        """Возвращает последнюю заданную команду q,v,a в симуляционном времени."""
+        if now is None:
+            now = self.sim_now()
         with self._lock:
-            handle = self._active_goal_handle
+            braking = self._braking_command
+            action = self._active_action_command
+            topic = self._topic_command
+        if braking is not None:
+            elapsed = max(0.0, now - float(braking["start_sim"]))
+            state = _interp_command_points(braking["points"], elapsed)
+            return {
+                "kind": "braking",
+                "active": True,
+                "q": state["q"],
+                "v": state["v"],
+                "a": state["a"],
+                "age": 0.0,
+            }
+        if action is not None:
+            elapsed = max(0.0, now - float(action["start_sim"]))
+            state = _interp_command_points(action["points"], elapsed)
+            return {
+                "kind": "action",
+                "active": True,
+                "q": state["q"],
+                "v": state["v"],
+                "a": state["a"],
+                "age": 0.0,
+            }
+        if topic is not None:
+            age = max(0.0, now - float(topic["received_sim"]))
+            if age <= max_topic_age and topic["points"]:
+                last = topic["points"][-1]
+                return {
+                    "kind": "topic",
+                    "active": True,
+                    "q": list(last["q"]),
+                    "v": list(last["v"]),
+                    "a": list(last["a"]),
+                    "age": age,
+                }
+        return None
+
+    def estimate_command_delay(
+        self, q_meas: list[float], now: float, max_delay: float, step: float
+    ) -> float:
+        """Оценивает задержку команда-измерение подбором сдвига траектории."""
+        with self._lock:
+            braking = self._braking_command
+            action = self._active_action_command
+        reference = None
+        if braking is not None:
+            reference = braking
+        elif action is not None:
+            reference = action
+        if reference is None or not reference.get("points"):
+            return max(0.0, min(max_delay, 0.02))
+        points = reference["points"]
+        start_sim = float(reference["start_sim"])
+        step = max(0.002, float(step))
+        best_lag = 0.0
+        best_error = float("inf")
+        lag = 0.0
+        while lag <= max_delay + 1e-9:
+            elapsed = max(0.0, (now - start_sim) - lag)
+            state = _interp_command_points(points, elapsed)
+            error = max(abs(state["q"][i] - q_meas[i]) for i in range(7))
+            if error < best_error:
+                best_error = error
+                best_lag = lag
+            lag += step
+        return float(best_lag)
+
+    def publish_braking_trajectory(self, trajectory: RobotTrajectory) -> bool:
+        """Публикует непрерывный тормозной профиль в JTC без отмены в hold."""
+        joint_trajectory = trajectory.joint_trajectory
+        points = _trajectory_points_from_joint_trajectory(joint_trajectory)
+        if len(points) < 2:
+            return False
+        deadline = time.monotonic() + 0.5
+        while self._command_pub.get_subscription_count() <= 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if self._command_pub.get_subscription_count() <= 0:
+            return False
+        message = JointTrajectory()
+        message.joint_names = list(_JOINT_NAMES)
+        for point in joint_trajectory.points:
+            item = JointTrajectoryPoint()
+            item.positions = [float(v) for v in point.positions]
+            item.velocities = [float(v) for v in point.velocities]
+            item.accelerations = [float(v) for v in point.accelerations]
+            item.effort = [float(v) for v in point.effort]
+            item.time_from_start = point.time_from_start
+            message.points.append(item)
+        with self._lock:
+            self._braking_command = {
+                "points": points,
+                "start_sim": self.sim_now(),
+                "duration": points[-1]["t"],
+            }
+            self._active_action_command = None
+        self._command_pub.publish(message)
+        return True
+
+    def clear_command_reference(self) -> None:
+        """Очищает ссылки на завершённые команды после остановки."""
+        with self._lock:
+            self._braking_command = None
+            self._active_action_command = None
+            self._topic_command = None
+
+    def release_deferred_goal(self) -> None:
+        """Отменяет старую цель FollowJointTrajectory после передачи торможению."""
+        with self._lock:
+            handle = self._deferred_goal_handle
+            self._deferred_goal_handle = None
+            self._active_goal_handle = None
         if handle is None:
             return
         try:
             cancel_future = handle.cancel_goal_async()
-            self._wait_future(cancel_future, 1.0)
+            self._wait_future(cancel_future, 0.5)
         except Exception:
             pass
 
@@ -602,28 +1783,42 @@ class DriveGatewayNode(Node):
             return False, MotionCode.DRIVER_UNAVAILABLE, (
                 "Action-сервер контроллера в домене привода недоступен"
             )
+        if cancel_event.is_set():
+            return False, MotionCode.STOPPED, "Исполнение отменено до отправки цели контроллеру"
         send_future = self._follow_client.send_goal_async(goal)
         if not self._wait_future(send_future, 3.0):
             return False, MotionCode.EXECUTION_FAILED, "Таймаут отправки цели контроллеру"
         goal_handle = send_future.result()
         if goal_handle is None or not goal_handle.accepted:
             return False, MotionCode.EXECUTION_FAILED, "Контроллер отклонил цель FollowJointTrajectory"
+        points = _trajectory_points_from_joint_trajectory(goal.trajectory)
         with self._lock:
             self._active_goal_handle = goal_handle
+            self._active_action_command = {
+                "points": points,
+                "start_sim": self.sim_now(),
+                "duration": points[-1]["t"] if points else 0.0,
+            }
         result_future = goal_handle.get_result_async()
+        handed_over = False
         try:
             while not result_future.done():
                 if cancel_event.is_set():
-                    try:
-                        cancel_future = goal_handle.cancel_goal_async()
-                        self._wait_future(cancel_future, 1.0)
-                    except Exception:
-                        pass
-                    return False, MotionCode.STOPPED, "Исполнение траектории остановлено"
+                    with self._lock:
+                        self._deferred_goal_handle = goal_handle
+                        self._active_goal_handle = None
+                        handed_over = True
+                    return (
+                        False,
+                        MotionCode.STOPPED,
+                        "Исполнение траектории передано контролируемому останову",
+                    )
                 time.sleep(0.01)
             wrapped = result_future.result()
             if wrapped is None:
                 return False, MotionCode.EXECUTION_FAILED, "Контроллер не вернул результат"
+            if cancel_event.is_set():
+                return False, MotionCode.STOPPED, "Исполнение траектории остановлено"
             if int(wrapped.status) == GoalStatus.STATUS_CANCELED:
                 return False, MotionCode.STOPPED, "Исполнение траектории отменено"
             result = wrapped.result
@@ -636,8 +1831,10 @@ class DriveGatewayNode(Node):
                 f"Контроллер не выполнил траекторию: {reason}"
             )
         finally:
-            with self._lock:
-                self._active_goal_handle = None
+            if not handed_over:
+                with self._lock:
+                    self._active_goal_handle = None
+                    self._active_action_command = None
 
 
 class MotionManager(Node):
@@ -669,6 +1866,8 @@ class MotionManager(Node):
         self.declare_parameter("stop_velocity_tolerance", 0.05)
         self.declare_parameter("stop_timeout", 2.0)
         self.declare_parameter("plan_start_tolerance", 0.02)
+        self.declare_parameter("controlled_stop_profile_path", "")
+        self.declare_parameter("stop_trace_dir", "")
 
         self._planning_group = str(self.get_parameter("planning_group").value)
         self._pose_link = str(self.get_parameter("pose_link").value)
@@ -696,6 +1895,8 @@ class MotionManager(Node):
         self._lock = threading.RLock()
         self._stop_lock = threading.Lock()
         self._driver_lock = threading.Lock()
+        self._stop_done = threading.Event()
+        self._stop_done.set()
         self._stop_executor = StopController(
             self,
             velocity_tolerance=self._stop_velocity_tolerance,
@@ -731,6 +1932,35 @@ class MotionManager(Node):
         self._stop_phase = ""
         self._stop_confirmed = False
         self._stop_branch = "stop"
+        self._stop_request_id = ""
+        self._stop_request_accepted = False
+        self._stop_escalated = False
+        self._motion_epoch = 0
+        self._fault_active = False
+        self._fault_code = ""
+        self._fault_message = ""
+        self._fault_source = ""
+        self._fault_joint = ""
+        self._fault_context: dict = {}
+        self._safety_stop_requested = False
+        self._safety_stop_confirmed = False
+        self._safety_code = ""
+        self._safety_message = ""
+        self._trace_id = ""
+        self._trace_lock = threading.RLock()
+        self._trace_dir = Path(
+            str(self.get_parameter("stop_trace_dir").value or "")
+            or str(Path(tempfile.gettempdir()) / "iiwa_motion_traces")
+        )
+        self._trace_dir.mkdir(parents=True, exist_ok=True)
+        self._traces: dict[str, MotionTraceInfo] = {}
+        self._trace_order: list[str] = []
+        self._active_trace: Optional[dict] = None
+        self._trace_handle = None
+        self._trace_sample_count = 0
+        self._trace_command_count = 0
+        self._trace_a_history: deque = deque(maxlen=24)
+        self._profile_cache: dict = {}
         self._joint_limits = self._load_joint_limits()
         self._cb_group = ReentrantCallbackGroup()
         self._gateway: Optional[DriveGatewayNode] = None
@@ -743,6 +1973,7 @@ class MotionManager(Node):
         qos_state = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self._status_pub = self.create_publisher(MotionStatus, "/motion/state", qos_latched)
         self._stop_pub = self.create_publisher(StopFeedback, "/motion/stop_feedback", qos_state)
+        self._fault_pub = self.create_publisher(MotionFault, "/motion/fault", qos_state)
         ServoStatus = __import__(
             "moveit_msgs.msg", fromlist=["ServoStatus"]
         ).ServoStatus
@@ -754,6 +1985,12 @@ class MotionManager(Node):
         )
         self._watchdog_timer = self.create_timer(
             0.05, self._servo_watchdog, callback_group=self._cb_group
+        )
+        self._feedback_watchdog_timer = self.create_timer(
+            0.05, self._feedback_watchdog, callback_group=self._cb_group
+        )
+        self._trace_timer = self.create_timer(
+            0.02, self._trace_tick, callback_group=self._cb_group
         )
 
         self._plan_client = self.create_client(
@@ -767,6 +2004,9 @@ class MotionManager(Node):
         )
         self._scene_client = self.create_client(
             GetSceneSnapshot, "/planning/scene_snapshot", callback_group=self._cb_group
+        )
+        self._braking_client = self.create_client(
+            PlanBraking, "/planning/plan_braking", callback_group=self._cb_group
         )
 
         SimulationStatus = __import__(
@@ -818,6 +2058,9 @@ class MotionManager(Node):
         )
         self.create_service(
             ListMotionTasks, "/motion/tasks", self._handle_list_tasks, callback_group=cb
+        )
+        self.create_service(
+            GetMotionTrace, "/motion/trace", self._handle_motion_trace, callback_group=cb
         )
         self.create_service(
             StartServo, "/motion/servo/start", self._handle_start_servo, callback_group=cb
@@ -921,6 +2164,16 @@ class MotionManager(Node):
         """Возвращает метку времени узла."""
         return _now_msg(self)
 
+    def _sim_now(self) -> float:
+        """Возвращает текущее время узла в секундах (симуляционное при use_sim_time)."""
+        try:
+            value = float(self.get_clock().now().nanoseconds) * 1e-9
+            if value > 0.0:
+                return value
+        except Exception:
+            pass
+        return time.monotonic()
+
     def _build_status_locked(self) -> MotionStatus:
         """Собирает MotionStatus из состояния под удержанной блокировкой."""
         msg = MotionStatus()
@@ -948,6 +2201,16 @@ class MotionManager(Node):
         msg.plan_count = len(self._plans)
         msg.stop_phase = self._stop_phase
         msg.stop_confirmed = bool(self._stop_confirmed)
+        msg.stop_branch = self._stop_branch
+        msg.stop_request_id = self._stop_request_id
+        msg.stop_request_accepted = bool(self._stop_request_accepted)
+        msg.fault_code = self._fault_code
+        msg.fault_message = self._fault_message
+        msg.fault_active = bool(self._fault_active)
+        msg.safety_stop_requested = bool(self._safety_stop_requested)
+        msg.safety_stop_confirmed = bool(self._safety_stop_confirmed)
+        msg.motion_epoch = int(self._motion_epoch)
+        msg.trace_id = self._trace_id
         return msg
 
     def _publish_status(self) -> None:
@@ -1174,6 +2437,733 @@ class MotionManager(Node):
         return True, MotionCode.OK, "Траектория проверена", rows
 
     # ------------------------------------------------------------------
+    # Профиль торможения, трассы и независимый контроль
+    # ------------------------------------------------------------------
+
+    def _load_stop_profile(self) -> dict:
+        """Загружает актуальный профиль торможения из настроенного пути."""
+        path = str(self.get_parameter("controlled_stop_profile_path").value or "").strip()
+        if not path:
+            path = str(
+                Path(get_package_share_directory("iiwa_config"))
+                / "config"
+                / "moveit"
+                / "controlled_stop.yaml"
+            )
+        try:
+            stat = Path(path).stat()
+            key = (path, self._joint_limits_path, int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            key = None
+        if key is not None and key == self._profile_cache.get("key"):
+            return self._profile_cache["profile"]
+        profile = load_controlled_stop_profile(path, self._joint_limits_path)
+        if key is not None:
+            self._profile_cache = {"key": key, "profile": profile}
+        return profile
+
+    def _current_stop_timeout(self, profile: dict) -> float:
+        """Возвращает действующий срок останова с учётом параметра узла."""
+        try:
+            parameter_timeout = float(self.get_parameter("stop_timeout").value)
+        except Exception:
+            parameter_timeout = self._stop_timeout
+        return float(min(parameter_timeout, profile["timeout_stop"]))
+
+    def _current_stop_branch(self) -> str:
+        """Возвращает актуальную ветку останова с учётом защёлки."""
+        with self._lock:
+            return str(self._stop_branch)
+
+    def _escalate_stop_latch_locked(self, reason: str = "") -> None:
+        """Усиливает активный STOPPING до ветки stop_and_lock под блокировкой."""
+        if self._state == MotionState.STOPPING:
+            self._stop_branch = "stop_and_lock"
+            self._locked = True
+            self._stop_escalated = True
+            if reason:
+                self._message = reason
+
+    def _trace_sim_time(self) -> float:
+        """Возвращает текущее симуляционное время узла в секундах."""
+        try:
+            return float(self.get_clock().now().nanoseconds) * 1e-9
+        except Exception:
+            return 0.0
+
+    def _trace_profile_payload(self) -> dict:
+        """Формирует описание эффективного профиля для заголовка трассы."""
+        try:
+            profile = self._load_stop_profile()
+        except Exception as exc:
+            return {"error": str(exc)}
+        return {
+            "path": profile.get("path", ""),
+            "units": profile["raw"].get("units", {}),
+            "joint_limits": profile["joint_limits"],
+            "max_velocity": list(profile["max_velocity"]),
+            "max_acceleration": list(profile["max_acceleration"]),
+            "max_jerk": list(profile["max_jerk"]),
+            "path_margin": profile["path_margin"],
+            "sample_period": profile["sample_period"],
+            "stale_timeout": profile["stale_timeout"],
+            "rest_velocity_threshold": profile["rest_velocity_threshold"],
+            "rest_position_drift_threshold": profile["rest_position_drift_threshold"],
+            "rest_window": profile["rest_window"],
+            "derivative_method": profile["acceleration_method"],
+            "acceleration_window": profile["acceleration_window"],
+            "jerk_method": profile["jerk_method"],
+            "jerk_window": profile["jerk_window"],
+            "command_position_mismatch": profile["command_position_mismatch"],
+            "command_velocity_mismatch": profile["command_velocity_mismatch"],
+            "command_acceleration_mismatch": profile["command_acceleration_mismatch"],
+            "max_tracking_position_error": profile["max_tracking_position_error"],
+            "max_tracking_velocity_error": profile["max_tracking_velocity_error"],
+            "stop_timeout": profile["timeout_stop"],
+            "braking_timeout": profile["timeout_braking"],
+            "position_tolerance": profile["position_tolerance"],
+            "velocity_tolerance": profile["velocity_tolerance"],
+            "acceleration_tolerance": profile["acceleration_tolerance"],
+            "jerk_tolerance": profile["jerk_tolerance"],
+        }
+
+    def _trace_write_locked(self, payload: dict) -> None:
+        """Записывает одну строку JSON Lines активной трассы."""
+        handle = self._trace_handle
+        if handle is None:
+            return
+        try:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            handle.flush()
+        except Exception:
+            pass
+
+    def _trace_start(self, kind: str, *, source: str = "") -> Optional[str]:
+        """Начинает новую трассу движения и записывает её метаданные."""
+        with self._trace_lock:
+            if self._active_trace is not None:
+                return str(self._active_trace["trace_id"])
+            trace_id = f"trace-{uuid.uuid4().hex[:12]}"
+            file_path = self._trace_dir / f"{trace_id}.jsonl"
+            try:
+                self._trace_dir.mkdir(parents=True, exist_ok=True)
+                handle = open(file_path, "w", encoding="utf-8")
+            except Exception:
+                return None
+            with self._lock:
+                task_id = self._task_id
+                plan_id = self._plan_id
+                branch = self._stop_branch
+                trace_source = source or self._source or "internal"
+                state = self._state
+                self._trace_id = trace_id
+            started = self._trace_sim_time()
+            info = MotionTraceInfo()
+            info.trace_id = trace_id
+            info.kind = kind
+            info.task_id = task_id
+            info.plan_id = plan_id
+            info.branch = branch
+            info.source = trace_source
+            info.file_path = str(file_path)
+            info.format = "iiwa-motion-trace-v1"
+            info.sample_count = 0
+            info.command_count = 0
+            info.started_sim_time = float(started)
+            info.completed_sim_time = 0.0
+            info.duration = 0.0
+            info.complete = False
+            info.state = state
+            info.code = ""
+            info.message = ""
+            info.fault_code = ""
+            self._active_trace = {
+                "trace_id": trace_id,
+                "kind": kind,
+                "file_path": str(file_path),
+                "started_sim_time": float(started),
+                "started_wall": time.monotonic(),
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "source": trace_source,
+            }
+            self._trace_handle = handle
+            self._trace_sample_count = 0
+            self._trace_command_count = 0
+            self._trace_a_history.clear()
+            meta = {
+                "record": "meta",
+                "format": "iiwa-motion-trace-v1",
+                "trace_id": trace_id,
+                "kind": kind,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "source": trace_source,
+                "joint_names": list(_JOINT_NAMES),
+                "units": {
+                    "position": "rad",
+                    "velocity": "rad/s",
+                    "acceleration": "rad/s^2",
+                    "jerk": "rad/s^3",
+                    "sim_time": "s",
+                },
+                "profile": self._trace_profile_payload(),
+                "started_sim_time": float(started),
+                "state": state,
+            }
+            self._trace_write_locked(meta)
+            return trace_id
+
+    def _trace_event(self, event: str, **payload) -> None:
+        """Записывает событие активной трассы с меткой симуляционного времени."""
+        with self._trace_lock:
+            active = self._active_trace
+            if active is None:
+                return
+            data = {
+                "record": "event",
+                "trace_id": active["trace_id"],
+                "sim_time": self._trace_sim_time(),
+                "wall_time": time.monotonic(),
+                "event": str(event),
+            }
+            data.update(payload)
+            self._trace_write_locked(data)
+
+    def _trace_command_trajectory(
+        self,
+        points: list[dict],
+        *,
+        source: str = "",
+        duration: float = 0.0,
+    ) -> None:
+        """Записывает командную траекторию всех семи осей в активную трассу."""
+        with self._trace_lock:
+            active = self._active_trace
+            if active is None:
+                return
+            serialized = [
+                {
+                    "t": float(point["t"]),
+                    "q": [float(v) for v in point["q"]],
+                    "v": [float(v) for v in point["v"]],
+                    "a": [float(v) for v in point["a"]],
+                }
+                for point in points
+            ]
+            self._trace_command_count += len(serialized)
+            payload = {
+                "record": "command_trajectory",
+                "trace_id": active["trace_id"],
+                "sim_time": self._trace_sim_time(),
+                "wall_time": time.monotonic(),
+                "source": source,
+                "duration": float(duration),
+                "joint_names": list(_JOINT_NAMES),
+                "points": serialized,
+            }
+            self._trace_write_locked(payload)
+
+    def _trace_tick(self) -> None:
+        """Пишет периодический отсчёт команд и измерений семи осей в трассу."""
+        with self._trace_lock:
+            active = self._active_trace
+            if active is None or self._trace_handle is None:
+                return
+            trace_id = active["trace_id"]
+        gateway = self._gateway
+        if gateway is None:
+            return
+        try:
+            profile = self._load_stop_profile()
+        except Exception:
+            profile = None
+        if profile is not None:
+            measurement = gateway.measurement_state(profile)
+            a_values = list(measurement.get("a") or [0.0] * 7)
+            jerk_values = [0.0] * 7
+            now_wall = time.monotonic()
+            self._trace_a_history.append((now_wall, a_values))
+            window = float(profile["jerk_window"])
+            points_for_jerk = [
+                item for item in self._trace_a_history if item[0] >= now_wall - window - 1e-6
+            ]
+            if len(points_for_jerk) >= 2:
+                t_mean = sum(item[0] for item in points_for_jerk) / len(points_for_jerk)
+                denominator = sum((item[0] - t_mean) ** 2 for item in points_for_jerk)
+                for index in range(7):
+                    y_mean = sum(item[1][index] for item in points_for_jerk) / len(points_for_jerk)
+                    if denominator > 1e-12:
+                        numerator = sum(
+                            (item[0] - t_mean) * (item[1][index] - y_mean)
+                            for item in points_for_jerk
+                        )
+                        jerk_values[index] = float(numerator / denominator)
+        else:
+            measurement = {"q": [0.0] * 7, "v": [0.0] * 7, "a": [0.0] * 7,
+                           "ages": [float("inf")] * 7, "fresh": False, "valid": False}
+            a_values = [0.0] * 7
+            jerk_values = [0.0] * 7
+        command = gateway.command_reference()
+        with self._lock:
+            state = self._state
+            stop_phase = self._stop_phase
+            task_id = self._task_id
+            plan_id = self._plan_id
+            branch = self._stop_branch
+        payload = {
+            "record": "sample",
+            "trace_id": trace_id,
+            "sim_time": self._trace_sim_time(),
+            "wall_time": time.monotonic(),
+            "state": state,
+            "stop_phase": stop_phase,
+            "task_id": task_id,
+            "plan_id": plan_id,
+            "branch": branch,
+            "joint_names": list(_JOINT_NAMES),
+            "q_meas": [float(v) for v in measurement.get("q") or [0.0] * 7],
+            "v_meas": [float(v) for v in measurement.get("v") or [0.0] * 7],
+            "a_meas": [float(v) for v in a_values],
+            "j_meas": [float(v) for v in jerk_values],
+            "fresh": bool(measurement.get("fresh")),
+            "ages": [float(v) for v in measurement.get("ages") or [0.0] * 7],
+            "q_cmd": [float(v) for v in (command or {}).get("q", [0.0] * 7)],
+            "v_cmd": [float(v) for v in (command or {}).get("v", [0.0] * 7)],
+            "a_cmd": [float(v) for v in (command or {}).get("a", [0.0] * 7)],
+            "command_active": bool(command and command.get("active")),
+            "command_kind": str((command or {}).get("kind", "")),
+        }
+        with self._trace_lock:
+            if self._active_trace is None or self._active_trace["trace_id"] != trace_id:
+                return
+            self._trace_sample_count += 1
+            info = self._traces.get(trace_id)
+            if info is not None:
+                info.sample_count = int(self._trace_sample_count)
+            self._trace_write_locked(payload)
+
+    def _trace_finish(
+        self,
+        state: str,
+        code: str,
+        message: str,
+        *,
+        fault_code: str = "",
+    ) -> Optional[str]:
+        """Завершает активную трассу и сохраняет её метаданные."""
+        with self._trace_lock:
+            active = self._active_trace
+            handle = self._trace_handle
+            if active is None:
+                return None
+            trace_id = str(active["trace_id"])
+            completed_sim_time = self._trace_sim_time()
+            completed_wall = time.monotonic()
+            end_event = {
+                "record": "event",
+                "trace_id": trace_id,
+                "sim_time": completed_sim_time,
+                "wall_time": completed_wall,
+                "event": "trace_end",
+                "state": state,
+                "code": code,
+                "message": message,
+                "fault_code": fault_code,
+                "duration": completed_wall - float(active["started_wall"]),
+            }
+            self._trace_write_locked(end_event)
+            if handle is not None:
+                try:
+                    handle.flush()
+                    handle.close()
+                except Exception:
+                    pass
+            info = MotionTraceInfo()
+            info.trace_id = trace_id
+            info.kind = str(active["kind"])
+            info.task_id = str(active["task_id"])
+            info.plan_id = str(active["plan_id"])
+            info.branch = str(self._current_stop_branch())
+            info.source = str(active["source"])
+            info.file_path = str(active["file_path"])
+            info.format = "iiwa-motion-trace-v1"
+            info.sample_count = int(self._trace_sample_count)
+            info.command_count = int(self._trace_command_count)
+            info.started_sim_time = float(active["started_sim_time"])
+            info.completed_sim_time = float(completed_sim_time)
+            info.duration = float(completed_wall - float(active["started_wall"]))
+            info.complete = True
+            info.state = str(state)
+            info.code = str(code)
+            info.message = str(message)
+            info.fault_code = str(fault_code)
+            self._traces[trace_id] = info
+            self._trace_order.append(trace_id)
+            keep = 20
+            try:
+                keep = int(self._load_stop_profile()["trace_keep"])
+            except Exception:
+                keep = 20
+            while len(self._trace_order) > max(1, keep):
+                old = self._trace_order.pop(0)
+                self._traces.pop(old, None)
+            self._active_trace = None
+            self._trace_handle = None
+            self._trace_sample_count = 0
+            self._trace_command_count = 0
+            return trace_id
+
+    def _handle_motion_trace(self, request, response):
+        """Обработчик сервиса /motion/trace."""
+        operation = str(request.operation or "").strip().lower() or "latest"
+        with self._trace_lock:
+            traces = [
+                copy.deepcopy(self._traces[trace_id])
+                for trace_id in self._trace_order
+                if trace_id in self._traces
+            ]
+            active_id = (
+                str(self._active_trace["trace_id"]) if self._active_trace else ""
+            )
+        if operation == "clear":
+            with self._trace_lock:
+                self._traces.clear()
+                self._trace_order.clear()
+            response.success = True
+            response.code = MotionCode.OK
+            response.message = "Список трасс очищен"
+            return response
+        if operation == "list":
+            response.success = True
+            response.code = MotionCode.OK
+            response.traces = traces
+            response.message = f"Записано трасс: {len(traces)}"
+            return response
+        if operation in ("get", "latest"):
+            trace_id = str(request.trace_id or "").strip()
+            if not trace_id and operation == "latest":
+                trace_id = active_id or (self._trace_order[-1] if self._trace_order else "")
+            if not trace_id:
+                response.success = False
+                response.code = "TRACE_NOT_FOUND"
+                response.message = "Активная или последняя трасса отсутствует"
+                return response
+            if trace_id == active_id and self._active_trace is not None:
+                active = self._active_trace
+                info = MotionTraceInfo()
+                info.trace_id = trace_id
+                info.kind = str(active["kind"])
+                info.task_id = str(active["task_id"])
+                info.plan_id = str(active["plan_id"])
+                info.branch = self._current_stop_branch()
+                info.source = str(active["source"])
+                info.file_path = str(active["file_path"])
+                info.format = "iiwa-motion-trace-v1"
+                info.sample_count = int(self._trace_sample_count)
+                info.command_count = int(self._trace_command_count)
+                info.started_sim_time = float(active["started_sim_time"])
+                info.complete = False
+                response.trace = info
+                response.success = True
+                response.code = MotionCode.OK
+                response.message = "Активная трасса найдена"
+                return response
+            info = self._traces.get(trace_id)
+            if info is None:
+                response.success = False
+                response.code = "TRACE_NOT_FOUND"
+                response.message = f"Трасса '{trace_id}' не найдена"
+                return response
+            response.trace = copy.deepcopy(info)
+            response.success = True
+            response.code = MotionCode.OK
+            response.message = f"Трасса '{trace_id}' найдена"
+            return response
+        response.success = False
+        response.code = MotionCode.INVALID_REQUEST
+        response.message = f"Неизвестная операция трасс: '{operation}'"
+        return response
+
+    def _publish_fault_signal(
+        self,
+        *,
+        trace_id: str,
+        task_id: str,
+        plan_id: str,
+        branch: str,
+        code: str,
+        message: str,
+        source: str,
+        joint_name: str,
+        elapsed: float,
+    ) -> None:
+        """Публикует сигнал неисправности в /motion/fault."""
+        with self._lock:
+            safety_requested = self._safety_stop_requested
+            safety_confirmed = self._safety_stop_confirmed
+            safety_code = self._safety_code
+            safety_message = self._safety_message
+        msg = MotionFault()
+        msg.header.stamp = self._now_msg()
+        msg.trace_id = str(trace_id)
+        msg.task_id = str(task_id)
+        msg.plan_id = str(plan_id)
+        msg.branch = str(branch)
+        msg.code = str(code)
+        msg.message = str(message)
+        msg.source = str(source)
+        msg.joint_name = str(joint_name)
+        msg.safety_stop_requested = bool(safety_requested)
+        msg.safety_stop_confirmed = bool(safety_confirmed)
+        msg.safety_code = str(safety_code)
+        msg.safety_message = str(safety_message)
+        msg.elapsed = float(elapsed)
+        try:
+            self._fault_pub.publish(msg)
+        except Exception:
+            pass
+
+    def _enter_fault(
+        self,
+        code: str,
+        message: str,
+        *,
+        source: str,
+        branch: str = "stop",
+        joint_name: str = "",
+        elapsed: float = 0.0,
+        trace_id: str = "",
+    ) -> str:
+        """Переводит диспетчер в FAULT и запрашивает независимый защитный останов."""
+        with self._lock:
+            task_id = self._task_id
+            plan_id = self._plan_id
+            if not trace_id:
+                trace_id = self._trace_id
+            self._state = MotionState.FAULT
+            self._fault_active = True
+            self._fault_code = str(code)
+            self._fault_message = str(message)
+            self._fault_source = str(source)
+            self._fault_joint = str(joint_name)
+            self._code = str(code)
+            self._message = str(message)
+            self._stop_phase = "fault"
+            self._stop_confirmed = False
+            self._stop_request_accepted = True
+            self._owner = ""
+            self._source = ""
+            self._active_servo_stream = ""
+            self._servo_deadline = 0.0
+            self._servo_lockout_all = True
+            self._execution_cancel.set()
+            self._motion_epoch += 1
+            self._safety_stop_requested = True
+            self._safety_stop_confirmed = False
+            self._safety_code = ""
+            self._safety_message = ""
+            self._fault_context = {
+                "code": code,
+                "source": source,
+                "joint_name": joint_name,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "branch": branch,
+                "elapsed": elapsed,
+            }
+            if task_id:
+                self._update_task_locked(
+                    task_id,
+                    state=MotionState.FAULT,
+                    code=str(code),
+                    message=str(message),
+                )
+            gateway = self._gateway
+            hold_positions: list[float] = []
+            if gateway is not None:
+                try:
+                    measurement_profile = self._load_stop_profile()
+                    measurement = gateway.measurement_state(measurement_profile)
+                    if measurement and measurement.get("valid"):
+                        hold_positions = [float(v) for v in measurement.get("q") or []]
+                except Exception:
+                    latest = gateway.latest_joints()
+                    if latest is not None:
+                        hold_positions = [float(v) for v in latest.get("position") or []]
+                safety_result = gateway.request_safety_stop(
+                    fault_code=code,
+                    reason=message,
+                    task_id=task_id,
+                    plan_id=plan_id,
+                    hold_positions=hold_positions,
+                )
+            else:
+                safety_result = {
+                    "success": False,
+                    "code": "SAFETY_DRIVER_UNAVAILABLE",
+                    "message": "Внутренний шлюз привода недоступен для защитного останова",
+                    "command_sent": False,
+                    "stop_confirmed": False,
+                }
+            self._safety_stop_confirmed = bool(safety_result.get("command_sent"))
+            self._safety_code = str(safety_result.get("code", ""))
+            self._safety_message = str(safety_result.get("message", ""))
+        self._publish_status()
+        self._trace_event(
+            "fault",
+            code=code,
+            message=message,
+            source=source,
+            joint_name=joint_name,
+            branch=branch,
+            task_id=task_id,
+            plan_id=plan_id,
+        )
+        self._publish_stop_feedback(
+            phase="fault",
+            branch=branch,
+            confirmed=False,
+            elapsed=elapsed,
+            max_velocity=float("inf"),
+            code=code,
+            message=message,
+            fault_code=code,
+            request_id=self._stop_request_id,
+            request_accepted=True,
+            latched=bool(self._locked),
+            safety_stop_requested=True,
+            safety_stop_confirmed=bool(safety_result.get("command_sent")),
+            trace_id=trace_id,
+        )
+        if gateway is not None:
+            gateway.clear_command_reference()
+            gateway.release_deferred_goal()
+        self._trace_event(
+            "safety_stop",
+            requested=True,
+            confirmed=bool(safety_result.get("command_sent")),
+            code=safety_result.get("code", ""),
+            message=safety_result.get("message", ""),
+            stop_confirmed=bool(safety_result.get("stop_confirmed")),
+            fault_code=code,
+        )
+        self._trace_finish(
+            MotionState.FAULT,
+            str(code),
+            str(message),
+            fault_code=str(code),
+        )
+        self._publish_fault_signal(
+            trace_id=trace_id,
+            task_id=task_id,
+            plan_id=plan_id,
+            branch=branch,
+            code=code,
+            message=message,
+            source=source,
+            joint_name=joint_name,
+            elapsed=elapsed,
+        )
+        self._publish_status()
+        return trace_id
+
+    def _feedback_watchdog(self) -> None:
+        """Независимо контролирует свежесть обратной связи во время движения."""
+        with self._lock:
+            active = self._state in (MotionState.EXECUTING, MotionState.SERVO)
+        if not active:
+            return
+        gateway = self._gateway
+        if gateway is None:
+            return
+        try:
+            profile = self._load_stop_profile()
+        except Exception:
+            return
+        measurement = gateway.measurement_state(profile)
+        if measurement and measurement.get("valid") and measurement.get("fresh"):
+            return
+        if not measurement or not measurement.get("valid"):
+            return
+        stale = list(measurement.get("stale_joints") or [])
+        if not stale:
+            return
+        message = (
+            "Потеря свежей обратной связи во время движения: "
+            + ", ".join(stale)
+            + f" (данные старше {profile['stale_timeout']:.3f} с)"
+        )
+        threading.Thread(
+            target=self._enter_fault,
+            args=(
+                MotionCode.FEEDBACK_STALE,
+                message,
+            ),
+            kwargs={
+                "source": "feedback",
+                "branch": self._current_stop_branch(),
+                "joint_name": stale[0],
+            },
+            daemon=True,
+        ).start()
+
+    def _confirm_fresh_rest(
+        self,
+        profile: dict,
+        *,
+        timeout: Optional[float] = None,
+    ) -> tuple[bool, str, float]:
+        """Проверяет свежий покой всех семи осей непрерывно в течение окна."""
+        gateway = self._gateway
+        if gateway is None:
+            return False, "Внутренний шлюз привода недоступен", float("inf")
+        sim_now = self._sim_now
+        deadline = sim_now() + (
+            float(timeout) if timeout is not None else float(profile["rest_settle_timeout"])
+        )
+        stable_since = None
+        anchor = None
+        last_max_velocity = float("inf")
+        window = float(profile["rest_window"]) + float(profile["feedback_period"])
+        while sim_now() < deadline:
+            measurement = gateway.measurement_state(profile)
+            if not measurement or not measurement.get("valid"):
+                return False, "Нет корректных измерений всех семи суставов", float("inf")
+            if not measurement.get("fresh"):
+                stale = list(measurement.get("stale_joints") or [])
+                return (
+                    False,
+                    "Обратная связь устарела по суставам: " + ", ".join(stale),
+                    float("inf"),
+                )
+            now = sim_now()
+            q_now = list(measurement["q"])
+            v_now = list(measurement["v"])
+            max_velocity = max(abs(float(v)) for v in v_now)
+            last_max_velocity = max_velocity
+            if stable_since is None:
+                stable_since = now
+                anchor = list(q_now)
+            drift = max(abs(q_now[i] - anchor[i]) for i in range(7))
+            if (
+                max_velocity <= float(profile["rest_velocity_threshold"])
+                and drift <= float(profile["rest_position_drift_threshold"])
+            ):
+                if now - stable_since >= window:
+                    return True, "Свежее подтверждение покоя всех семи осей получено", max_velocity
+            else:
+                stable_since = now
+                anchor = list(q_now)
+            time.sleep(min(float(profile["feedback_period"]), 0.02))
+        return (
+            False,
+            "Покой всех семи осей не подтверждён за отведённое время: "
+            f"максимальная скорость {last_max_velocity:.4f} рад/с",
+            last_max_velocity,
+        )
+
+    # ------------------------------------------------------------------
     # Публикация обратной связи останова
     # ------------------------------------------------------------------
 
@@ -1188,6 +3178,13 @@ class MotionManager(Node):
         code: str,
         message: str,
         joints: Optional[dict] = None,
+        request_id: Optional[str] = None,
+        request_accepted: Optional[bool] = None,
+        latched: Optional[bool] = None,
+        fault_code: Optional[str] = None,
+        safety_stop_requested: Optional[bool] = None,
+        safety_stop_confirmed: Optional[bool] = None,
+        trace_id: Optional[str] = None,
     ) -> None:
         """Публикует StopFeedback в /motion/stop_feedback."""
         with self._lock:
@@ -1197,6 +3194,27 @@ class MotionManager(Node):
             task_id = self._task_id
             plan_id = self._plan_id
             state = self._state
+            if request_id is not None:
+                self._stop_request_id = str(request_id)
+            if request_accepted is not None:
+                self._stop_request_accepted = bool(request_accepted)
+            if trace_id is not None:
+                self._trace_id = str(trace_id)
+            stop_request_id = self._stop_request_id
+            stop_accepted = bool(self._stop_request_accepted)
+            is_latched = bool(self._locked if latched is None else latched)
+            fault_value = self._fault_code if fault_code is None else str(fault_code)
+            safety_requested = (
+                self._safety_stop_requested
+                if safety_stop_requested is None
+                else bool(safety_stop_requested)
+            )
+            safety_confirmed = (
+                self._safety_stop_confirmed
+                if safety_stop_confirmed is None
+                else bool(safety_stop_confirmed)
+            )
+            trace_value = self._trace_id
         msg = StopFeedback()
         msg.header.stamp = self._now_msg()
         msg.state = state
@@ -1209,6 +3227,13 @@ class MotionManager(Node):
         msg.confirmed = bool(confirmed)
         msg.elapsed = float(elapsed)
         msg.max_velocity = float(max_velocity)
+        msg.request_id = str(stop_request_id)
+        msg.request_accepted = bool(stop_accepted)
+        msg.latched = bool(is_latched)
+        msg.fault_code = str(fault_value)
+        msg.safety_stop_requested = bool(safety_requested)
+        msg.safety_stop_confirmed = bool(safety_confirmed)
+        msg.trace_id = str(trace_value)
         if joints is not None:
             names = list(joints.get("name") or _JOINT_NAMES)
             positions = list(joints.get("position") or [])
@@ -1231,56 +3256,125 @@ class MotionManager(Node):
     ) -> tuple[bool, str, str]:
         """Выполняет ветвь stop или stop_and_lock через STOPPING с обратной связью."""
         if not self._stop_lock.acquire(blocking=False):
-            return False, MotionCode.MOTION_BUSY, "Контролируемый останов уже выполняется"
+            with self._lock:
+                if self._state == MotionState.STOPPING:
+                    self._escalate_stop_latch_locked(message)
+            self._publish_status()
+            self._stop_done.wait(timeout=15.0)
+            with self._lock:
+                success = (
+                    self._state in (MotionState.IDLE, MotionState.LOCKED)
+                    and bool(self._stop_confirmed)
+                )
+                return success, self._code, self._message
         try:
             with self._lock:
-                if self._state == MotionState.LOCKED and self._owner == "":
+                if self._state == MotionState.FAULT:
+                    return (
+                        False,
+                        MotionCode.FAULT_STATE,
+                        "Motion Manager в состоянии FAULT: выполните reset после устранения причины",
+                    )
+                if self._state == MotionState.LOCKED:
                     if branch == "stop_and_lock":
                         self._locked = True
-                        return True, MotionCode.OK, "Движение уже заблокировано"
                     return True, MotionCode.OK, "Движение уже остановлено и заблокировано"
                 previous_owner = self._owner
                 previous_mode = self._mode
                 task_id = self._task_id
                 self._state = MotionState.STOPPING
+                self._stop_branch = "stop_and_lock" if branch == "stop_and_lock" else "stop"
                 self._locked = bool(self._locked or branch == "stop_and_lock")
+                self._stop_escalated = bool(branch == "stop_and_lock" or self._locked)
                 self._code = code
                 self._message = message
                 self._stop_phase = "braking"
                 self._stop_confirmed = False
-                self._stop_branch = branch
+                self._stop_request_accepted = True
+                self._stop_request_id = f"stop-{uuid.uuid4().hex[:12]}"
+                self._motion_epoch += 1
                 self._recent_rejection = {"code": "", "message": ""}
                 self._execution_cancel.set()
-            self._publish_status()
-            context = {
-                "branch": branch,
-                "owner": previous_owner,
-                "mode": previous_mode,
-                "task_id": task_id,
-                "plan_id": self._plan_id,
-                "code": code,
-                "message": message,
-                "started": time.monotonic(),
-            }
-            outcome = self._stop_executor.execute(context)
+                self._stop_done.clear()
+                old_trace_id = self._trace_id
+            with self._trace_lock:
+                active = self._active_trace
+            if active is None:
+                self._trace_start("stop", source=self._source or previous_mode or "stop")
             with self._lock:
-                if outcome.success:
+                context = {
+                    "branch": self._stop_branch,
+                    "owner": previous_owner,
+                    "mode": previous_mode,
+                    "task_id": task_id,
+                    "plan_id": self._plan_id,
+                    "request_id": self._stop_request_id,
+                    "trace_id": self._trace_id,
+                    "code": code,
+                    "message": message,
+                    "started": time.monotonic(),
+                }
+                if not context["trace_id"]:
+                    context["trace_id"] = old_trace_id
+            self._trace_event(
+                "stop_accepted",
+                request_id=context["request_id"],
+                request_accepted=True,
+                branch=context["branch"],
+                latched=bool(self._stop_escalated),
+                state=MotionState.STOPPING,
+            )
+            self._publish_status()
+            try:
+                outcome = self._stop_executor.execute(context)
+            except Exception as exc:
+                outcome = StopOutcome(
+                    success=False,
+                    code=MotionCode.STOP_FAILED,
+                    message=f"Внутренняя ошибка контролируемого останова: {exc}",
+                    confirmed=False,
+                    max_velocity=float("inf"),
+                    elapsed=time.monotonic() - context["started"],
+                    branch=self._current_stop_branch(),
+                    fault_code=MotionCode.STOP_FAILED,
+                    source="driver",
+                )
+            if outcome.success:
+                with self._lock:
+                    final_branch = (
+                        "stop_and_lock"
+                        if (
+                            self._stop_branch == "stop_and_lock"
+                            or self._locked
+                            or self._stop_escalated
+                            or outcome.branch == "stop_and_lock"
+                        )
+                        else "stop"
+                    )
                     target_state = (
                         MotionState.LOCKED
-                        if branch == "stop_and_lock" or self._locked
+                        if final_branch == "stop_and_lock"
                         else MotionState.IDLE
                     )
                     self._state = target_state
+                    self._locked = target_state == MotionState.LOCKED
+                    self._stop_branch = final_branch
                     self._stop_phase = "stopped"
                     self._stop_confirmed = True
-                    self._code = "LOCKED" if target_state == MotionState.LOCKED else MotionCode.STOPPED
+                    self._stop_request_accepted = True
+                    self._code = (
+                        "LOCKED" if target_state == MotionState.LOCKED else MotionCode.STOPPED
+                    )
                     self._message = (
-                        "Контролируемый останов выполнен; движение заблокировано"
+                        "Контролируемый останов подтверждён; движение заблокировано"
                         if target_state == MotionState.LOCKED
-                        else "Контролируемый останов выполнен"
+                        else "Контролируемый останов подтверждён свежими измерениями покоя"
                     )
                     self._owner = ""
                     self._source = ""
+                    self._active_servo_stream = ""
+                    self._servo_deadline = 0.0
+                    self._servo_lockout_all = True
                     if task_id:
                         self._update_task_locked(
                             task_id,
@@ -1288,25 +3382,57 @@ class MotionManager(Node):
                             code=self._code,
                             message=self._message,
                         )
-                else:
-                    self._state = MotionState.FAULT
-                    self._stop_phase = "fault"
-                    self._stop_confirmed = False
-                    self._code = MotionCode.STOP_FAILED
-                    self._message = outcome.message
-                    if task_id:
-                        self._update_task_locked(
-                            task_id,
-                            state=MotionState.FAULT,
-                            code=self._code,
-                            message=self._message,
-                        )
-                self._active_servo_stream = ""
-                self._servo_lockout_all = True
-                self._servo_deadline = 0.0
+                    final_code = self._code
+                    final_message = self._message
+                    final_request_id = self._stop_request_id
+                    final_trace_id = self._trace_id
+                self._publish_stop_feedback(
+                    phase="stopped",
+                    branch=final_branch,
+                    confirmed=True,
+                    elapsed=outcome.elapsed,
+                    max_velocity=outcome.max_velocity,
+                    code=final_code,
+                    message=final_message,
+                    joints=self.current_joint_state(),
+                    request_id=final_request_id,
+                    request_accepted=True,
+                    latched=final_branch == "stop_and_lock",
+                    fault_code="",
+                    safety_stop_requested=False,
+                    safety_stop_confirmed=False,
+                    trace_id=final_trace_id,
+                )
+                self._trace_event(
+                    "state_transition",
+                    state=target_state,
+                    code=final_code,
+                    message=final_message,
+                    branch=final_branch,
+                    confirmed=True,
+                )
+                if self._gateway is not None:
+                    self._gateway.clear_command_reference()
+                    self._gateway.release_deferred_goal()
+                self._trace_finish(target_state, final_code, final_message)
+            else:
+                with self._lock:
+                    fault_branch = self._stop_branch
+                    fault_trace_id = self._trace_id
+                self._enter_fault(
+                    outcome.fault_code or outcome.code,
+                    outcome.message,
+                    source=outcome.source or "driver",
+                    branch=fault_branch,
+                    joint_name=outcome.joint_name,
+                    elapsed=outcome.elapsed,
+                    trace_id=fault_trace_id,
+                )
             self._publish_status()
-            return outcome.success, self._code, self._message
+            with self._lock:
+                return outcome.success, self._code, self._message
         finally:
+            self._stop_done.set()
             self._stop_lock.release()
 
     def _servo_watchdog(self) -> None:
@@ -1336,33 +3462,45 @@ class MotionManager(Node):
     def _request_stop(
         self, branch: str, reason: str, code: Optional[str] = None
     ) -> tuple[bool, str, str]:
-        """Единая точка запроса останова с русской причиной."""
-        if self._state_is_idle_or_ready():
-            with self._lock:
-                if self._state == MotionState.LOCKED:
-                    if branch == "stop_and_lock":
-                        self._locked = True
-                        return True, MotionCode.OK, "Движение уже заблокировано"
-                    return True, MotionCode.OK, "Движение уже остановлено и заблокировано"
+        """Единая точка запроса останова с русской причиной и защёлкой STOPPING."""
+        with self._lock:
+            state = self._state
+            if state == MotionState.FAULT:
+                return (
+                    False,
+                    MotionCode.FAULT_STATE,
+                    "Motion Manager в состоянии FAULT: выполните reset после устранения причины",
+                )
+            if state == MotionState.LOCKED:
                 if branch == "stop_and_lock":
                     self._locked = True
-                    self._state = MotionState.LOCKED
-                    self._code = "LOCKED"
-                    self._message = reason or "Движение заблокировано"
-                    return True, MotionCode.OK, self._message
-                self._state = MotionState.IDLE
-                self._code = MotionCode.STOPPED
-                self._message = reason or "Движение уже остановлено"
-                return True, MotionCode.OK, self._message
+                return True, MotionCode.OK, "Движение уже остановлено и заблокировано"
+            escalate = state == MotionState.STOPPING
+            if escalate:
+                self._escalate_stop_latch_locked(
+                    reason or "Повторный запрос останова во время STOPPING: ветка усилена до блокировки"
+                )
+        if escalate:
+            self._publish_status()
+            self._stop_done.wait(timeout=15.0)
+            with self._lock:
+                success = (
+                    self._state in (MotionState.IDLE, MotionState.LOCKED)
+                    and bool(self._stop_confirmed)
+                )
+                return success, self._code, self._message
+        default_message = (
+            "Контролируемый останов с блокировкой по запросу"
+            if branch == "stop_and_lock"
+            else "Контролируемый останов по запросу"
+        )
+        default_code = (
+            MotionCode.LOCK_REQUESTED if branch == "stop_and_lock" else MotionCode.STOP_REQUESTED
+        )
         return self._perform_controlled_stop(
             branch,
-            code or ("STOP_AND_LOCK" if branch == "stop_and_lock" else "STOP_REQUESTED"),
-            reason
-            or (
-                "Контролируемый останов с блокировкой по запросу"
-                if branch == "stop_and_lock"
-                else "Контролируемый останов по запросу"
-            ),
+            code or default_code,
+            reason or default_message,
         )
 
     def _state_is_idle_or_ready(self) -> bool:
@@ -1388,7 +3526,7 @@ class MotionManager(Node):
         return response
 
     def _handle_control(self, request, response):
-        """Обработчик /motion/control: lock/unlock/stop/stop_and_lock/reset_fault."""
+        """Обработчик /motion/control: stop, stop_and_lock, reset, lock и unlock."""
         operation = str(request.operation or "").strip().lower()
         reason = str(request.reason or "").strip()
         if operation == "status":
@@ -1399,71 +3537,27 @@ class MotionManager(Node):
             response.message = "Состояние Motion Manager получено"
             return response
         if operation == "lock":
+            ok, code, message = self._request_stop(
+                "stop_and_lock",
+                reason or "Блокировка движения по запросу: контролируемый останов",
+                MotionCode.LOCK_REQUESTED,
+            )
             with self._lock:
-                if self._state in (MotionState.PLANNING, MotionState.STOPPING):
-                    response.success = False
-                    response.code = MotionCode.MOTION_BUSY
-                    response.message = (
-                        "Блокировка невозможна: дождитесь завершения текущей операции "
-                        "планирования или останова"
-                    )
-                    response.status = self._build_status_locked()
-                    return response
-                active = self._state in (MotionState.EXECUTING, MotionState.SERVO)
-            if active:
-                ok, code, message = self._perform_controlled_stop(
-                    "stop_and_lock",
-                    MotionCode.LOCK_REQUESTED,
-                    reason or "Блокировка движения по запросу: контролируемый останов",
-                )
-                with self._lock:
-                    response.status = self._build_status_locked()
-                response.success = bool(ok)
-                response.code = code
-                response.message = message
-                return response
-            with self._lock:
-                self._locked = True
-                self._state = MotionState.LOCKED
-                self._code = "LOCKED"
-                self._message = reason or "Движение заблокировано"
-                self._owner = ""
-                self._source = ""
                 response.status = self._build_status_locked()
+            response.success = bool(ok)
+            response.code = code
+            response.message = message
             self._publish_status()
-            response.success = True
-            response.code = MotionCode.OK
-            response.message = reason or "Движение заблокировано"
             return response
         if operation == "unlock":
+            ok, code, message = self._perform_reset(
+                unlock_only=True, from_fault_operation=False, reason=reason
+            )
             with self._lock:
-                if self._state in (
-                    MotionState.PLANNING,
-                    MotionState.EXECUTING,
-                    MotionState.SERVO,
-                    MotionState.STOPPING,
-                ):
-                    response.success = False
-                    response.code = MotionCode.MOTION_BUSY
-                    response.message = "Снятие блокировки невозможно во время активного движения"
-                    response.status = self._build_status_locked()
-                    return response
-                if self._state == MotionState.FAULT:
-                    response.success = False
-                    response.code = "FAULT_STATE"
-                    response.message = "Сначала выполните сброс ошибки (reset_fault)"
-                    response.status = self._build_status_locked()
-                    return response
-                self._locked = False
-                if self._state == MotionState.LOCKED:
-                    self._state = MotionState.IDLE
-                self._code = MotionCode.OK
-                self._message = "Блокировка снята"
                 response.status = self._build_status_locked()
-            self._publish_status()
-            response.success = True
-            response.code = MotionCode.OK
-            response.message = "Блокировка снята"
+            response.success = bool(ok)
+            response.code = code
+            response.message = message
             return response
         if operation in ("stop", "stop_and_lock"):
             branch = "stop_and_lock" if operation == "stop_and_lock" else "stop"
@@ -1475,24 +3569,18 @@ class MotionManager(Node):
             response.message = message
             self._publish_status()
             return response
-        if operation == "reset_fault":
+        if operation in ("reset", "reset_fault"):
+            ok, code, message = self._perform_reset(
+                unlock_only=False,
+                from_fault_operation=(operation == "reset_fault"),
+                reason=reason,
+            )
             with self._lock:
-                if self._state != MotionState.FAULT:
-                    response.success = False
-                    response.code = MotionCode.NOT_IN_FAULT
-                    response.message = "Диспетчер не находится в состоянии FAULT"
-                    response.status = self._build_status_locked()
-                    return response
-                self._state = MotionState.LOCKED if self._locked else MotionState.IDLE
-                self._code = MotionCode.OK
-                self._message = "Ошибка сброшена"
-                self._stop_phase = ""
-                self._stop_confirmed = False
                 response.status = self._build_status_locked()
+            response.success = bool(ok)
+            response.code = code
+            response.message = message
             self._publish_status()
-            response.success = True
-            response.code = MotionCode.OK
-            response.message = "Ошибка сброшена"
             return response
         if operation == "clear_tasks":
             with self._lock:
@@ -1516,6 +3604,188 @@ class MotionManager(Node):
         with self._lock:
             response.status = self._build_status_locked()
         return response
+
+    def _perform_reset(
+        self,
+        *,
+        unlock_only: bool,
+        from_fault_operation: bool,
+        reason: str = "",
+    ) -> tuple[bool, str, str]:
+        """Снимает LOCKED или FAULT только после проверки контроллеров и покоя."""
+        with self._lock:
+            state = self._state
+            if from_fault_operation and state != MotionState.FAULT:
+                return (
+                    False,
+                    MotionCode.NOT_IN_FAULT,
+                    "Диспетчер не находится в состоянии FAULT",
+                )
+            if state == MotionState.STOPPING:
+                return (
+                    False,
+                    MotionCode.MOTION_BUSY,
+                    "Сброс отклонён во время STOPPING: дождитесь подтверждения останова",
+                )
+            if state in (
+                MotionState.PLANNING,
+                MotionState.EXECUTING,
+                MotionState.SERVO,
+            ):
+                return (
+                    False,
+                    MotionCode.MOTION_BUSY,
+                    f"Сброс невозможен во время активного движения (состояние {state})",
+                )
+            if unlock_only and state == MotionState.FAULT:
+                return (
+                    False,
+                    MotionCode.FAULT_STATE,
+                    "Сначала выполните reset после устранения неисправности",
+                )
+            if state in (MotionState.IDLE, MotionState.READY) and not unlock_only:
+                if self._fault_active:
+                    pass
+                else:
+                    if self._locked:
+                        self._locked = False
+                    return True, MotionCode.OK, "Движение уже разблокировано"
+            if state in (MotionState.IDLE, MotionState.READY) and unlock_only:
+                if self._locked:
+                    pass
+                else:
+                    return True, MotionCode.OK, "Движение уже разблокировано"
+            fault_code = self._fault_code
+            fault_source = self._fault_source
+            task_id = self._task_id
+        gateway = self._gateway
+        if gateway is None:
+            return (
+                False,
+                MotionCode.DRIVER_UNAVAILABLE,
+                "Внутренний шлюз привода недоступен для проверки сброса",
+            )
+        try:
+            profile = self._load_stop_profile()
+        except Exception as exc:
+            return (
+                False,
+                MotionCode.PROFILE_INVALID,
+                f"Сброс невозможен: профиль торможения недействителен ({exc})",
+            )
+        healthy, healthy_message = gateway.controllers_healthy()
+        if not healthy:
+            return (
+                False,
+                MotionCode.CONTROLLER_UNAVAILABLE,
+                f"Сброс невозможен: {healthy_message}",
+            )
+        if state == MotionState.FAULT:
+            if fault_code in (MotionCode.BRAKING_TIMEOUT, MotionCode.STOP_TIMEOUT):
+                try:
+                    parameter_timeout = float(self.get_parameter("stop_timeout").value)
+                except Exception:
+                    parameter_timeout = self._stop_timeout
+                if parameter_timeout < profile["timeout_stop"] - 1e-9:
+                    return (
+                        False,
+                        "STOP_TIMEOUT_NOT_FIXED",
+                        (
+                            "Сброс невозможен: срок останова всё ещё меньше профиля "
+                            f"({parameter_timeout:.3f} < {profile['timeout_stop']:.3f} с)"
+                        ),
+                    )
+            if fault_code in (
+                MotionCode.PROFILE_INVALID,
+                MotionCode.PROFILE_INFEASIBLE,
+                MotionCode.PROFILE_LIMIT_VIOLATION,
+            ):
+                measurement = gateway.measurement_state(profile)
+                if measurement and measurement.get("valid"):
+                    q_now = measurement.get("q") or []
+                    for i in range(7):
+                        low = profile["min_position"][i] + profile["path_margin"]
+                        high = profile["max_position"][i] - profile["path_margin"]
+                        if q_now[i] < low - profile["position_tolerance"] or q_now[i] > high + profile["position_tolerance"]:
+                            return (
+                                False,
+                                MotionCode.PROFILE_INFEASIBLE,
+                                (
+                                    f"Сброс невозможен: сустав {_JOINT_NAMES[i]} вне запаса "
+                                    "профиля торможения"
+                                ),
+                            )
+                # Причина устраняется только заменой некорректного профиля.
+                if self._fault_context.get("profile_path") and self._fault_context.get("profile_path") != profile.get("path"):
+                    pass
+        rest_ok, rest_message, _max_velocity = self._confirm_fresh_rest(profile)
+        if not rest_ok:
+            code = (
+                MotionCode.FEEDBACK_STALE
+                if "устарел" in rest_message or "измерен" in rest_message
+                else MotionCode.STOP_FAILED
+            )
+            return (
+                False,
+                code,
+                f"Сброс невозможен: {rest_message}",
+            )
+        with self._lock:
+            if self._state not in (MotionState.FAULT, MotionState.LOCKED):
+                return (
+                    False,
+                    MotionCode.MOTION_BUSY,
+                    "Состояние изменилось во время проверки сброса: повторите запрос",
+                )
+            previous_state = self._state
+            self._state = MotionState.IDLE
+            self._locked = False
+            self._fault_active = False
+            self._fault_code = ""
+            self._fault_message = ""
+            self._fault_source = ""
+            self._fault_joint = ""
+            self._fault_context = {}
+            self._safety_stop_requested = False
+            self._safety_stop_confirmed = False
+            self._safety_code = ""
+            self._safety_message = ""
+            self._stop_phase = ""
+            self._stop_confirmed = False
+            self._stop_request_accepted = False
+            self._stop_branch = "stop"
+            self._stop_escalated = False
+            self._stop_request_id = ""
+            self._code = MotionCode.OK
+            self._message = (
+                "Ошибка снята после подтверждения исправности и покоя"
+                if previous_state == MotionState.FAULT
+                else "Блокировка снята после подтверждения исправности и покоя"
+            )
+            self._owner = ""
+            self._source = ""
+            self._mode = ""
+            self._active_servo_stream = ""
+            self._servo_deadline = 0.0
+            self._servo_lockout_all = True
+            self._execution_cancel.set()
+            self._motion_epoch += 1
+            if task_id:
+                self._update_task_locked(
+                    task_id,
+                    state="STOPPED",
+                    code=MotionCode.OK,
+                    message=self._message,
+                )
+        self._trace_event(
+            "reset",
+            reason=reason or "сброс",
+            previous_state=previous_state,
+            state=MotionState.IDLE,
+            code=MotionCode.OK,
+        )
+        self._publish_status()
+        return True, MotionCode.OK, self._message
 
     def _handle_list_tasks(self, request, response):
         """Обработчик /motion/tasks."""
@@ -1842,6 +4112,10 @@ class MotionManager(Node):
         source = str(request.source or "ros").strip() or "ros"
         goal_type = str(request.goal.type or "target").strip().lower() or "target"
         with self._lock:
+            locked_now = bool(self._locked or self._state == MotionState.LOCKED)
+        if locked_now and mode == "plan_only":
+            return self._plan_only_while_locked(request, source, goal_type)
+        with self._lock:
             if self._locked or self._state == MotionState.LOCKED:
                 return self._reject_result(
                     MotionCode.MOTION_LOCKED,
@@ -1885,6 +4159,7 @@ class MotionManager(Node):
             self._message = f"Планирование задачи {task_id} целью '{goal_type}'"
             self._recent_rejection = {"code": "", "message": ""}
             self._execution_cancel.clear()
+            transaction_epoch = int(self._motion_epoch)
         self._publish_status()
 
         candidate, code, message, trajectory, start_joints, snapshot, rows = self._plan_request(
@@ -1974,10 +4249,14 @@ class MotionManager(Node):
             }
 
         with self._lock:
-            if self._state != MotionState.PLANNING or self._owner != task_id:
+            if (
+                self._state != MotionState.PLANNING
+                or self._owner != task_id
+                or int(self._motion_epoch) != transaction_epoch
+            ):
                 return self._reject_result(
                     MotionCode.STOPPED,
-                    "Планирование завершено после останова или смены владельца",
+                    "Планирование завершено после останова или смены эпохи движения",
                     self._state,
                     task_id=task_id,
                     plan_id=plan.plan_id,
@@ -1998,6 +4277,99 @@ class MotionManager(Node):
             )
         self._publish_status()
         return self._run_plan(plan, task_id, mode, source, candidate)
+
+    def _plan_only_while_locked(
+        self, request: MotionRequest, source: str, goal_type: str
+    ) -> dict:
+        """Планирует без движения в LOCKED, не снимая блокировку и не меняя состояние."""
+        with self._lock:
+            if not (self._locked or self._state == MotionState.LOCKED):
+                return self._reject_result(
+                    MotionCode.MOTION_LOCKED,
+                    "Движение заблокировано Motion Manager: выполните unlock",
+                    self._state,
+                )
+            task_id = self._create_task_locked(
+                mode="plan_only",
+                source=source,
+                target_type=goal_type,
+                state=MotionState.PLANNING,
+            )
+            previous_task = self._task_id
+            previous_code = self._code
+            previous_message = self._message
+            self._code = "LOCKED"
+            self._message = (
+                "Планирование plan_only в состоянии LOCKED: команды приводу не отправляются"
+            )
+        self._publish_status()
+        candidate, code, message, trajectory, start_joints, snapshot, rows = self._plan_request(
+            request, task_id
+        )
+        if candidate is None or code != MotionCode.OK:
+            with self._lock:
+                self._task_id = previous_task
+                self._code = previous_code
+                self._message = previous_message
+                self._update_task_locked(
+                    task_id, state="FAILED", code=code, message=message
+                )
+            self._publish_status()
+            return {
+                "success": False,
+                "code": code,
+                "message": message,
+                "state": self._state,
+                "task_id": task_id,
+                "plan_id": "",
+                "candidate": candidate or PlanCandidate(),
+                "plan": PlanRecord(),
+            }
+        plan = PlanRecord()
+        plan.plan_id = self._new_plan_id()
+        plan.task_id = task_id
+        plan.mode = "plan_only"
+        plan.source = source
+        plan.created_at = self._now_msg()
+        plan.start_joints = [float(v) for v in start_joints]
+        plan.revision = int(snapshot.revision)
+        plan.epoch = int(snapshot.epoch)
+        tool = self._compute_tool_fingerprint()
+        plan.tool_fingerprint = tool["fingerprint"]
+        plan.tool_name = tool["tool_name"]
+        plan.valid = True
+        plan.code = MotionCode.OK
+        plan.message = "План проверен и сохранён Motion Manager без исполнения"
+        plan.trajectory = copy.deepcopy(trajectory)
+        plan.scene_snapshot = copy.deepcopy(snapshot.scene)
+        with self._lock:
+            self._plans[plan.plan_id] = copy.deepcopy(plan)
+            self._plan_order.append(plan.plan_id)
+            self._plan_id = plan.plan_id
+            self._task_id = previous_task
+            self._code = "LOCKED"
+            self._message = (
+                f"План {plan.plan_id} сохранён (plan_only) в состоянии LOCKED; "
+                "команды приводу не отправлялись, блокировка сохранена"
+            )
+            self._update_task_locked(
+                task_id,
+                state=MotionState.READY,
+                plan_id=plan.plan_id,
+                code=MotionCode.OK,
+                message=self._message,
+            )
+        self._publish_status()
+        return {
+            "success": True,
+            "code": MotionCode.OK,
+            "message": self._message,
+            "state": MotionState.LOCKED,
+            "task_id": task_id,
+            "plan_id": plan.plan_id,
+            "candidate": candidate,
+            "plan": plan,
+        }
 
     def _execute_stored_request(self, request: MotionRequest) -> dict:
         """Режим execute: блокировка, поиск плана, повторные проверки, исполнение."""
@@ -2063,6 +4435,7 @@ class MotionManager(Node):
             self._message = f"Проверка сохранённого плана {plan_id} перед исполнением"
             self._recent_rejection = {"code": "", "message": ""}
             self._execution_cancel.clear()
+            transaction_epoch = int(self._motion_epoch)
             plan = copy.deepcopy(stored)
         self._publish_status()
 
@@ -2100,10 +4473,14 @@ class MotionManager(Node):
                 "plan": plan,
             }
         with self._lock:
-            if self._state != MotionState.EXECUTING or self._owner != task_id:
+            if (
+                self._state != MotionState.EXECUTING
+                or self._owner != task_id
+                or int(self._motion_epoch) != transaction_epoch
+            ):
                 return self._reject_result(
                     MotionCode.STOPPED,
-                    "Исполнение плана отменено до старта из-за останова или смены владельца",
+                    "Исполнение плана отменено до старта из-за останова или смены эпохи движения",
                     self._state,
                     task_id=task_id,
                     plan_id=plan_id,
@@ -2228,62 +4605,106 @@ class MotionManager(Node):
     def _run_plan(self, plan: PlanRecord, task_id: str, mode: str, source: str, candidate) -> dict:
         """Исполняет сохранённый план через внутренний шлюз и обновляет состояние."""
         if self._gateway is None:
+            self._enter_fault(
+                MotionCode.DRIVER_UNAVAILABLE,
+                "Внутренний шлюз привода не подключён",
+                source="driver",
+                branch=self._current_stop_branch(),
+            )
             with self._lock:
-                self._state = MotionState.FAULT
-                self._code = MotionCode.DRIVER_UNAVAILABLE
-                self._message = "Внутренний шлюз привода не подключён"
-                self._owner = ""
-                self._update_task_locked(
-                    task_id, state=MotionState.FAULT, code=self._code, message=self._message
-                )
                 state_now = self._state
-            self._publish_status()
+                code_now = self._code
+                message_now = self._message
             return {
                 "success": False,
-                "code": self._code,
-                "message": self._message,
+                "code": code_now,
+                "message": message_now,
                 "state": state_now,
                 "task_id": task_id,
                 "plan_id": plan.plan_id,
                 "candidate": candidate,
                 "plan": plan,
             }
-        start_time = time.monotonic()
-        success, code, message = self._gateway.execute_trajectory(
-            plan.trajectory, self._execution_cancel
-        )
-        elapsed = time.monotonic() - start_time
         with self._lock:
-            stop_requested = self._execution_cancel.is_set() or self._state != MotionState.EXECUTING
-            if stop_requested:
-                if self._state == MotionState.EXECUTING:
-                    self._state = MotionState.IDLE
-                    self._code = MotionCode.STOPPED
-                    self._message = message or "Исполнение плана остановлено"
-                    self._owner = ""
-                result = {
+            if (
+                self._execution_cancel.is_set()
+                or self._state != MotionState.EXECUTING
+                or self._owner != task_id
+            ):
+                return {
                     "success": False,
                     "code": MotionCode.STOPPED,
-                    "message": "Исполнение плана остановлено контролируемым остановом",
+                    "message": "Исполнение отменено до отправки команды контроллеру",
                     "state": self._state,
                     "task_id": task_id,
                     "plan_id": plan.plan_id,
                     "candidate": candidate,
                     "plan": plan,
                 }
-                self._update_task_locked(
-                    task_id,
-                    state="STOPPED",
-                    code=MotionCode.STOPPED,
-                    message=result["message"],
-                )
-            elif success:
+        with self._trace_lock:
+            active_trace = self._active_trace
+        if active_trace is None:
+            self._trace_start("execution", source=source)
+        points = _trajectory_points_from_joint_trajectory(
+            plan.trajectory.joint_trajectory
+        )
+        duration = points[-1]["t"] if points else 0.0
+        self._trace_event(
+            "execution_start",
+            task_id=task_id,
+            plan_id=plan.plan_id,
+            mode=mode,
+            source=source,
+            duration=duration,
+        )
+        self._trace_command_trajectory(points, source=f"execution:{source}", duration=duration)
+        start_time = time.monotonic()
+        success, code, message = self._gateway.execute_trajectory(
+            plan.trajectory, self._execution_cancel
+        )
+        elapsed = time.monotonic() - start_time
+        with self._lock:
+            stop_requested = (
+                self._execution_cancel.is_set()
+                or self._state != MotionState.EXECUTING
+            )
+        if stop_requested:
+            with self._lock:
+                if self._state == MotionState.EXECUTING:
+                    self._state = MotionState.IDLE
+                    self._code = MotionCode.STOPPED
+                    self._message = message or "Исполнение плана остановлено"
+                    self._owner = ""
+                task = self._tasks.get(task_id)
+                if task is not None and task.state == MotionState.EXECUTING:
+                    self._update_task_locked(
+                        task_id,
+                        state="STOPPED",
+                        code=MotionCode.STOPPED,
+                        message="Исполнение плана остановлено контролируемым остановом",
+                    )
+                state_now = self._state
+            self._publish_status()
+            return {
+                "success": False,
+                "code": MotionCode.STOPPED,
+                "message": "Исполнение плана остановлено контролируемым остановом",
+                "state": state_now,
+                "task_id": task_id,
+                "plan_id": plan.plan_id,
+                "candidate": candidate,
+                "plan": plan,
+            }
+        if success:
+            with self._lock:
                 target_state = MotionState.LOCKED if self._locked else MotionState.IDLE
                 self._state = target_state
                 self._code = MotionCode.OK
                 self._message = f"План {plan.plan_id} выполнен за {elapsed:.3f} с"
                 self._owner = ""
                 self._source = ""
+                self._active_servo_stream = ""
+                self._servo_deadline = 0.0
                 self._update_task_locked(
                     task_id,
                     state="DONE",
@@ -2291,41 +4712,49 @@ class MotionManager(Node):
                     code=MotionCode.OK,
                     message=self._message,
                 )
-                result = {
-                    "success": True,
-                    "code": MotionCode.OK,
-                    "message": self._message,
-                    "state": self._state,
-                    "task_id": task_id,
-                    "plan_id": plan.plan_id,
-                    "candidate": candidate,
-                    "plan": plan,
-                }
-            else:
-                self._state = MotionState.FAULT
-                self._code = code or MotionCode.EXECUTION_FAILED
-                self._message = message or "Исполнение плана завершилось ошибкой"
-                self._owner = ""
-                self._source = ""
-                self._update_task_locked(
-                    task_id,
-                    state=MotionState.FAULT,
-                    plan_id=plan.plan_id,
-                    code=self._code,
-                    message=self._message,
-                )
-                result = {
-                    "success": False,
-                    "code": self._code,
-                    "message": self._message,
-                    "state": self._state,
-                    "task_id": task_id,
-                    "plan_id": plan.plan_id,
-                    "candidate": candidate,
-                    "plan": plan,
-                }
-        self._publish_status()
-        return result
+                state_now = self._state
+                code_now = self._code
+                message_now = self._message
+            self._trace_event(
+                "execution_done", state=state_now, code=code_now,
+                message=message_now, elapsed=elapsed,
+            )
+            if self._gateway is not None:
+                self._gateway.clear_command_reference()
+            self._trace_finish(state_now, code_now, message_now)
+            self._publish_status()
+            return {
+                "success": True,
+                "code": code_now,
+                "message": message_now,
+                "state": state_now,
+                "task_id": task_id,
+                "plan_id": plan.plan_id,
+                "candidate": candidate,
+                "plan": plan,
+            }
+        fault_code = code or MotionCode.EXECUTION_FAILED
+        fault_message = message or "Исполнение плана завершилось ошибкой"
+        self._enter_fault(
+            fault_code,
+            fault_message,
+            source="driver",
+            branch=self._current_stop_branch(),
+        )
+        with self._lock:
+            state_now = self._state
+            code_now = self._code
+            message_now = self._message
+        return {
+            "success": False,
+            "code": code_now,
+            "message": message_now,
+            "state": state_now,
+            "task_id": task_id,
+            "plan_id": plan.plan_id,
+            "candidate": candidate,
+            "plan": plan,
+        }
 
     def _handle_submit(self, request: SubmitMotion.Request, response: SubmitMotion.Response):
         """Обработчик /motion/submit."""
@@ -2458,10 +4887,21 @@ class MotionManager(Node):
                 response.message = "Servo отклонён: движение заблокировано Motion Manager"
                 response.status = self._build_status_locked()
                 return response
+            if self._state == MotionState.STOPPING:
+                self._escalate_stop_latch_locked(
+                    "Попытка запуска Servo во время STOPPING: ветка останова усилена до блокировки"
+                )
+                response.success = False
+                response.code = MotionCode.MOTION_BUSY
+                response.message = (
+                    "Запуск Servo во время STOPPING отклонён: ветка останова усилена "
+                    "до блокировки"
+                )
+                response.status = self._build_status_locked()
+                return response
             if self._state in (
                 MotionState.PLANNING,
                 MotionState.EXECUTING,
-                MotionState.STOPPING,
                 MotionState.FAULT,
             ):
                 response.success = False
@@ -2500,9 +4940,19 @@ class MotionManager(Node):
             self._servo_lockout_all = False
             self._recent_rejection = {"code": "", "message": ""}
             response.status = self._build_status_locked()
+        self._trace_start("servo", source=source)
+        self._trace_event("servo_start", stream_id=stream_id, source=source)
         self._publish_status()
         if self._gateway is not None:
             self._gateway.servo_pause(False)
+        # Срок свежести команд отсчитывается после фактического снятия паузы
+        # Servo, чтобы задержка запуска не приводила к ложному SERVO_TIMEOUT.
+        with self._lock:
+            if (
+                self._state == MotionState.SERVO
+                and self._active_servo_stream == stream_id
+            ):
+                self._servo_deadline = time.monotonic() + timeout
         response.success = True
         response.code = MotionCode.OK
         response.message = f"Сессия Servo '{stream_id}' запущена"
@@ -2635,11 +5085,22 @@ class MotionManager(Node):
             return
         now = time.monotonic()
         blocked = False
+        started_servo_trace = False
         with self._lock:
             if self._locked or self._state == MotionState.LOCKED:
                 self._reject_servo_locked(
                     MotionCode.MOTION_LOCKED,
                     "Команда Servo отклонена: движение заблокировано Motion Manager",
+                )
+                blocked = True
+            elif self._state == MotionState.STOPPING:
+                self._escalate_stop_latch_locked(
+                    "Команда Servo во время STOPPING: ветка останова усилена до блокировки"
+                )
+                self._reject_servo_locked(
+                    MotionCode.MOTION_BUSY,
+                    "Команда Servo во время STOPPING отклонена: ветка останова "
+                    "усилена до блокировки",
                 )
                 blocked = True
             elif self._state == MotionState.SERVO:
@@ -2706,6 +5167,7 @@ class MotionManager(Node):
                         f"Servo захватил управление первым пакетом потока '{stream_id}'"
                     )
                     self._recent_rejection = {"code": "", "message": ""}
+                    started_servo_trace = True
                 else:
                     self._reject_servo_locked(
                         MotionCode.OWNERSHIP_CONFLICT,
@@ -2717,6 +5179,9 @@ class MotionManager(Node):
         if blocked:
             self._publish_status()
             return
+        if started_servo_trace:
+            self._trace_start("servo", source="servo")
+            self._trace_event("servo_start", stream_id=stream_id, source="servo")
         # MoveIt Servo проверяет метку времени команды; диспетчер штампует
         # разрешённую команду текущим временем своего графа.
         try:

@@ -23,3 +23,18 @@ bool confirmed
 string code
 # Русская причина или сообщение
 string message
+
+# Уникальный идентификатор запроса останова
+string request_id
+# Запрос останова принят диспетчером (отличается от подтверждения результата)
+bool request_accepted
+# Ветка останова усилена до блокировки повтором или stop-and-lock
+bool latched
+# Стабильный машинный код неисправности при phase=fault
+string fault_code
+# Запрошен независимый защитный останов
+bool safety_stop_requested
+# Независимый защитный останов подтверждён командой приводу
+bool safety_stop_confirmed
+# Идентификатор трассы движения
+string trace_id

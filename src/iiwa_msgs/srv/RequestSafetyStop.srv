@@ -1,0 +1,18 @@
+# Запрос независимого защитного останова в домене привода
+string fault_code
+string reason
+string task_id
+string plan_id
+# Позиции удержания; пусто — последние измеренные
+float64[] hold_positions
+---
+bool success
+string code
+string message
+# Защитная команда реально отправлена контроллеру
+bool command_sent
+# Измеренные скорости подтверждают останов
+bool stop_confirmed
+string[] joint_names
+float64[] positions
+float64 max_velocity

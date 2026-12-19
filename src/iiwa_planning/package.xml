@@ -25,6 +25,7 @@
   <depend>trajectory_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>control_msgs</depend>
+  <depend>controller_manager_msgs</depend>
   <depend>std_srvs</depend>
   <depend>moveit_py</depend>
   <depend>pluginlib</depend>
@@ -32,6 +33,7 @@
   <depend>tf_transformations</depend>
   <depend>python3-scipy</depend>
   <depend>iiwa_msgs</depend>
+  <depend>ruckig</depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>

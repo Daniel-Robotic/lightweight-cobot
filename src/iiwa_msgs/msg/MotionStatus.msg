@@ -40,3 +40,24 @@ uint32 plan_count
 string stop_phase
 # Признак подтверждённого останова
 bool stop_confirmed
+
+# Ветка контролируемого останова: stop | stop_and_lock
+string stop_branch
+# Идентификатор последнего запроса останова
+string stop_request_id
+# Запрос останова принят диспетчером (отличается от подтверждения результата)
+bool stop_request_accepted
+# Стабильный машинный код неисправности
+string fault_code
+# Русская причина неисправности
+string fault_message
+# Признак активной неисправности
+bool fault_active
+# Запрошен независимый защитный останов
+bool safety_stop_requested
+# Независимый защитный останов подтверждён командой приводу
+bool safety_stop_confirmed
+# Эпоха движения: меняется при stop, cancel и reset
+uint64 motion_epoch
+# Идентификатор последней записанной трассы
+string trace_id

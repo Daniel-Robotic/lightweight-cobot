@@ -18,6 +18,7 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <pluginlib/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <ruckig/ruckig.hpp>
 
 #include <geometry_msgs/msg/pose.hpp>
 #include <moveit/planning_interface/planning_interface.hpp>
@@ -36,6 +37,7 @@
 #include <iiwa_msgs/msg/planner_info.hpp>
 #include <iiwa_msgs/msg/planner_registry.hpp>
 #include <iiwa_msgs/srv/get_planner_registry.hpp>
+#include <iiwa_msgs/srv/plan_braking.hpp>
 #include <iiwa_msgs/srv/plan_sequence.hpp>
 #include <iiwa_msgs/srv/smooth_trajectory.hpp>
 
@@ -169,6 +171,9 @@ public:
     sequence_service_ = create_service<iiwa_msgs::srv::PlanSequence>(
         "planning/plan_pilz_sequence",
         std::bind(&PlanningNative::handleSequence, this, std::placeholders::_1, std::placeholders::_2));
+    braking_service_ = create_service<iiwa_msgs::srv::PlanBraking>(
+        "planning/plan_braking",
+        std::bind(&PlanningNative::handlePlanBraking, this, std::placeholders::_1, std::placeholders::_2));
 
     buildRegistry();
     registry_publisher_->publish(registry_);
@@ -715,6 +720,297 @@ private:
     }
   }
 
+
+  // Расчёт тормозного профиля Ruckig с проверкой всего пути и лимитов.
+  void handlePlanBraking(const std::shared_ptr<iiwa_msgs::srv::PlanBraking::Request> request,
+                         std::shared_ptr<iiwa_msgs::srv::PlanBraking::Response> response)
+  {
+    using Vec7 = std::array<double, 7>;
+    response->success = false;
+    response->code = "BRAKING_FAILED";
+    response->message = "Тормозной профиль Ruckig не построен";
+    const std::vector<std::vector<double>*> arrays = {
+      &request->initial_position, &request->initial_velocity, &request->initial_acceleration,
+      &request->max_velocity, &request->max_acceleration, &request->max_jerk,
+      &request->min_position, &request->max_position
+    };
+    for (const auto* values : arrays)
+    {
+      if (values->size() != 7)
+      {
+        response->code = "INVALID_REQUEST";
+        response->message = "Для тормозного профиля требуется семь значений по каждому суставу";
+        return;
+      }
+      for (const double value : *values)
+      {
+        if (!std::isfinite(value))
+        {
+          response->code = "INVALID_REQUEST";
+          response->message = "Тормозной профиль содержит нечисловое значение";
+          return;
+        }
+      }
+    }
+    const double sample_period = request->sample_period;
+    const double path_margin = request->path_margin;
+    const double max_duration = request->max_duration;
+    if (!std::isfinite(sample_period) || sample_period <= 0.0 || !std::isfinite(path_margin) ||
+        path_margin < 0.0 || !std::isfinite(max_duration) || max_duration <= 0.0)
+    {
+      response->code = "INVALID_REQUEST";
+      response->message = "Период выборки, запас пути и максимальная длительность должны быть положительными";
+      return;
+    }
+
+    ruckig::InputParameter<7> velocity_input;
+    velocity_input.control_interface = ruckig::ControlInterface::Velocity;
+    velocity_input.synchronization = ruckig::Synchronization::Time;
+    velocity_input.duration_discretization = ruckig::DurationDiscretization::Continuous;
+    for (size_t i = 0; i < 7; ++i)
+    {
+      const double vmax = request->max_velocity[i];
+      const double amax = request->max_acceleration[i];
+      const double jmax = request->max_jerk[i];
+      const double pmin = request->min_position[i];
+      const double pmax = request->max_position[i];
+      if (vmax <= 0.0 || amax <= 0.0 || jmax <= 0.0 || pmin >= pmax)
+      {
+        response->code = "INVALID_LIMITS";
+        response->message = "Пределы сустава должны быть положительными, границы положения согласованы";
+        return;
+      }
+      if (std::abs(request->initial_velocity[i]) > vmax + 1e-6)
+      {
+        response->code = "LIMIT_VIOLATION";
+        response->message = "Начальная скорость сустава " + std::to_string(i + 1) +
+            " превышает предел профиля торможения";
+        return;
+      }
+      if (std::abs(request->initial_acceleration[i]) > amax + 1e-6)
+      {
+        response->code = "LIMIT_VIOLATION";
+        response->message = "Начальное ускорение сустава " + std::to_string(i + 1) +
+            " превышает предел профиля торможения";
+        return;
+      }
+      if (request->initial_position[i] < pmin || request->initial_position[i] > pmax)
+      {
+        response->code = "PROFILE_INFEASIBLE";
+        response->message = "Начальное положение сустава " + std::to_string(i + 1) +
+            " находится вне границ";
+        return;
+      }
+      velocity_input.current_position[i] = request->initial_position[i];
+      velocity_input.current_velocity[i] = request->initial_velocity[i];
+      velocity_input.current_acceleration[i] = request->initial_acceleration[i];
+      velocity_input.target_position[i] = request->initial_position[i];
+      velocity_input.target_velocity[i] = 0.0;
+      velocity_input.target_acceleration[i] = 0.0;
+      velocity_input.max_velocity[i] = vmax;
+      velocity_input.max_acceleration[i] = amax;
+      velocity_input.max_jerk[i] = jmax;
+    }
+
+    ruckig::Ruckig<7> ruckig;
+    ruckig::Trajectory<7> velocity_trajectory;
+    ruckig::Trajectory<7> position_trajectory;
+    auto result = ruckig.calculate(velocity_input, velocity_trajectory);
+    if (result != ruckig::Result::Working)
+    {
+      response->code = "PROFILE_INFEASIBLE";
+      response->message = "Ruckig не смог построить тормозной профиль: код " +
+          std::to_string(static_cast<int>(result));
+      return;
+    }
+    const double velocity_duration = velocity_trajectory.get_duration();
+    if (!std::isfinite(velocity_duration))
+    {
+      response->code = "PROFILE_INFEASIBLE";
+      response->message = "Ruckig вернул нечисловую длительность торможения";
+      return;
+    }
+
+    // Позиционный профиль с той же конечной точкой дополнительно ограничивает скорость.
+    ruckig::InputParameter<7> position_input = velocity_input;
+    position_input.control_interface = ruckig::ControlInterface::Position;
+    Vec7 target_position;
+    Vec7 end_velocity;
+    Vec7 end_acceleration;
+    velocity_trajectory.at_time(velocity_duration, target_position, end_velocity, end_acceleration);
+    for (size_t i = 0; i < 7; ++i)
+    {
+      position_input.target_position[i] = target_position[i];
+      position_input.target_velocity[i] = 0.0;
+      position_input.target_acceleration[i] = 0.0;
+    }
+    const auto position_result = ruckig.calculate(position_input, position_trajectory);
+    const ruckig::Trajectory<7>* selected = &velocity_trajectory;
+    if (position_result == ruckig::Result::Working)
+    {
+      selected = &position_trajectory;
+    }
+
+    const double duration = selected->get_duration();
+    if (!std::isfinite(duration) || duration > max_duration + 1e-6)
+    {
+      response->code = "PROFILE_INFEASIBLE";
+      response->message = "Длительность торможения " + std::to_string(duration) +
+          " с превышает допустимый срок " + std::to_string(max_duration) + " с";
+      return;
+    }
+
+    const double validation_period = std::min(0.002, sample_period);
+    double max_velocity = 0.0;
+    double max_acceleration = 0.0;
+    double max_jerk = 0.0;
+    Vec7 path_length{};
+    Vec7 minimum_position{};
+    Vec7 maximum_position{};
+    Vec7 stop_positions = target_position;
+    Vec7 stop_velocities{};
+    Vec7 stop_accelerations{};
+    Vec7 previous_position{};
+    for (size_t i = 0; i < 7; ++i)
+    {
+      minimum_position[i] = request->initial_position[i];
+      maximum_position[i] = request->initial_position[i];
+      previous_position[i] = request->initial_position[i];
+    }
+    const double jerk_epsilon = 1e-4;
+    std::size_t steps = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(duration / validation_period)));
+    for (std::size_t step = 0; step <= steps; ++step)
+    {
+      const double time = std::min(duration, static_cast<double>(step) * validation_period);
+      Vec7 position, velocity, acceleration;
+      selected->at_time(time, position, velocity, acceleration);
+      Vec7 jerk;
+      const double t_low = std::max(0.0, time - jerk_epsilon);
+      const double t_high = std::min(duration, time + jerk_epsilon);
+      Vec7 p_low, v_low, a_low, p_high, v_high, a_high;
+      selected->at_time(t_low, p_low, v_low, a_low);
+      selected->at_time(t_high, p_high, v_high, a_high);
+      const double dt_jerk = std::max(1e-9, t_high - t_low);
+      for (size_t i = 0; i < 7; ++i)
+      {
+        jerk[i] = (a_high[i] - a_low[i]) / dt_jerk;
+        if (!std::isfinite(position[i]) || !std::isfinite(velocity[i]) || !std::isfinite(acceleration[i]) ||
+            !std::isfinite(jerk[i]))
+        {
+          response->code = "PROFILE_INFEASIBLE";
+          response->message = "Тормозной профиль содержит нечисловые значения";
+          return;
+        }
+        max_velocity = std::max(max_velocity, std::abs(velocity[i]));
+        max_acceleration = std::max(max_acceleration, std::abs(acceleration[i]));
+        max_jerk = std::max(max_jerk, std::abs(jerk[i]));
+        minimum_position[i] = std::min(minimum_position[i], position[i]);
+        maximum_position[i] = std::max(maximum_position[i], position[i]);
+        path_length[i] += std::abs(position[i] - previous_position[i]);
+        const double low_margin = request->min_position[i] + path_margin - 1e-9;
+        const double high_margin = request->max_position[i] - path_margin + 1e-9;
+        if (position[i] < low_margin || position[i] > high_margin)
+        {
+          response->code = "PROFILE_INFEASIBLE";
+          response->message = "Тормозной путь сустава " + std::to_string(i + 1) +
+              " выходит за границы с запасом " + std::to_string(path_margin) + " рад";
+          return;
+        }
+        if (std::abs(velocity[i]) > request->max_velocity[i] * (1.0 + 1e-4))
+        {
+          response->code = "LIMIT_VIOLATION";
+          response->message = "Тормозной профиль сустава " + std::to_string(i + 1) +
+              " превышает предел скорости";
+          return;
+        }
+        if (std::abs(acceleration[i]) > request->max_acceleration[i] * (1.0 + 1e-3))
+        {
+          response->code = "LIMIT_VIOLATION";
+          response->message = "Тормозной профиль сустава " + std::to_string(i + 1) +
+              " превышает предел ускорения";
+          return;
+        }
+        if (std::abs(jerk[i]) > request->max_jerk[i] * (1.0 + 5e-3))
+        {
+          response->code = "LIMIT_VIOLATION";
+          response->message = "Тормозной профиль сустава " + std::to_string(i + 1) +
+              " превышает предел рывка";
+          return;
+        }
+      }
+      if (step == 0)
+      {
+        previous_position = position;
+      }
+      else
+      {
+        previous_position = position;
+      }
+      if (step == steps)
+      {
+        stop_positions = position;
+        stop_velocities = velocity;
+        stop_accelerations = acceleration;
+      }
+    }
+    for (size_t i = 0; i < 7; ++i)
+    {
+      if (std::abs(stop_velocities[i]) > 1e-5 || std::abs(stop_accelerations[i]) > 1e-4)
+      {
+        response->code = "PROFILE_INFEASIBLE";
+        response->message = "Конечная скорость или ускорение торможения не равны нулю";
+        return;
+      }
+      stop_velocities[i] = 0.0;
+      stop_accelerations[i] = 0.0;
+    }
+
+    const std::size_t point_count = std::max<std::size_t>(
+        1, static_cast<std::size_t>(std::ceil(duration / sample_period)));
+    for (std::size_t index = 0; index <= point_count; ++index)
+    {
+      double time = std::min(duration, static_cast<double>(index) * sample_period);
+      if (index == point_count)
+      {
+        time = duration;
+      }
+      Vec7 position, velocity, acceleration;
+      selected->at_time(time, position, velocity, acceleration);
+      if (index == point_count)
+      {
+        for (size_t i = 0; i < 7; ++i)
+        {
+          velocity[i] = 0.0;
+          acceleration[i] = 0.0;
+          position[i] = stop_positions[i];
+        }
+      }
+      trajectory_msgs::msg::JointTrajectoryPoint point;
+      point.positions.assign(position.begin(), position.end());
+      point.velocities.assign(velocity.begin(), velocity.end());
+      point.accelerations.assign(acceleration.begin(), acceleration.end());
+      const double seconds = std::floor(time);
+      point.time_from_start.sec = static_cast<int32_t>(seconds);
+      point.time_from_start.nanosec = static_cast<uint32_t>(
+          std::max(0.0, std::round((time - seconds) * 1e9)));
+      response->trajectory.joint_trajectory.points.push_back(point);
+    }
+    response->trajectory.joint_trajectory.joint_names = {
+      "joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"
+    };
+    response->duration = duration;
+    response->stop_positions.assign(stop_positions.begin(), stop_positions.end());
+    response->stop_velocities.assign(stop_velocities.begin(), stop_velocities.end());
+    response->stop_accelerations.assign(stop_accelerations.begin(), stop_accelerations.end());
+    response->path_length.assign(path_length.begin(), path_length.end());
+    response->max_velocity = max_velocity;
+    response->max_acceleration = max_acceleration;
+    response->max_jerk = max_jerk;
+    response->success = true;
+    response->code = "OK";
+    response->message = "Тормозной профиль Ruckig построен и проверен по всему пути";
+  }
+
   std::string group_name_;
   std::string pose_link_;
   robot_model_loader::RobotModelLoaderPtr model_loader_;
@@ -727,6 +1023,7 @@ private:
   rclcpp::Service<iiwa_msgs::srv::GetPlannerRegistry>::SharedPtr registry_service_;
   rclcpp::Service<iiwa_msgs::srv::SmoothTrajectory>::SharedPtr smooth_service_;
   rclcpp::Service<iiwa_msgs::srv::PlanSequence>::SharedPtr sequence_service_;
+  rclcpp::Service<iiwa_msgs::srv::PlanBraking>::SharedPtr braking_service_;
   iiwa_msgs::msg::PlannerRegistry registry_;
 };
 

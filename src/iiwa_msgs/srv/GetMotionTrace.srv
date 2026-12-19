@@ -1,0 +1,13 @@
+# Доступ к записанным трассам движения
+# Операция: list | get | latest | clear
+string operation
+# Идентификатор трассы; пусто — последняя для get
+string trace_id
+# Формат экспорта: jsonl
+string format
+---
+bool success
+string code
+string message
+iiwa_msgs/MotionTraceInfo trace
+iiwa_msgs/MotionTraceInfo[] traces

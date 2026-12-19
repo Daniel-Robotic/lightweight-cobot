@@ -1,13 +1,16 @@
 """Узлы Motion Manager и MoveIt Servo для изолированного профиля этапа 08.
 
-Профиль запускается только явным аргументом motion_manager:=true в симуляции:
+Профиль запускается явным аргументом motion_manager:=true в симуляции:
 - Motion Manager работает в публичном домене и владеет всеми входами;
-- MoveIt Servo запускается в отдельном домене привода и публикует команды
-  только во внутренний контроллер JTC.
+- MoveIt Servo и независимый узел защитного останова запускаются в отдельном
+  домене привода; команды приводу идут только через контроллер JTC;
+- явное включение сохраняет контракты этапов 03/06/07 с единым доменом и
+  используется как штатный путь симуляции на этапах 12/15.
 """
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -75,7 +78,7 @@ def make_motion_bridge_node(drive_domain: int):
 
 
 def make_motion_nodes(settings, moveit_configs, robot_description: str, use_sim_time: bool, drive_domain: int):
-    """Возвращает [motion_manager, servo_node] для изолированного профиля."""
+    """Возвращает [motion_manager, servo_node, motion_safety_supervisor]."""
     config_share = Path(get_package_share_directory("iiwa_config"))
     description_share = Path(get_package_share_directory("iiwa_description"))
     tools_path = config_share / "config" / "tools.yaml"
@@ -95,6 +98,8 @@ def make_motion_nodes(settings, moveit_configs, robot_description: str, use_sim_
             "default_frame": settings.planning.default_frame,
             "planning_frame": "world",
             "joint_limits_path": settings.controller.moveit.joint_limits,
+            "controlled_stop_profile_path": settings.controller.moveit.controlled_stop,
+            "stop_trace_dir": str(Path(tempfile.gettempdir()) / "iiwa_motion_traces"),
             "tools_path": str(tools_path),
             "srdf_path": settings.controller.moveit.srdf,
             "tool_active_xacro_path": str(tool_xacro_path),
@@ -108,6 +113,19 @@ def make_motion_nodes(settings, moveit_configs, robot_description: str, use_sim_
         }],
     )
 
+    safety_supervisor = Node(
+        package="iiwa_planning",
+        executable="motion_safety_supervisor",
+        name="motion_safety_supervisor",
+        output="screen",
+        additional_env={"ROS_DOMAIN_ID": str(int(drive_domain))},
+        parameters=[{
+            "confirm_timeout": 0.6,
+            "stale_timeout": 0.3,
+            "velocity_threshold": 0.05,
+        }],
+    )
+
     servo = Node(
         package="moveit_servo",
         executable="servo_node",
@@ -116,4 +134,4 @@ def make_motion_nodes(settings, moveit_configs, robot_description: str, use_sim_
         additional_env={"ROS_DOMAIN_ID": str(int(drive_domain))},
         parameters=_servo_params(moveit_configs, robot_description, use_sim_time),
     )
-    return [manager, servo]
+    return [manager, servo, safety_supervisor]
