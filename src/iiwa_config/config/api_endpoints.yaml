@@ -1,134 +1,160 @@
-endpoints:
+# Каталог версионированного REST API /api/v1 (этап 12).
+# Источник русских описаний тегов и маршрутов OpenAPI/Swagger; старые пути
+# без /api/v1 и машинные пути не допускаются. Все ROS-операции проходят через
+# единый мост iiwa_web и сервисы/топики Motion Manager, планировщика, сцены,
+# камер, именованных позиций и бенчмарков.
 
-  - path: /robot/joint_states
-    method: GET
-    type: topic
-    ros_name: /joint_states
-    msg_type: sensor_msgs/msg/JointState
-    summary: "Текущее состояние суставов"
-    description: "Возвращает имена, позиции, скорости и усилия всех суставов."
-    tags: [robot]
-    fields: [name, position, velocity, effort]
-    timeout: 2.0
-    enabled: true
+version: "v1"
+base_path: "/api/v1"
+websocket_base_path: "/api/v1/ws"
+openapi_url: "/openapi.json"
+docs_url: "/docs"
+units:
+  position: "м"
+  angle: "рад (KUKA ABC, ZYX)"
+  velocity: "рад/с или м/с"
+  time: "с"
 
-  - path: /robot/pose
-    method: GET
-    type: fk
-    ros_name: /compute_fk
-    parent_frame: base_link
-    child_frame: tcp
-    summary: "Текущая декартова поза TCP"
-    description: "Позиция (м) и ориентация TCP относительно base_link через /compute_fk. Углы Эйлера в конвенции KUKA ABC (ZYX): A=рыскание, B=тангаж, C=крен."
-    tags: [robot]
-    timeout: 5.0
-    enabled: true
-
-    enabled: true
-
-  - path: /robot/move/named
-    method: POST
-    type: service
-    ros_name: cobot/move_to_named
-    msg_type: iiwa_msgs/srv/MoveToNamedPose
-    summary: "Переместить в именованную позу из SRDF"
-    description: "Перемещает робота в позу, определённую по имени в SRDF-файле. Список доступных имён и значения суставов для каждой позиции возвращает GET /robot/positions."
-    tags: [motion]
-    timeout: 30.0
-    request_fields:
-      - name: name
-        type: string
-        required: true
-        description: "Имя позиции из SRDF"
-      - name: speed
-        type: float
-        default: 0.1
-        min: 0.01
-        max: 1.0
-        description: "Скорость [0.01–1.0]"
-      - name: accel_scale
-        type: float
-        default: 0.0
-        min: 0.0
-        max: 1.0
-        description: "Масштаб ускорения (0 = равно speed)"
-    response_fields: [success, message]
-    enabled: true
-
-  - path: /robot/move/pose
-    method: POST
-    type: action
-    ros_name: cobot/move_to_pose
-    msg_type: iiwa_msgs/action/MoveToPose
-    summary: "Переместить в декартову позу"
-    description: "Перемещает TCP робота в заданную декартову позицию и ориентацию."
-    tags: [motion]
-    timeout: 30.0
-    request_fields:
-      - name: x
-        type: float
-        required: true
-        description: "Позиция X в метрах"
-      - name: y
-        type: float
-        required: true
-        description: "Позиция Y в метрах"
-      - name: z
-        type: float
-        required: true
-        description: "Позиция Z в метрах"
-      - name: a
-        type: float
-        default: 0.0
-        description: "Угол A (ZYX Эйлер, KUKA ABC) в радианах"
-      - name: b
-        type: float
-        default: 0.0
-        description: "Угол B в радианах"
-      - name: c
-        type: float
-        default: 0.0
-        description: "Угол C в радианах"
-      - name: speed
-        type: float
-        default: 0.1
-        min: 0.01
-        max: 1.0
-        description: "Скорость [0.01–1.0]"
-      - name: planner
-        type: string
-        default: "ptp"
-        choices: [ompl, ptp, lin, circ, chomp]
-        normalize: lower
-        description: "Планировщик движения: ompl, ptp, lin, circ, chomp"
-      - name: frame_id
-        type: string
-        default: ""
-        description: "Целевой фрейм (пусто = default_frame)"
-    response_fields: [success, message]
-    enabled: true
-
-  - path: /robot/move/joints
-    method: POST
-    type: action
-    ros_name: cobot/move_to_joints
-    msg_type: iiwa_msgs/action/MoveToJoints
-    summary: "Переместить в позиции суставов"
-    description: "Перемещает все суставы робота в заданные угловые позиции (радианы). Лимиты читаются из joint_limits.yaml."
-    tags: [motion]
-    timeout: 30.0
-    request_fields:
-      - name: joints
-        type: float_array
-        required: true
-        length: 7
-        joint_limits: true
-        description: "Позиции суставов в радианах [j1..j7]"
-      - name: speed
-        type: float
-        default: 0.1
-        min: 0.01
-        max: 1.0
-        description: "Скорость [0.01–1.0]"
-    response_fields: [success, message]
-    enabled: true
+groups:
+  system:
+    description: "Система: здоровье ROS-моста, сводный статус, версия, режим оборудования и диагностика."
+    routes:
+      - {method: GET, path: "/api/v1/system/health", summary: "Проверка здоровья ROS-моста и Motion Manager", ros: "/motion/status, /simulation/status"}
+      - {method: GET, path: "/api/v1/system/status", summary: "Сводный статус системы", ros: "/motion/status, /simulation/status"}
+      - {method: GET, path: "/api/v1/system/version", summary: "Версия REST API и компонентов", ros: "/motion/status"}
+      - {method: GET, path: "/api/v1/system/mode", summary: "Текущий режим оборудования", ros: "/simulation/status"}
+      - {method: GET, path: "/api/v1/system/diagnostics", summary: "Диагностика ROS-моста, Motion Manager и симуляции", ros: "/motion/status, /simulation/status, /motion/tasks"}
+  robot:
+    description: "Робот: телеметрия суставов, поза TCP, пределы, фреймы TF и контроллеры привода."
+    routes:
+      - {method: GET, path: "/api/v1/robot/state", summary: "Полное состояние робота", ros: "/joint_states, /motion/status, /simulation/status"}
+      - {method: GET, path: "/api/v1/robot/joints", summary: "Положения суставов", ros: "/joint_states"}
+      - {method: GET, path: "/api/v1/robot/velocities", summary: "Скорости суставов", ros: "/joint_states"}
+      - {method: GET, path: "/api/v1/robot/efforts", summary: "Усилия суставов", ros: "/joint_states"}
+      - {method: GET, path: "/api/v1/robot/pose", summary: "Текущая декартова поза TCP", ros: "/joint_states, /planning/forward_kinematics"}
+      - {method: GET, path: "/api/v1/robot/limits", summary: "Пределы суставов", ros: "/motion/status, joint_limits.yaml"}
+      - {method: GET, path: "/api/v1/robot/frames", summary: "Фреймы TF и преобразование base_link → TCP", ros: "TF, /motion/status"}
+      - {method: GET, path: "/api/v1/robot/controllers", summary: "Контроллеры привода", ros: "/motion/controllers"}
+  motion:
+    description: "Движение: асинхронные задачи планирования/исполнения, единый останов, защёлка LOCKED и сброс движения."
+    routes:
+      - {method: POST, path: "/api/v1/motion/joints", summary: "Суставное движение", ros: "/motion/submit_task"}
+      - {method: POST, path: "/api/v1/motion/pose", summary: "Декартово движение к позе TCP", ros: "/motion/submit_task"}
+      - {method: POST, path: "/api/v1/motion/relative", summary: "Относительное смещение TCP", ros: "/motion/submit_task"}
+      - {method: POST, path: "/api/v1/motion/named", summary: "Движение в именованную позицию", ros: "/motion/submit_task"}
+      - {method: POST, path: "/api/v1/motion/cartesian", summary: "Движение по декартову пути Cartesian Path", ros: "/motion/submit_task"}
+      - {method: POST, path: "/api/v1/motion/circular", summary: "Дуговое движение CIRC", ros: "/motion/submit_task"}
+      - {method: POST, path: "/api/v1/motion/sequence", summary: "Последовательность Pilz с blending", ros: "/motion/submit_task"}
+      - {method: POST, path: "/api/v1/motion/parallel", summary: "Параллельный расчёт кандидатов планировщиков", ros: "/motion/submit_parallel"}
+      - {method: POST, path: "/api/v1/motion/stop", summary: "Единый останов движения", ros: "/motion/control"}
+      - {method: POST, path: "/api/v1/motion/stop-and-lock", summary: "Останов с защёлкой LOCKED", ros: "/motion/control"}
+      - {method: POST, path: "/api/v1/motion/reset", summary: "Сброс движения и снятие блокировки", ros: "/motion/control"}
+      - {method: GET, path: "/api/v1/motion/status", summary: "Состояние Motion Manager", ros: "/motion/status"}
+      - {method: GET, path: "/api/v1/motion/stop/status", summary: "Состояние контролируемого останова", ros: "/motion/status"}
+  planners:
+    description: "Планировщики: реестр MoveIt, конвейеры, параметры и возможности."
+    routes:
+      - {method: GET, path: "/api/v1/planners", summary: "Реестр планировщиков MoveIt", ros: "/planning/get_planners"}
+      - {method: GET, path: "/api/v1/planners/pipelines", summary: "Конвейеры планирования", ros: "/planning/get_planners"}
+      - {method: GET, path: "/api/v1/planners/{id}", summary: "Описание планировщика по идентификатору", ros: "/planning/get_planners"}
+      - {method: GET, path: "/api/v1/planners/{id}/parameters", summary: "Параметры планировщика", ros: "/planning/get_planners, planning_profile.yaml"}
+      - {method: GET, path: "/api/v1/planners/{id}/capabilities", summary: "Возможности планировщика", ros: "/planning/get_planners"}
+  kinematics:
+    description: "Кинематика без движения робота: FK, IK, достижимость, якобиан, сингулярность и фреймы."
+    routes:
+      - {method: POST, path: "/api/v1/kinematics/fk", summary: "Прямая кинематика", ros: "/planning/forward_kinematics"}
+      - {method: POST, path: "/api/v1/kinematics/ik", summary: "Обратная кинематика", ros: "/planning/inverse_kinematics"}
+      - {method: POST, path: "/api/v1/kinematics/reachability", summary: "Проверка достижимости цели или конфигурации", ros: "/planning/inverse_kinematics, /planning/check_state"}
+      - {method: POST, path: "/api/v1/kinematics/jacobian", summary: "Матрица Якоби 6×7", ros: "/planning/jacobian"}
+      - {method: POST, path: "/api/v1/kinematics/singularity", summary: "Оценка сингулярности конфигурации", ros: "/planning/jacobian"}
+      - {method: POST, path: "/api/v1/kinematics/transform", summary: "Преобразование между фреймами", ros: "/planning/frame_transform"}
+  servo:
+    description: "Servo: сессия Motion Manager, команды joints/twist/pose, останов и статус."
+    routes:
+      - {method: POST, path: "/api/v1/servo/start", summary: "Запуск сессии Servo", ros: "/motion/servo/start"}
+      - {method: POST, path: "/api/v1/servo/stop", summary: "Останов сессии Servo", ros: "/motion/control"}
+      - {method: POST, path: "/api/v1/servo/joints", summary: "Команда Servo суставам", ros: "/motion/servo_command"}
+      - {method: POST, path: "/api/v1/servo/twist", summary: "Команда Servo скорости TCP", ros: "/motion/servo_command"}
+      - {method: POST, path: "/api/v1/servo/pose", summary: "Команда Servo целевой позы TCP", ros: "/motion/servo_command"}
+      - {method: GET, path: "/api/v1/servo/status", summary: "Статус Servo", ros: "/motion/status"}
+  trajectories:
+    description: "Траектории: импорт, версии, проверка, сглаживание, retime, экспорт и исполнение через Motion Manager."
+    routes:
+      - {method: GET, path: "/api/v1/trajectories", summary: "Список версий траекторий", ros: "/motion/trajectories/list"}
+      - {method: GET, path: "/api/v1/trajectories/{id}", summary: "Версия траектории по идентификатору", ros: "/motion/trajectories/get"}
+      - {method: GET, path: "/api/v1/trajectories/{id}/export", summary: "Экспорт версии траектории", ros: "/motion/trajectories/export"}
+      - {method: POST, path: "/api/v1/trajectories/import", summary: "Импорт траектории CSV или JSON", ros: "/motion/trajectories/import"}
+      - {method: POST, path: "/api/v1/trajectories/{id}/validate", summary: "Проверка версии траектории", ros: "/motion/trajectories/authorize"}
+      - {method: POST, path: "/api/v1/trajectories/{id}/smooth", summary: "Сглаживание траектории Ruckig", ros: "/motion/trajectories/transform"}
+      - {method: POST, path: "/api/v1/trajectories/{id}/retime", summary: "Перепараметризация траектории Ruckig", ros: "/motion/trajectories/transform"}
+      - {method: POST, path: "/api/v1/trajectories/{id}/execute", summary: "Исполнение сохранённой версии траектории", ros: "/motion/trajectories/execute_task"}
+      - {method: DELETE, path: "/api/v1/trajectories/{id}", summary: "Удаление версии траектории", ros: "/motion/trajectories/delete"}
+  scene:
+    description: "Сцена: объекты Gazebo/Planning Scene, захват, освобождение и проверка коллизий."
+    routes:
+      - {method: GET, path: "/api/v1/scene/objects", summary: "Объекты сцены", ros: "/scene/get_scene"}
+      - {method: POST, path: "/api/v1/scene/objects", summary: "Создать объект сцены", ros: "/scene/create_object"}
+      - {method: POST, path: "/api/v1/scene/attach", summary: "Прикрепить объект к инструменту", ros: "/scene/attach_object"}
+      - {method: POST, path: "/api/v1/scene/detach", summary: "Освободить объект", ros: "/scene/detach_object"}
+      - {method: POST, path: "/api/v1/scene/collision", summary: "Проверка коллизий пути TCP", ros: "/scene/check_collision"}
+      - {method: PUT, path: "/api/v1/scene/objects/{id}", summary: "Обновить объект сцены", ros: "/scene/update_object"}
+      - {method: DELETE, path: "/api/v1/scene/objects/{id}", summary: "Удалить объект сцены", ros: "/scene/delete_object"}
+  simulation:
+    description: "Симуляция: пауза, продолжение, шаг, сброс мира, скорость и объекты; в режиме real возвращает 409 SIMULATION_DISABLED."
+    routes:
+      - {method: GET, path: "/api/v1/simulation/status", summary: "Состояние симуляции", ros: "/simulation/status"}
+      - {method: GET, path: "/api/v1/simulation/objects", summary: "Объекты симуляции", ros: "/scene/get_scene"}
+      - {method: POST, path: "/api/v1/simulation/pause", summary: "Пауза симуляции", ros: "/simulation/control"}
+      - {method: POST, path: "/api/v1/simulation/resume", summary: "Продолжение симуляции", ros: "/simulation/control"}
+      - {method: POST, path: "/api/v1/simulation/reset", summary: "Сброс мира Gazebo", ros: "/simulation/control"}
+      - {method: POST, path: "/api/v1/simulation/step", summary: "Одиночный физический такт симуляции", ros: "/simulation/control"}
+      - {method: POST, path: "/api/v1/simulation/speed", summary: "Коэффициент скорости симуляции", ros: "/simulation/control"}
+      - {method: POST, path: "/api/v1/simulation/objects", summary: "Создать объект симуляции", ros: "/scene/create_object"}
+      - {method: PUT, path: "/api/v1/simulation/objects/{id}", summary: "Обновить объект симуляции", ros: "/scene/update_object"}
+      - {method: DELETE, path: "/api/v1/simulation/objects/{id}", summary: "Удалить объект симуляции", ros: "/scene/delete_object"}
+  cameras:
+    description: "Камеры: список, статус, RGB PNG, глубина float32, облако XYZ float32, CameraInfo, поза и управление."
+    routes:
+      - {method: GET, path: "/api/v1/cameras", summary: "Список камер", ros: "/cameras/control"}
+      - {method: GET, path: "/api/v1/cameras/{id}/status", summary: "Статус камеры", ros: "/cameras/control"}
+      - {method: GET, path: "/api/v1/cameras/{id}/rgb", summary: "Кадр RGB камеры", ros: "/cameras/{id}/rgb"}
+      - {method: GET, path: "/api/v1/cameras/{id}/depth", summary: "Кадр глубины камеры", ros: "/cameras/{id}/depth"}
+      - {method: GET, path: "/api/v1/cameras/{id}/points", summary: "Облако точек камеры", ros: "/cameras/{id}/points"}
+      - {method: GET, path: "/api/v1/cameras/{id}/info", summary: "CameraInfo камеры", ros: "/cameras/{id}/camera_info"}
+      - {method: GET, path: "/api/v1/cameras/{id}/pose", summary: "Поза оптического кадра камеры", ros: "TF, /cameras/control"}
+      - {method: POST, path: "/api/v1/cameras/{id}/enable", summary: "Включить камеру", ros: "/cameras/control"}
+      - {method: POST, path: "/api/v1/cameras/{id}/disable", summary: "Выключить камеру", ros: "/cameras/control"}
+  tools:
+    description: "Инструменты: реестр tools.yaml, активный инструмент и его TCP."
+    routes:
+      - {method: GET, path: "/api/v1/tools", summary: "Реестр инструментов", ros: "/motion/status, tools.yaml"}
+      - {method: GET, path: "/api/v1/tools/active", summary: "Активный инструмент", ros: "/motion/status, tools.yaml"}
+      - {method: GET, path: "/api/v1/tools/{id}", summary: "Инструмент по идентификатору", ros: "/motion/status, tools.yaml"}
+      - {method: GET, path: "/api/v1/tools/{id}/tcp", summary: "TCP инструмента", ros: "/motion/status, tools.yaml"}
+  positions:
+    description: "Именованные позиции: SRDF и пользовательское хранилище Motion Manager, включая захват текущей позы."
+    routes:
+      - {method: GET, path: "/api/v1/positions", summary: "Список именованных позиций", ros: "/motion/named_poses"}
+      - {method: GET, path: "/api/v1/positions/{name}", summary: "Именованная позиция по имени", ros: "/motion/named_poses"}
+      - {method: POST, path: "/api/v1/positions", summary: "Создать именованную позицию", ros: "/motion/named_poses"}
+      - {method: POST, path: "/api/v1/positions/capture", summary: "Захватить текущую позицию", ros: "/motion/named_poses"}
+      - {method: PUT, path: "/api/v1/positions/{name}", summary: "Изменить именованную позицию", ros: "/motion/named_poses"}
+      - {method: DELETE, path: "/api/v1/positions/{name}", summary: "Удалить именованную позицию", ros: "/motion/named_poses"}
+  benchmarks:
+    description: "Бенчмарки: асинхронный запуск серии сравнения планировщиков, список, чтение и экспорт JSON/CSV."
+    routes:
+      - {method: POST, path: "/api/v1/benchmarks/run", summary: "Запустить серию сравнения планировщиков", ros: "/motion/submit_benchmark"}
+      - {method: GET, path: "/api/v1/benchmarks", summary: "Список серий сравнения планировщиков", ros: "/planning/benchmark/list"}
+      - {method: GET, path: "/api/v1/benchmarks/{id}", summary: "Серия сравнения планировщиков по идентификатору", ros: "/planning/benchmark/get"}
+      - {method: GET, path: "/api/v1/benchmarks/{id}/export", summary: "Экспорт серии сравнения планировщиков", ros: "/planning/benchmark/export"}
+  tasks:
+    description: "Задачи: состояния queued/running/succeeded/failed/canceled, отдельный результат и отмена через единый останов."
+    routes:
+      - {method: GET, path: "/api/v1/tasks", summary: "Список задач Motion Manager", ros: "/motion/tasks"}
+      - {method: GET, path: "/api/v1/tasks/{id}", summary: "Статус задачи Motion Manager", ros: "/motion/task/get"}
+      - {method: GET, path: "/api/v1/tasks/{id}/result", summary: "Результат задачи Motion Manager", ros: "/motion/task/get"}
+      - {method: POST, path: "/api/v1/tasks/{id}/cancel", summary: "Отменить задачу Motion Manager", ros: "/motion/task/cancel"}
+websocket:
+  - {path: "/api/v1/ws/telemetry", description: "Телеметрия суставов и Motion Manager с ограниченной очередью на клиента"}
+  - {path: "/api/v1/ws/cameras/{id}/{stream}", description: "Потоки камер RGB PNG, глубина float32, точки XYZ float32, CameraInfo"}
+  - {path: "/api/v1/ws/servo", description: "Команды Servo с проверкой sequence и ttl; потеря соединения приводит к останову"}

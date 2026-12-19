@@ -15,3 +15,12 @@ iiwa_msgs/PilzSegment[] segments
 geometry_msgs/PoseStamped[] cartesian_poses
 # Готовая траектория для type=trajectory
 moveit_msgs/RobotTrajectory trajectory
+
+# Признак задания центра окружности для цели pose (CIRC)
+bool has_center
+# Центр окружности для цели pose (CIRC)
+geometry_msgs/PoseStamped center
+# Признак задания промежуточной точки дуги для цели pose (CIRC)
+bool has_intermediate
+# Промежуточная точка дуги для цели pose (CIRC)
+geometry_msgs/PoseStamped intermediate

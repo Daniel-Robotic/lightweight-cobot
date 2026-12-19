@@ -1,0 +1,9 @@
+# Запрос состояния и результата задачи Motion Manager
+string task_id
+---
+bool success
+string code
+string message
+bool found
+iiwa_msgs/MotionTask task
+iiwa_msgs/MotionStatus status

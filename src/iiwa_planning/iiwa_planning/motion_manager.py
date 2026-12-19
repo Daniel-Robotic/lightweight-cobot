@@ -77,11 +77,16 @@ from iiwa_msgs.msg import (
 )
 from iiwa_msgs.srv import (
     AuthorizeTrajectory,
+    CancelMotionTask,
+    CancelPlannerBenchmark,
     ControlMotion,
     DeleteTrajectory,
     ExecuteTrajectory,
+    ExecuteTrajectoryTask,
     ExportTrajectory,
+    GetMotionControllers,
     GetMotionStatus,
+    GetMotionTask,
     GetMotionTrace,
     GetSceneSnapshot,
     GetTrajectory,
@@ -93,11 +98,16 @@ from iiwa_msgs.srv import (
     MoveToNamedPose,
     PlanBraking,
     PlanMotion,
+    PlanParallel,
     RequestSafetyStop,
     RetimeTrajectory,
+    RunPlannerBenchmark,
     SmoothTrajectory,
     StartServo,
+    SubmitBenchmarkTask,
     SubmitMotion,
+    SubmitMotionTask,
+    SubmitParallelTask,
     TransformTrajectory,
     ValidateTrajectory,
 )
@@ -170,6 +180,21 @@ class MotionCode:
 
 
 _JOINT_NAMES = [f"joint{i}" for i in range(1, 8)]
+
+
+def _json_safe(value):
+    """Преобразует значения для строгого JSON без NaN и Inf."""
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (int, str)) or value is None:
+        return value
+    return str(value)
 
 
 def _now_msg(node: Node):
@@ -653,6 +678,16 @@ class StopController:
         v_meas = list(measurement["v"])
         a_meas = list(measurement["a"])
         sample_age = float(measurement.get("sample_age", 0.0))
+        # Оценка ускорения по разностям скоростей может дать физически
+        # невозможный выброс при редком/неравномерном пакете измерений.
+        # Такой выброс не используется для прогноза рассогласования.
+        implausible_acceleration = any(
+            not math.isfinite(a_meas[i])
+            or abs(a_meas[i]) > profile["max_acceleration"][i] * 1.5
+            for i in range(7)
+        )
+        if implausible_acceleration:
+            a_meas = [0.0] * 7
         command_ref = gateway.command_reference(gateway_now)
         command_active = bool(
             command_ref
@@ -669,6 +704,8 @@ class StopController:
                     profile["sample_period"],
                 )
             )
+        if implausible_acceleration:
+            delay_est = 0.0
         delay_est = max(0.0, min(profile["max_command_delay"], float(delay_est)))
         q_pred = [
             q_meas[i] + v_meas[i] * delay_est + 0.5 * a_meas[i] * delay_est * delay_est
@@ -709,6 +746,22 @@ class StopController:
             q0 = list(q_cmd_ref)
             v0 = list(v_cmd_ref)
             a0 = list(a_cmd_ref)
+            # Команда с нулевыми производными может быть позиционной
+            # траекторией, которую контроллер интерполирует с ненулевой
+            # скоростью. В этом случае торможение строится по измерениям,
+            # иначе Ruckig получил бы нулевую длительность при движении.
+            command_still = (
+                max(abs(v) for v in v0) <= profile["rest_velocity_threshold"]
+                and max(abs(a) for a in a0) <= 0.05
+            )
+            measured_moving = (
+                max(abs(v) for v in v_pred) > profile["rest_velocity_threshold"]
+                or max(abs(a) for a in a_pred) > 0.5
+            )
+            if command_still and measured_moving:
+                q0 = q_pred
+                v0 = v_pred
+                a0 = a_pred
         else:
             q0 = q_pred
             v0 = v_pred
@@ -758,14 +811,21 @@ class StopController:
                 )
             if abs(a0[i]) > profile["max_acceleration"][i]:
                 a0[i] = math.copysign(profile["max_acceleration"][i], a0[i])
-            if is_servo_stop and (
-                velocity_clamped
-                or (
-                    abs(v0[i]) >= profile["max_velocity"][i] * (1.0 - 1e-6)
-                    and v0[i] * a0[i] > 0.0
-                )
-            ):
-                a0[i] = 0.0
+            if is_servo_stop and v0[i] * a0[i] > 0.0:
+                peak_velocity = abs(v0[i]) + (
+                    a0[i] * a0[i]
+                ) / (2.0 * max(profile["max_jerk"][i], 1e-6))
+                if (
+                    velocity_clamped
+                    or abs(v0[i]) >= profile["max_velocity"][i] * (1.0 - 1e-6)
+                    or peak_velocity > profile["max_velocity"][i] * 0.98
+                ):
+                    a0[i] = 0.0
+                    if abs(v0[i]) > profile["max_velocity"][i] * 0.98:
+                        v0[i] = math.copysign(
+                            profile["max_velocity"][i] * 0.98, v0[i]
+                        )
+                        velocity_clamped = True
         at_rest = (
             all(abs(v_meas[i]) <= profile["rest_velocity_threshold"] for i in range(7))
             and all(abs(v0[i]) <= profile["rest_velocity_threshold"] for i in range(7))
@@ -1453,18 +1513,28 @@ class DriveGatewayNode(Node):
 
     @staticmethod
     def _slope(points: list[tuple[float, float]]) -> float:
-        """Вычисляет наклон прямой методом наименьших квадратов."""
-        if len(points) < 2:
+        """Оценивает наклон прямой робастной медианой парных наклонов.
+
+        Одиночный выброс скорости при неравномерном пакете измерений не
+        должен порождать физически невозможное ускорение в диагностике.
+        """
+        if len(points) < 3:
             return 0.0
-        t_mean = sum(item[0] for item in points) / len(points)
-        y_mean = sum(item[1] for item in points) / len(points)
-        denominator = sum((item[0] - t_mean) ** 2 for item in points)
-        if denominator <= 1e-12:
+        slopes: list[float] = []
+        for index in range(len(points)):
+            t_i, y_i = points[index]
+            for other in range(index + 1, len(points)):
+                t_j, y_j = points[other]
+                dt = float(t_j - t_i)
+                if abs(dt) > 1e-9:
+                    slopes.append(float((y_j - y_i) / dt))
+        if not slopes:
             return 0.0
-        numerator = sum(
-            (item[0] - t_mean) * (item[1] - y_mean) for item in points
-        )
-        return float(numerator / denominator)
+        slopes.sort()
+        middle = len(slopes) // 2
+        if len(slopes) % 2:
+            return float(slopes[middle])
+        return float(0.5 * (slopes[middle - 1] + slopes[middle]))
 
     def measurement_state(self, profile: dict) -> dict:
         """Возвращает q, v, оценённое ускорение и свежесть по всем семи осям."""
@@ -1516,9 +1586,7 @@ class DriveGatewayNode(Node):
                 if t < latest_t - window - 1e-6:
                     continue
                 points.append((t, float(sample["v"][name])))
-            if len(points) >= min_samples:
-                accelerations.append(self._slope(points))
-            elif len(points) >= 2:
+            if len(points) >= max(3, min_samples):
                 accelerations.append(self._slope(points))
             else:
                 accelerations.append(0.0)
@@ -1637,14 +1705,27 @@ class DriveGatewayNode(Node):
             "max_velocity": float(response.max_velocity),
         }
 
-    def controllers_healthy(self) -> tuple[bool, str]:
-        """Проверяет активность контроллеров JSB и JTC в домене привода."""
+    def list_controllers(self) -> tuple[list[tuple[str, str, str]], str, str]:
+        """Возвращает список контроллеров привода (имя, состояние, тип)."""
         response = self._call_service(
             self._controllers_client, ListControllers.Request(), timeout=1.5
         )
         if response is None:
-            return False, "Сервис /controller_manager/list_controllers недоступен"
-        states = {str(item.name): str(item.state) for item in response.controller}
+            return [], "CONTROLLER_UNAVAILABLE", (
+                "Сервис /controller_manager/list_controllers в домене привода недоступен"
+            )
+        items = [
+            (str(item.name), str(item.state), str(item.type))
+            for item in response.controller
+        ]
+        return items, MotionCode.OK, "Список контроллеров привода получен"
+
+    def controllers_healthy(self) -> tuple[bool, str]:
+        """Проверяет активность контроллеров JSB и JTC в домене привода."""
+        items, code, message = self.list_controllers()
+        if code != MotionCode.OK:
+            return False, message
+        states = {name: state for name, state, _kind in items}
         arm = states.get("iiwa_arm_controller")
         jsb = states.get("joint_state_broadcaster")
         if arm == "active" and jsb == "active":
@@ -1944,6 +2025,11 @@ class MotionManager(Node):
         self._sim_message = ""
         self._tasks: dict[str, MotionTask] = {}
         self._task_order: list[str] = []
+        self._async_queue: deque[str] = deque()
+        self._async_requests: dict[str, tuple[str, object]] = {}
+        self._async_condition = threading.Condition(self._lock)
+        self._async_worker_started = False
+        self._benchmark_task_series: dict[str, str] = {}
         self._plans: dict[str, PlanRecord] = {}
         self._plan_order: list[str] = []
         self._trajectories: dict[str, TrajectoryRecord] = {}
@@ -2043,6 +2129,16 @@ class MotionManager(Node):
         self._retime_client = self.create_client(
             RetimeTrajectory, "/planning/retime_ruckig", callback_group=self._cb_group
         )
+        self._parallel_client = self.create_client(
+            PlanParallel, "/planning/plan_parallel", callback_group=self._cb_group
+        )
+        self._benchmark_client = self.create_client(
+            RunPlannerBenchmark, "/planning/benchmark/run", callback_group=self._cb_group
+        )
+        self._benchmark_cancel_client = self.create_client(
+            CancelPlannerBenchmark, "/planning/benchmark/cancel",
+            callback_group=self._cb_group,
+        )
         self.add_on_set_parameters_callback(self._on_parameters_changed)
 
         SimulationStatus = __import__(
@@ -2094,6 +2190,33 @@ class MotionManager(Node):
         )
         self.create_service(
             ListMotionTasks, "/motion/tasks", self._handle_list_tasks, callback_group=cb
+        )
+        self.create_service(
+            GetMotionTask, "/motion/task/get", self._handle_get_task, callback_group=cb
+        )
+        self.create_service(
+            CancelMotionTask, "/motion/task/cancel", self._handle_cancel_task,
+            callback_group=cb,
+        )
+        self.create_service(
+            SubmitMotionTask, "/motion/submit_task", self._handle_submit_task,
+            callback_group=cb,
+        )
+        self.create_service(
+            SubmitParallelTask, "/motion/submit_parallel",
+            self._handle_submit_parallel, callback_group=cb,
+        )
+        self.create_service(
+            SubmitBenchmarkTask, "/motion/submit_benchmark",
+            self._handle_submit_benchmark, callback_group=cb,
+        )
+        self.create_service(
+            ExecuteTrajectoryTask, "/motion/trajectories/execute_task",
+            self._handle_execute_trajectory_task, callback_group=cb,
+        )
+        self.create_service(
+            GetMotionControllers, "/motion/controllers",
+            self._handle_get_controllers, callback_group=cb,
         )
         self.create_service(
             GetMotionTrace, "/motion/trace", self._handle_motion_trace, callback_group=cb
@@ -2348,7 +2471,9 @@ class MotionManager(Node):
         msg.servo_active = self._state == MotionState.SERVO
         msg.servo_stream_id = self._active_servo_stream
         msg.servo_sequence = int(self._servo_sequence)
-        msg.tool_fingerprint = self._compute_tool_fingerprint()["fingerprint"]
+        tool_info = self._compute_tool_fingerprint()
+        msg.tool_fingerprint = tool_info["fingerprint"]
+        msg.tool_name = tool_info["tool_name"]
         msg.revision = int(self._sim_revision)
         msg.epoch = int(self._sim_epoch)
         msg.drive_command_count = (
@@ -2400,6 +2525,37 @@ class MotionManager(Node):
             task.code = str(code)
         if message is not None:
             task.message = str(message)
+        task.updated_at = self._now_msg()
+
+    def _record_task_result_locked(
+        self,
+        task_id: str,
+        *,
+        state: Optional[str] = None,
+        code: Optional[str] = None,
+        message: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        trajectory_id: Optional[str] = None,
+        result: Optional[dict] = None,
+    ) -> None:
+        """Обновляет задачу и сохраняет её результат в JSON под удержанной блокировкой."""
+        task = self._tasks.get(task_id)
+        if task is None:
+            return
+        if state is not None:
+            task.state = str(state)
+        if code is not None:
+            task.code = str(code)
+        if message is not None:
+            task.message = str(message)
+        if plan_id is not None:
+            task.plan_id = str(plan_id)
+        if trajectory_id is not None and str(trajectory_id):
+            task.trajectory_id = str(trajectory_id)
+        if result is not None:
+            task.result_json = json.dumps(
+                _json_safe(result), ensure_ascii=False, sort_keys=True
+            )
         task.updated_at = self._now_msg()
 
     def _create_task_locked(
@@ -3169,11 +3325,27 @@ class MotionManager(Node):
                 "elapsed": elapsed,
             }
             if task_id:
-                self._update_task_locked(
+                task_entry = self._tasks.get(task_id)
+                task_state = (
+                    "CANCEL_FAILED"
+                    if task_entry is not None and task_entry.cancel_requested
+                    else MotionState.FAULT
+                )
+                self._record_task_result_locked(
                     task_id,
-                    state=MotionState.FAULT,
+                    state=task_state,
                     code=str(code),
                     message=str(message),
+                    result={
+                        "task_id": task_id,
+                        "state": "failed",
+                        "code": str(code),
+                        "message": str(message),
+                        "plan_id": plan_id,
+                        "trajectory_id": str(
+                            getattr(task_entry, "trajectory_id", "") or ""
+                        ),
+                    },
                 )
             gateway = self._gateway
             hold_positions: list[float] = []
@@ -3572,12 +3744,40 @@ class MotionManager(Node):
                     self._servo_deadline = 0.0
                     self._servo_lockout_all = True
                     if task_id:
-                        self._update_task_locked(
-                            task_id,
-                            state="STOPPED",
-                            code=self._code,
-                            message=self._message,
+                        task_entry = self._tasks.get(task_id)
+                        canceled_task = bool(
+                            task_entry is not None and task_entry.cancel_requested
                         )
+                        if canceled_task:
+                            self._record_task_result_locked(
+                                task_id,
+                                state="CANCELED",
+                                code=MotionCode.CANCELED,
+                                message=(
+                                    "Задача отменена: контролируемый останов подтверждён "
+                                    "обратной связью"
+                                ),
+                                result={
+                                    "task_id": task_id,
+                                    "state": "canceled",
+                                    "code": MotionCode.CANCELED,
+                                    "message": (
+                                        "Задача отменена: контролируемый останов подтверждён "
+                                        "обратной связью"
+                                    ),
+                                    "plan_id": self._plan_id,
+                                    "trajectory_id": str(
+                                        getattr(task_entry, "trajectory_id", "") or ""
+                                    ),
+                                },
+                            )
+                        else:
+                            self._update_task_locked(
+                                task_id,
+                                state="STOPPED",
+                                code=self._code,
+                                message=self._message,
+                            )
                     final_code = self._code
                     final_message = self._message
                     final_request_id = self._stop_request_id
@@ -3999,6 +4199,916 @@ class MotionManager(Node):
         return response
 
     # ------------------------------------------------------------------
+    # Асинхронные задачи REST API и выдача результатов
+    # ------------------------------------------------------------------
+
+    def _ensure_async_worker_locked(self) -> None:
+        """Запускает единственный фоновый обработчик очереди задач."""
+        if self._async_worker_started:
+            return
+        self._async_worker_started = True
+        threading.Thread(
+            target=self._async_task_worker,
+            daemon=True,
+            name="motion_manager_async_tasks",
+        ).start()
+
+    def _enqueue_motion_request(
+        self, request: MotionRequest, trajectory_id: str = ""
+    ) -> dict:
+        """Ставит длительную задачу движения в очередь ROS-владельца."""
+        mode = str(request.mode or "").strip().lower()
+        if mode not in ("plan_only", "plan_and_execute"):
+            return {
+                "success": False,
+                "code": MotionCode.INVALID_MODE,
+                "message": (
+                    f"Неизвестный режим исполнения '{request.mode}': "
+                    "допустимы plan_only и plan_and_execute"
+                ),
+                "task_id": "",
+                "state": "",
+            }
+        source = str(request.source or "web").strip() or "web"
+        goal_type = str(request.goal.type or "target").strip().lower() or "target"
+        with self._async_condition:
+            if self._locked or self._state == MotionState.LOCKED:
+                if mode != "plan_only":
+                    return {
+                        "success": False,
+                        "code": MotionCode.MOTION_LOCKED,
+                        "message": "Движение заблокировано Motion Manager: выполните unlock",
+                        "task_id": "",
+                        "state": self._state,
+                    }
+            if self._state == MotionState.FAULT:
+                return {
+                    "success": False,
+                    "code": "FAULT_STATE",
+                    "message": "Motion Manager в состоянии FAULT: выполните reset_fault",
+                    "task_id": "",
+                    "state": self._state,
+                }
+            if self._state in (
+                MotionState.PLANNING,
+                MotionState.EXECUTING,
+                MotionState.SERVO,
+                MotionState.STOPPING,
+            ):
+                code = (
+                    MotionCode.OWNERSHIP_CONFLICT
+                    if self._state in (MotionState.EXECUTING, MotionState.SERVO)
+                    else MotionCode.MOTION_BUSY
+                )
+                message = (
+                    "Конфликт владения движением: активна задача "
+                    f"'{self._task_id}' (состояние {self._state}); "
+                    "запрос отклонён без отложенного запуска"
+                )
+                return {
+                    "success": False,
+                    "code": code,
+                    "message": message,
+                    "task_id": "",
+                    "state": self._state,
+                }
+            task_id = self._create_task_locked(
+                mode=mode,
+                source=source,
+                target_type=goal_type,
+                state="QUEUED",
+            )
+            if trajectory_id:
+                with self._lock:
+                    task_entry = self._tasks.get(task_id)
+                    if task_entry is not None:
+                        task_entry.trajectory_id = str(trajectory_id)
+            self._record_task_result_locked(
+                task_id,
+                state="QUEUED",
+                code="QUEUED",
+                message="Задача поставлена в очередь Motion Manager",
+                result={
+                    "task_id": task_id,
+                    "state": "queued",
+                    "code": "QUEUED",
+                    "message": "Задача поставлена в очередь Motion Manager",
+                    "target_type": goal_type,
+                    "mode": mode,
+                    "trajectory_id": str(trajectory_id or ""),
+                },
+            )
+            self._async_requests[task_id] = ("motion", copy.deepcopy(request))
+            self._async_queue.append(task_id)
+            self._ensure_async_worker_locked()
+            self._async_condition.notify_all()
+        return {
+            "success": True,
+            "code": MotionCode.OK,
+            "message": f"Задача {task_id} поставлена в очередь",
+            "task_id": task_id,
+            "state": "queued",
+        }
+
+    def _async_task_worker(self) -> None:
+        """Последовательно выполняет задачи очереди, сохраняя результаты в ROS-владельце."""
+        while True:
+            with self._async_condition:
+                while not self._async_queue:
+                    self._async_condition.wait()
+                task_id = self._async_queue.popleft()
+                entry = self._async_requests.pop(task_id, None)
+                task = self._tasks.get(task_id)
+                if entry is None or task is None:
+                    continue
+                if task.state == "CANCELED" or bool(task.cancel_requested):
+                    if task.state != "CANCELED":
+                        self._record_task_result_locked(
+                            task_id,
+                            state="CANCELED",
+                            code=MotionCode.CANCELED,
+                            message="Задача отменена до начала выполнения",
+                            result={
+                                "task_id": task_id,
+                                "state": "canceled",
+                                "code": MotionCode.CANCELED,
+                                "message": "Задача отменена до начала выполнения",
+                            },
+                        )
+                    continue
+                kind, payload = entry
+                self._record_task_result_locked(
+                    task_id,
+                    state="RUNNING",
+                    code="RUNNING",
+                    message="Задача выполняется Motion Manager",
+                    result={
+                        "task_id": task_id,
+                        "state": "running",
+                        "code": "RUNNING",
+                        "message": "Задача выполняется Motion Manager",
+                    },
+                )
+            try:
+                if kind == "motion":
+                    result = self._submit_request(payload, existing_task_id=task_id)
+                    self._finalize_motion_task(task_id, result)
+                elif kind == "parallel":
+                    self._run_parallel_task(task_id, payload)
+                elif kind == "benchmark":
+                    self._run_benchmark_task(task_id, payload)
+            except Exception as exc:
+                with self._lock:
+                    self._record_task_result_locked(
+                        task_id,
+                        state="FAILED",
+                        code="TASK_FAILED",
+                        message=f"Внутренняя ошибка выполнения задачи: {exc}",
+                        result={
+                            "task_id": task_id,
+                            "state": "failed",
+                            "code": "TASK_FAILED",
+                            "message": f"Внутренняя ошибка выполнения задачи: {exc}",
+                        },
+                    )
+
+    def _finalize_motion_task(self, task_id: str, result: dict) -> None:
+        """Фиксирует итог синхронного обработчика задачи в таблице ROS-владельца."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return
+            terminal = {
+                "READY", "DONE", "FAILED", "CANCELED", "STOPPED", "REJECTED",
+                "FAULT", "CANCEL_FAILED",
+            }
+            if task.state in terminal and task.result_json:
+                return
+            success = bool(result.get("success"))
+            code = str(result.get("code") or "")
+            message = str(result.get("message") or "")
+            canceled = bool(task.cancel_requested)
+            if canceled and self._state == MotionState.STOPPING and not self._stop_confirmed:
+                self._record_task_result_locked(
+                    task_id,
+                    state="STOPPING",
+                    code="CANCEL_REQUESTED",
+                    message="Отмена запрошена: ожидается подтверждение контролируемого останова",
+                    result={
+                        "task_id": task_id,
+                        "state": "cancel_requested",
+                        "code": "CANCEL_REQUESTED",
+                        "message": (
+                            "Отмена запрошена: ожидается подтверждение "
+                            "контролируемого останова"
+                        ),
+                        "plan_id": str(result.get("plan_id") or task.plan_id or ""),
+                        "trajectory_id": str(
+                            result.get("trajectory_id") or task.trajectory_id or ""
+                        ),
+                    },
+                )
+                return
+            if success:
+                if canceled and self._stop_confirmed:
+                    state_value = "CANCELED"
+                    public_state = "canceled"
+                else:
+                    state_value = "DONE"
+                    public_state = "succeeded"
+            else:
+                if canceled and code in (MotionCode.CANCELED, MotionCode.STOPPED):
+                    if self._stop_confirmed or self._state in (
+                        MotionState.IDLE,
+                        MotionState.LOCKED,
+                    ) and self._stop_confirmed:
+                        state_value = "CANCELED"
+                        public_state = "canceled"
+                    else:
+                        self._record_task_result_locked(
+                            task_id,
+                            state="STOPPING",
+                            code="CANCEL_REQUESTED",
+                            message=(
+                                "Отмена запрошена: ожидается подтверждение "
+                                "контролируемого останова"
+                            ),
+                            result={
+                                "task_id": task_id,
+                                "state": "cancel_requested",
+                                "code": "CANCEL_REQUESTED",
+                                "message": (
+                                    "Отмена запрошена: ожидается подтверждение "
+                                    "контролируемого останова"
+                                ),
+                            },
+                        )
+                        return
+                else:
+                    state_value = "FAILED"
+                    public_state = "failed"
+            self._record_task_result_locked(
+                task_id,
+                state=state_value,
+                code=code,
+                message=message,
+                plan_id=str(result.get("plan_id") or "") or None,
+                trajectory_id=str(result.get("trajectory_id") or "") or None,
+                result={
+                    "task_id": task_id,
+                    "state": public_state,
+                    "code": code,
+                    "message": message,
+                    "plan_id": str(result.get("plan_id") or ""),
+                    "trajectory_id": str(
+                        result.get("trajectory_id") or task.trajectory_id or ""
+                    ),
+                    "mode": str(task.mode),
+                    "target_type": str(task.target_type),
+                },
+            )
+
+    def _run_parallel_task(self, task_id: str, payload: dict) -> None:
+        """Выполняет параллельный расчёт кандидатов и сохраняет итог в задаче."""
+        request = PlanParallel.Request()
+        request.planners = [str(item) for item in payload.get("planners", [])]
+        timeouts = [float(item) for item in payload.get("timeouts", [])]
+        request.timeouts = timeouts
+        request.goal = payload["goal"]
+        request.has_start_state = bool(payload.get("has_start_state", False))
+        if request.has_start_state and payload.get("start_state") is not None:
+            request.start_state = payload["start_state"]
+        request.expected_revision = int(payload.get("expected_revision", 0) or 0)
+        request.expected_epoch = int(payload.get("expected_epoch", 0) or 0)
+        request.smooth_ruckig = bool(payload.get("smooth_ruckig", False))
+        request.timeout = float(payload.get("timeout", 0.0) or 0.0)
+        timeout_value = float(request.timeout or 0.0)
+        if timeout_value <= 0.0:
+            timeout_value = 15.0
+        response, error = self._call_service_sync(
+            self._parallel_client,
+            request,
+            timeout=max(20.0, timeout_value + 20.0),
+            service_name="/planning/plan_parallel",
+        )
+        if error or response is None:
+            code = MotionCode.PLANNING_FAILED
+            message = "Сервис параллельного планирования недоступен: " + (
+                error or "нет ответа"
+            )
+            with self._lock:
+                self._record_task_result_locked(
+                    task_id,
+                    state="FAILED",
+                    code=code,
+                    message=message,
+                    result={
+                        "task_id": task_id,
+                        "state": "failed",
+                        "code": code,
+                        "message": message,
+                    },
+                )
+            return
+        snapshot, _snapshot_error = self._get_scene_snapshot(timeout=3.0)
+        candidates = []
+        for candidate in response.candidates:
+            trajectory_id = ""
+            if bool(candidate.success) and snapshot is not None:
+                temporary_plan = PlanRecord()
+                temporary_plan.plan_id = ""
+                temporary_plan.start_joints = (
+                    self.current_joints() or [0.0] * 7
+                )
+                trajectory_id = self._store_planning_trajectory(
+                    temporary_plan,
+                    candidate.trajectory,
+                    snapshot,
+                    format_name="parallel",
+                    message="Траектория кандидата параллельного планирования",
+                )
+            candidates.append({
+                "planner": str(candidate.planner),
+                "pipeline": str(candidate.pipeline),
+                "planner_id": str(candidate.planner_id),
+                "success": bool(candidate.success),
+                "code": str(candidate.code),
+                "message": str(candidate.message),
+                "timed_out": bool(candidate.timed_out),
+                "planning_time": float(candidate.planning_time),
+                "cartesian_fraction": float(candidate.cartesian_fraction),
+                "trajectory_points": int(
+                    len(candidate.trajectory.joint_trajectory.points)
+                ),
+                "trajectory_id": trajectory_id,
+            })
+        success = bool(response.success)
+        code = str(response.code or (MotionCode.OK if success else MotionCode.PLANNING_FAILED))
+        message = str(response.message or "Параллельное планирование завершено")
+        with self._lock:
+            task = self._tasks.get(task_id)
+            canceled = bool(task is not None and task.cancel_requested)
+            state_value = (
+                "CANCELED" if canceled else ("DONE" if success else "FAILED")
+            )
+            public_state = (
+                "canceled" if canceled else ("succeeded" if success else "failed")
+            )
+            result_payload = {
+                "task_id": task_id,
+                "state": public_state,
+                "code": code if not canceled else MotionCode.CANCELED,
+                "message": message,
+                "candidates": candidates,
+                "revision": int(response.revision),
+                "epoch": int(response.epoch),
+            }
+            if candidates:
+                for item in candidates:
+                    if item.get("trajectory_id"):
+                        task_trajectory = str(item["trajectory_id"])
+                        break
+                else:
+                    task_trajectory = ""
+            else:
+                task_trajectory = ""
+            self._record_task_result_locked(
+                task_id,
+                state=state_value,
+                code=str(result_payload["code"]),
+                message=message,
+                trajectory_id=task_trajectory,
+                result=result_payload,
+            )
+
+    def _run_benchmark_task(self, task_id: str, payload: dict) -> None:
+        """Запускает серию сравнения планировщиков через /planning/benchmark/run."""
+        request = RunPlannerBenchmark.Request()
+        request.planners = [str(item) for item in payload.get("planners", [])]
+        request.series_id = str(payload.get("series_id") or task_id)
+        request.goal = payload["goal"]
+        request.has_start_state = bool(payload.get("has_start_state", False))
+        if request.has_start_state and payload.get("start_state") is not None:
+            request.start_state = payload["start_state"]
+        request.expected_revision = int(payload.get("expected_revision", 0) or 0)
+        request.expected_epoch = int(payload.get("expected_epoch", 0) or 0)
+        request.repeats = int(payload.get("repeats", 0) or 0)
+        request.timeout = float(payload.get("timeout", 0.0) or 0.0)
+        with self._lock:
+            self._benchmark_task_series[task_id] = str(request.series_id)
+        repeats = max(1, int(request.repeats or 1))
+        planners_count = max(1, len(request.planners))
+        per_run = float(request.timeout or 5.0)
+        await_timeout = max(30.0, per_run * repeats * planners_count * 2.0 + 30.0)
+        response, error = self._call_service_sync(
+            self._benchmark_client,
+            request,
+            timeout=await_timeout,
+            service_name="/planning/benchmark/run",
+        )
+        if error or response is None:
+            code = "BENCHMARK_FAILED"
+            message = "Сервис сравнения планировщиков недоступен: " + (
+                error or "нет ответа"
+            )
+            with self._lock:
+                self._record_task_result_locked(
+                    task_id,
+                    state="FAILED",
+                    code=code,
+                    message=message,
+                    result={
+                        "task_id": task_id,
+                        "state": "failed",
+                        "code": code,
+                        "message": message,
+                    },
+                )
+            return
+        summary = {}
+        summary_text = str(getattr(response.series, "summary_json", "") or "")
+        if summary_text:
+            try:
+                summary = json.loads(summary_text)
+            except Exception:
+                summary = {}
+        success = bool(response.success)
+        code = str(response.code or ("OK" if success else "BENCHMARK_FAILED"))
+        message = str(response.message or "Серия сравнения планировщиков завершена")
+        series_id = str(response.series_id or request.series_id)
+        with self._lock:
+            task = self._tasks.get(task_id)
+            canceled = bool(task is not None and task.cancel_requested)
+            state_value = (
+                "CANCELED" if canceled else ("DONE" if success else "FAILED")
+            )
+            public_state = (
+                "canceled" if canceled else ("succeeded" if success else "failed")
+            )
+            self._record_task_result_locked(
+                task_id,
+                state=state_value,
+                code=MotionCode.CANCELED if canceled else code,
+                message=message,
+                result={
+                    "task_id": task_id,
+                    "state": public_state,
+                    "code": MotionCode.CANCELED if canceled else code,
+                    "message": message,
+                    "series_id": series_id,
+                    "total_runs": int(response.series.total_runs),
+                    "success_count": int(response.series.success_count),
+                    "failure_count": int(response.series.failure_count),
+                    "timeout_count": int(response.series.timeout_count),
+                    "cancelled_count": int(response.series.cancelled_count),
+                    "success_rate": float(response.series.success_rate),
+                    "summary": summary,
+                },
+            )
+
+    def _handle_get_task(self, request, response):
+        """Обработчик /motion/task/get: состояние и результат задачи."""
+        task_id = str(request.task_id or "").strip()
+        with self._lock:
+            task = self._tasks.get(task_id)
+            task_copy = copy.deepcopy(task) if task is not None else None
+            response.status = self._build_status_locked()
+            if task_copy is None:
+                response.success = False
+                response.code = "TASK_NOT_FOUND"
+                response.message = f"Задача '{task_id}' не найдена у ROS-владельца"
+                response.found = False
+                return response
+            response.found = True
+            response.task = task_copy
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Задача '{task_id}' прочитана"
+        return response
+
+    def _cancel_motion_task_stop(self, task_id: str, reason: str) -> None:
+        """Направляет отмену активной задачи в единый контролируемый останов."""
+        self._request_stop(
+            "stop",
+            reason or f"Отмена задачи {task_id}: контролируемый останов",
+            MotionCode.CANCELED,
+        )
+
+    def _handle_cancel_task(self, request, response):
+        """Обработчик /motion/task/cancel: отмена через единый останов Motion Manager."""
+        task_id = str(request.task_id or "").strip()
+        reason = str(request.reason or "").strip() or (
+            f"Отмена задачи {task_id} из REST API: контролируемый останов"
+        )
+        action = ""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            response.status = self._build_status_locked()
+            if task is None:
+                response.success = False
+                response.code = "TASK_NOT_FOUND"
+                response.message = f"Задача '{task_id}' не найдена у ROS-владельца"
+                response.state = ""
+                return response
+            terminal = {
+                "READY", "DONE", "FAILED", "CANCELED", "STOPPED", "REJECTED",
+                "FAULT", "CANCEL_FAILED",
+            }
+            if task.state in terminal:
+                response.success = False
+                response.code = "TASK_NOT_ACTIVE"
+                response.message = (
+                    f"Задача '{task_id}' уже завершена (состояние {task.state})"
+                )
+                response.state = "canceled" if task.state == "CANCELED" else "failed"
+                response.cancel_requested = bool(task.cancel_requested)
+                response.stop_confirmed = bool(task.state == "CANCELED")
+                response.task = copy.deepcopy(task)
+                return response
+            queued_only = task.state == "QUEUED" or (
+                task_id in self._async_requests and task_id != self._task_id
+            )
+            if queued_only and task.mode != "benchmark":
+                try:
+                    self._async_queue.remove(task_id)
+                except ValueError:
+                    pass
+                self._async_requests.pop(task_id, None)
+                task.cancel_requested = True
+                self._record_task_result_locked(
+                    task_id,
+                    state="CANCELED",
+                    code=MotionCode.CANCELED,
+                    message="Задача отменена до начала выполнения",
+                    result={
+                        "task_id": task_id,
+                        "state": "canceled",
+                        "code": MotionCode.CANCELED,
+                        "message": "Задача отменена до начала выполнения",
+                        "plan_id": str(task.plan_id or ""),
+                        "trajectory_id": str(task.trajectory_id or ""),
+                    },
+                )
+                response.success = True
+                response.code = "CANCELED"
+                response.message = "Задача отменена до начала выполнения"
+                response.state = "canceled"
+                response.cancel_requested = True
+                response.stop_confirmed = True
+                response.task = copy.deepcopy(task)
+                return response
+            if task.mode == "benchmark":
+                if task.cancel_requested:
+                    response.success = True
+                    response.code = "CANCEL_REQUESTED"
+                    response.message = "Отмена серии уже направлена в планировщик"
+                    response.state = "cancel_requested"
+                    response.cancel_requested = True
+                    response.stop_confirmed = False
+                    response.task = copy.deepcopy(task)
+                    return response
+                task.cancel_requested = True
+                response.success = True
+                response.code = "CANCEL_REQUESTED"
+                response.message = (
+                    "Запрос отмены серии направлен в сервис сравнения планировщиков"
+                )
+                response.state = "cancel_requested"
+                response.cancel_requested = True
+                response.stop_confirmed = False
+                response.task = copy.deepcopy(task)
+                action = "benchmark"
+            else:
+                if task_id != self._task_id and self._state not in (
+                    MotionState.PLANNING,
+                    MotionState.EXECUTING,
+                    MotionState.SERVO,
+                    MotionState.STOPPING,
+                ):
+                    response.success = False
+                    response.code = "TASK_NOT_ACTIVE"
+                    response.message = (
+                        f"Задача '{task_id}' не является активной задачей движения"
+                    )
+                    response.state = "failed"
+                    response.task = copy.deepcopy(task)
+                    return response
+                already = bool(task.cancel_requested)
+                task.cancel_requested = True
+                if already and self._state == MotionState.STOPPING:
+                    response.success = True
+                    response.code = "CANCEL_REQUESTED"
+                    response.message = "Отмена уже выполняется: ожидается подтверждение останова"
+                    response.state = "stopping"
+                    response.cancel_requested = True
+                    response.stop_confirmed = bool(self._stop_confirmed)
+                    response.task = copy.deepcopy(task)
+                    return response
+                response.success = True
+                response.code = "CANCEL_REQUESTED"
+                response.message = (
+                    "Отмена задачи направлена в единый контролируемый останов Motion Manager"
+                )
+                response.state = "cancel_requested"
+                response.cancel_requested = True
+                response.stop_confirmed = False
+                response.task = copy.deepcopy(task)
+                action = "motion"
+            stop_confirmed_now = bool(self._stop_confirmed)
+        if action == "motion":
+            threading.Thread(
+                target=self._cancel_motion_task_stop,
+                args=(task_id, reason),
+                daemon=True,
+                name=f"motion_cancel_{task_id}",
+            ).start()
+        elif action == "benchmark":
+            cancel_request = CancelPlannerBenchmark.Request()
+            cancel_request.series_id = str(task_id)
+            cancel_response, cancel_error = self._call_service_sync(
+                self._benchmark_cancel_client,
+                cancel_request,
+                timeout=3.0,
+                service_name="/planning/benchmark/cancel",
+            )
+            if cancel_error or cancel_response is None or not cancel_response.success:
+                with self._lock:
+                    task_entry = self._tasks.get(task_id)
+                    if task_entry is not None:
+                        task_entry.cancel_requested = False
+                    response.success = False
+                    response.code = (
+                        cancel_response.code
+                        if cancel_response is not None and cancel_response.code
+                        else "BENCHMARK_CANCEL_UNAVAILABLE"
+                    )
+                    response.message = (
+                        cancel_response.message
+                        if cancel_response is not None and cancel_response.message
+                        else "Не удалось направить отмену серии сравнения планировщиков"
+                    )
+                    response.state = "running"
+                    response.cancel_requested = False
+            else:
+                response.stop_confirmed = stop_confirmed_now
+        return response
+
+    def _handle_submit_task(self, request, response):
+        """Обработчик /motion/submit_task: постановка задачи движения в очередь."""
+        result = self._enqueue_motion_request(request.request)
+        response.success = bool(result.get("success"))
+        response.code = str(result.get("code") or "")
+        response.message = str(result.get("message") or "")
+        response.task_id = str(result.get("task_id") or "")
+        response.state = str(result.get("state") or "")
+        return response
+
+    def _handle_submit_parallel(self, request, response):
+        """Обработчик /motion/submit_parallel: асинхронные кандидаты планировщиков."""
+        planners = [str(item).strip() for item in request.planners]
+        response.success = False
+        response.task_id = ""
+        response.state = ""
+        if not planners:
+            response.code = "PLANNER_SELECTION_REQUIRED"
+            response.message = "Не выбран ни один планировщик для параллельного планирования"
+            return response
+        if any(item.lower() == "auto" for item in planners):
+            response.code = "PLANNER_NOT_FOUND"
+            response.message = "Автоматический выбор планировщика 'auto' запрещён"
+            return response
+        if len(set(planners)) != len(planners):
+            response.code = "DUPLICATE_PLANNER"
+            response.message = "Список планировщиков содержит дубликаты; укажите каждого один раз"
+            return response
+        goal_type = str(request.goal.type or "").strip().lower()
+        if goal_type not in ("joints", "pose", "named", "cartesian_path", "sequence"):
+            response.code = "INVALID_GOAL_TYPE"
+            response.message = (
+                f"Неизвестный тип цели параллельного планирования: '{request.goal.type}'"
+            )
+            return response
+        payload = {
+            "planners": planners,
+            "timeouts": [float(item) for item in request.timeouts],
+            "goal": copy.deepcopy(request.goal),
+            "has_start_state": bool(request.has_start_state),
+            "start_state": copy.deepcopy(request.start_state),
+            "expected_revision": int(request.expected_revision),
+            "expected_epoch": int(request.expected_epoch),
+            "smooth_ruckig": bool(request.smooth_ruckig),
+            "timeout": float(request.timeout),
+        }
+        with self._async_condition:
+            if self._state == MotionState.FAULT:
+                response.code = "FAULT_STATE"
+                response.message = "Motion Manager в состоянии FAULT: выполните reset_fault"
+                return response
+            task_id = self._create_task_locked(
+                mode="parallel",
+                source="web",
+                target_type="parallel",
+                state="QUEUED",
+            )
+            self._record_task_result_locked(
+                task_id,
+                state="QUEUED",
+                code="QUEUED",
+                message="Задача параллельного планирования поставлена в очередь",
+                result={
+                    "task_id": task_id,
+                    "state": "queued",
+                    "code": "QUEUED",
+                    "message": "Задача параллельного планирования поставлена в очередь",
+                },
+            )
+            self._async_requests[task_id] = ("parallel", payload)
+            self._async_queue.append(task_id)
+            self._ensure_async_worker_locked()
+            self._async_condition.notify_all()
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Задача параллельного планирования {task_id} поставлена в очередь"
+        response.task_id = task_id
+        response.state = "queued"
+        return response
+
+    def _handle_submit_benchmark(self, request, response):
+        """Обработчик /motion/submit_benchmark: асинхронная серия сравнения."""
+        planners = [str(item).strip() for item in request.planners]
+        response.success = False
+        response.task_id = ""
+        response.state = ""
+        if not planners:
+            response.code = "PLANNER_SELECTION_REQUIRED"
+            response.message = "Не выбран ни один планировщик для сравнения"
+            return response
+        if any(item.lower() == "auto" for item in planners):
+            response.code = "PLANNER_NOT_FOUND"
+            response.message = "Автоматический выбор планировщика 'auto' запрещён"
+            return response
+        if len(set(planners)) != len(planners):
+            response.code = "DUPLICATE_PLANNER"
+            response.message = "Список планировщиков содержит дубликаты; укажите каждого один раз"
+            return response
+        goal_type = str(request.goal.type or "").strip().lower()
+        if goal_type not in ("joints", "pose", "named"):
+            response.code = "INVALID_GOAL_TYPE"
+            response.message = (
+                "Сравнение планировщиков поддерживает цели joints, pose и named"
+            )
+            return response
+        payload = {
+            "planners": planners,
+            "series_id": str(request.series_id or ""),
+            "goal": copy.deepcopy(request.goal),
+            "has_start_state": bool(request.has_start_state),
+            "start_state": copy.deepcopy(request.start_state),
+            "expected_revision": int(request.expected_revision),
+            "expected_epoch": int(request.expected_epoch),
+            "repeats": int(request.repeats),
+            "timeout": float(request.timeout),
+        }
+        with self._async_condition:
+            if self._state == MotionState.FAULT:
+                response.code = "FAULT_STATE"
+                response.message = "Motion Manager в состоянии FAULT: выполните reset_fault"
+                return response
+            task_id = self._create_task_locked(
+                mode="benchmark",
+                source="web",
+                target_type="benchmark",
+                state="QUEUED",
+            )
+            payload["series_id"] = payload["series_id"] or task_id
+            self._record_task_result_locked(
+                task_id,
+                state="QUEUED",
+                code="QUEUED",
+                message="Задача сравнения планировщиков поставлена в очередь",
+                result={
+                    "task_id": task_id,
+                    "state": "queued",
+                    "code": "QUEUED",
+                    "message": "Задача сравнения планировщиков поставлена в очередь",
+                    "series_id": payload["series_id"],
+                },
+            )
+            self._async_requests[task_id] = ("benchmark", payload)
+            self._async_queue.append(task_id)
+            self._ensure_async_worker_locked()
+            self._async_condition.notify_all()
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Задача сравнения планировщиков {task_id} поставлена в очередь"
+        response.task_id = task_id
+        response.state = "queued"
+        return response
+
+    def _handle_execute_trajectory_task(self, request, response):
+        """Обработчик /motion/trajectories/execute_task: асинхронное исполнение версии."""
+        trajectory_id = str(request.trajectory_id or "").strip()
+        mode = str(request.mode or "plan_and_execute").strip().lower()
+        source = str(request.source or "web:trajectory").strip() or "web:trajectory"
+        response.success = False
+        response.task_id = ""
+        response.plan_id = ""
+        response.state = self._state
+        response.trajectory_id = trajectory_id
+        if mode not in ("plan_only", "plan_and_execute"):
+            response.code = MotionCode.INVALID_MODE
+            response.message = (
+                f"Неизвестный режим исполнения '{request.mode}': "
+                "допустимы plan_only и plan_and_execute"
+            )
+            return response
+        with self._lock:
+            record = self._trajectories.get(trajectory_id)
+            record_copy = copy.deepcopy(record) if record is not None else None
+        if record_copy is None:
+            response.code = "TRAJECTORY_NOT_FOUND"
+            response.message = (
+                f"Версия траектории '{trajectory_id}' не найдена в хранилище Motion Manager"
+            )
+            return response
+        if bool(request.authorize):
+            auth_request = AuthorizeTrajectory.Request()
+            auth_request.trajectory_id = trajectory_id
+            auth_request.source = source
+            auth_response = AuthorizeTrajectory.Response()
+            self._handle_authorize_trajectory(auth_request, auth_response)
+            if not auth_response.success:
+                response.code = str(auth_response.code)
+                response.message = str(auth_response.message)
+                response.state = self._state
+                return response
+            with self._lock:
+                record_now = self._trajectories.get(trajectory_id)
+                if record_now is not None:
+                    record_copy = copy.deepcopy(record_now)
+        if not record_copy.execution_authorized:
+            response.code = "EXECUTION_NOT_AUTHORIZED"
+            response.message = (
+                f"Версия траектории '{trajectory_id}' не имеет разрешения на исполнение: "
+                "сначала выполните проверку этой версии"
+            )
+            return response
+        ok, code, message, snapshot = self._trajectory_recheck(record_copy)
+        if not ok:
+            self._note_trajectory_failure(trajectory_id, code, message)
+            response.code = code
+            response.message = message
+            response.state = self._state
+            return response
+        motion = MotionRequest()
+        motion.mode = "plan_only" if mode == "plan_only" else "plan_and_execute"
+        motion.source = source
+        motion.expected_revision = int(snapshot.revision)
+        motion.expected_epoch = int(snapshot.epoch)
+        goal = MotionGoal()
+        goal.type = "trajectory"
+        try:
+            goal.trajectory = trajectory_store.to_robot_trajectory(
+                trajectory_store.record_to_data(record_copy)
+            )
+        except Exception as exc:
+            response.code = "INVALID_TRAJECTORY"
+            response.message = f"Не удалось подготовить траекторию к исполнению: {exc}"
+            return response
+        motion.goal = goal
+        outcome = self._enqueue_motion_request(motion, trajectory_id=trajectory_id)
+        if outcome.get("success"):
+            task_id = str(outcome.get("task_id") or "")
+            response.success = True
+            response.code = str(outcome.get("code") or MotionCode.OK)
+            response.message = str(outcome.get("message") or "")
+            response.task_id = task_id
+            response.state = str(outcome.get("state") or "queued")
+        else:
+            response.success = False
+            response.code = str(outcome.get("code") or MotionCode.INVALID_REQUEST)
+            response.message = str(outcome.get("message") or "")
+            response.state = str(outcome.get("state") or self._state)
+        return response
+
+    def _handle_get_controllers(self, request, response):
+        """Обработчик /motion/controllers: контроллеры привода в домене привода."""
+        response.success = False
+        response.code = MotionCode.DRIVER_UNAVAILABLE
+        response.message = "Внутренний шлюз привода недоступен"
+        gateway = self._gateway
+        if gateway is None:
+            return response
+        items, code, message = gateway.list_controllers()
+        response.names = [name for name, _state, _kind in items]
+        response.states = [state for _name, state, _kind in items]
+        response.types = [kind for _name, _state, kind in items]
+        response.code = code
+        response.message = message
+        response.success = code == MotionCode.OK
+        return response
+
+    # ------------------------------------------------------------------
     # Планирование и единый запрос движения
     # ------------------------------------------------------------------
 
@@ -4047,6 +5157,18 @@ class MotionManager(Node):
                 return None, MotionCode.INVALID_REQUEST, "Кватернион позы цели имеет нулевую длину"
             planning_goal.type = "pose"
             planning_goal.pose = pose
+            planning_goal.has_center = bool(getattr(goal, "has_center", False))
+            if planning_goal.has_center:
+                planning_goal.center = copy.deepcopy(goal.center)
+                if not planning_goal.center.header.frame_id:
+                    planning_goal.center.header.frame_id = pose.header.frame_id
+            planning_goal.has_intermediate = bool(
+                getattr(goal, "has_intermediate", False)
+            )
+            if planning_goal.has_intermediate:
+                planning_goal.intermediate = copy.deepcopy(goal.intermediate)
+                if not planning_goal.intermediate.header.frame_id:
+                    planning_goal.intermediate.header.frame_id = pose.header.frame_id
         elif goal_type == "relative":
             current_q = self.current_joints()
             if current_q is None:
@@ -4315,11 +5437,33 @@ class MotionManager(Node):
         }
         return result
 
-    def _submit_request(self, request: MotionRequest) -> dict:
+    def _submit_request(self, request: MotionRequest, existing_task_id: Optional[str] = None) -> dict:
         """Общая реализация режимов plan_only/plan_and_execute/execute."""
         mode = str(request.mode or "").strip().lower()
+
+        def reject_request(code: str, message: str, state: str, **extra):
+            result = self._reject_result(code, message, state, **extra)
+            if existing_task_id:
+                tid = str(extra.get("task_id") or existing_task_id)
+                result["task_id"] = tid
+                with self._lock:
+                    self._record_task_result_locked(
+                        existing_task_id,
+                        state="FAILED",
+                        code=str(code),
+                        message=str(message),
+                        plan_id=str(extra.get("plan_id") or "") or None,
+                        result={
+                            "task_id": tid,
+                            "state": "failed",
+                            "code": str(code),
+                            "message": str(message),
+                        },
+                    )
+            return result
+
         if mode not in ("plan_only", "plan_and_execute", "execute"):
-            return self._reject_result(
+            return reject_request(
                 MotionCode.INVALID_MODE,
                 (
                     f"Неизвестный режим исполнения '{request.mode}': "
@@ -4328,22 +5472,32 @@ class MotionManager(Node):
                 self._state,
             )
         if mode == "execute":
+            if existing_task_id:
+                result = self._execute_stored_request(request)
+                if existing_task_id:
+                    result["task_id"] = existing_task_id
+                    with self._lock:
+                        if str(result.get("code")) == MotionCode.OK or result.get("success"):
+                            pass
+                return result
             return self._execute_stored_request(request)
         source = str(request.source or "ros").strip() or "ros"
         goal_type = str(request.goal.type or "target").strip().lower() or "target"
         with self._lock:
             locked_now = bool(self._locked or self._state == MotionState.LOCKED)
         if locked_now and mode == "plan_only":
-            return self._plan_only_while_locked(request, source, goal_type)
+            return self._plan_only_while_locked(
+                request, source, goal_type, existing_task_id=existing_task_id
+            )
         with self._lock:
             if self._locked or self._state == MotionState.LOCKED:
-                return self._reject_result(
+                return reject_request(
                     MotionCode.MOTION_LOCKED,
                     "Движение заблокировано Motion Manager: выполните unlock",
                     self._state,
                 )
             if self._state == MotionState.FAULT:
-                return self._reject_result(
+                return reject_request(
                     "FAULT_STATE",
                     "Motion Manager в состоянии FAULT: выполните reset_fault",
                     self._state,
@@ -4364,11 +5518,21 @@ class MotionManager(Node):
                     f"'{self._task_id}' (состояние {self._state}, режим {self._mode}); "
                     "запрос отклонён без отложенного запуска"
                 )
-                return self._reject_result(code, message, self._state)
+                return reject_request(code, message, self._state)
             previous_state = self._state
-            task_id = self._create_task_locked(
-                mode=mode, source=source, target_type=goal_type, state=MotionState.PLANNING
-            )
+            if existing_task_id and existing_task_id in self._tasks:
+                task_id = existing_task_id
+                self._record_task_result_locked(
+                    task_id,
+                    state=MotionState.PLANNING,
+                    code="PLANNING",
+                    message=f"Планирование задачи {task_id} целью '{goal_type}'",
+                    plan_id="",
+                )
+            else:
+                task_id = self._create_task_locked(
+                    mode=mode, source=source, target_type=goal_type, state=MotionState.PLANNING
+                )
             self._task_id = task_id
             self._state = MotionState.PLANNING
             self._owner = task_id
@@ -4397,8 +5561,12 @@ class MotionManager(Node):
                 self._message = message
                 self._owner = ""
                 self._source = ""
-                self._update_task_locked(
-                    task_id, state="FAILED", code=code, message=message
+                self._record_task_result_locked(
+                    task_id, state="FAILED", code=code, message=message,
+                    result={
+                        "task_id": task_id, "state": "failed",
+                        "code": code, "message": message,
+                    },
                 )
             self._publish_status()
             return {
@@ -4408,6 +5576,7 @@ class MotionManager(Node):
                 "state": self._state,
                 "task_id": task_id,
                 "plan_id": "",
+                "trajectory_id": "",
                 "candidate": candidate or PlanCandidate(),
                 "plan": PlanRecord(),
             }
@@ -4440,6 +5609,21 @@ class MotionManager(Node):
                 code=MotionCode.OK,
                 message="План сохранён",
             )
+        with self._lock:
+            existing_task = self._tasks.get(task_id)
+            existing_trajectory_id = (
+                str(existing_task.trajectory_id) if existing_task is not None else ""
+            )
+        if goal_type == "trajectory":
+            plan_trajectory_id = existing_trajectory_id
+        else:
+            plan_trajectory_id = self._store_planning_trajectory(
+                plan, trajectory, snapshot, format_name="plan",
+                message="Траектория сохранена по результату планирования Motion Manager",
+            )
+        if plan_trajectory_id:
+            with self._lock:
+                self._record_task_result_locked(task_id, trajectory_id=plan_trajectory_id)
         if mode == "plan_only":
             with self._lock:
                 self._state = MotionState.READY
@@ -4449,12 +5633,23 @@ class MotionManager(Node):
                     f"План {plan.plan_id} сохранён (plan_only); "
                     "команды приводу не отправлялись"
                 )
-                self._update_task_locked(
+                self._record_task_result_locked(
                     task_id,
                     state=MotionState.READY,
                     plan_id=plan.plan_id,
+                    trajectory_id=plan_trajectory_id,
                     code=MotionCode.OK,
                     message=self._message,
+                    result={
+                        "task_id": task_id,
+                        "state": "succeeded",
+                        "code": MotionCode.OK,
+                        "message": self._message,
+                        "plan_id": plan.plan_id,
+                        "trajectory_id": plan_trajectory_id,
+                        "target_type": goal_type,
+                        "mode": "plan_only",
+                    },
                 )
             self._publish_status()
             return {
@@ -4464,6 +5659,7 @@ class MotionManager(Node):
                 "state": MotionState.READY,
                 "task_id": task_id,
                 "plan_id": plan.plan_id,
+                "trajectory_id": plan_trajectory_id,
                 "candidate": candidate,
                 "plan": plan,
             }
@@ -4488,18 +5684,33 @@ class MotionManager(Node):
             self._plan_id = plan.plan_id
             self._code = "EXECUTING"
             self._message = f"Исполнение плана {plan.plan_id} (задача {task_id})"
-            self._update_task_locked(
+            self._record_task_result_locked(
                 task_id,
                 state=MotionState.EXECUTING,
                 plan_id=plan.plan_id,
+                trajectory_id=plan_trajectory_id,
                 code="EXECUTING",
                 message=self._message,
+                result={
+                    "task_id": task_id,
+                    "state": "running",
+                    "code": "EXECUTING",
+                    "message": self._message,
+                    "plan_id": plan.plan_id,
+                    "trajectory_id": plan_trajectory_id,
+                    "target_type": goal_type,
+                    "mode": mode,
+                },
             )
         self._publish_status()
         return self._run_plan(plan, task_id, mode, source, candidate)
 
     def _plan_only_while_locked(
-        self, request: MotionRequest, source: str, goal_type: str
+        self,
+        request: MotionRequest,
+        source: str,
+        goal_type: str,
+        existing_task_id: Optional[str] = None,
     ) -> dict:
         """Планирует без движения в LOCKED, не снимая блокировку и не меняя состояние."""
         with self._lock:
@@ -4509,12 +5720,21 @@ class MotionManager(Node):
                     "Движение заблокировано Motion Manager: выполните unlock",
                     self._state,
                 )
-            task_id = self._create_task_locked(
-                mode="plan_only",
-                source=source,
-                target_type=goal_type,
-                state=MotionState.PLANNING,
-            )
+            if existing_task_id and existing_task_id in self._tasks:
+                task_id = existing_task_id
+                self._record_task_result_locked(
+                    task_id,
+                    state=MotionState.PLANNING,
+                    code="PLANNING",
+                    message=f"Планирование задачи {task_id} целью '{goal_type}'",
+                )
+            else:
+                task_id = self._create_task_locked(
+                    mode="plan_only",
+                    source=source,
+                    target_type=goal_type,
+                    state=MotionState.PLANNING,
+                )
             previous_task = self._task_id
             previous_code = self._code
             previous_message = self._message
@@ -4531,8 +5751,12 @@ class MotionManager(Node):
                 self._task_id = previous_task
                 self._code = previous_code
                 self._message = previous_message
-                self._update_task_locked(
-                    task_id, state="FAILED", code=code, message=message
+                self._record_task_result_locked(
+                    task_id, state="FAILED", code=code, message=message,
+                    result={
+                        "task_id": task_id, "state": "failed",
+                        "code": code, "message": message,
+                    },
                 )
             self._publish_status()
             return {
@@ -4542,6 +5766,7 @@ class MotionManager(Node):
                 "state": self._state,
                 "task_id": task_id,
                 "plan_id": "",
+                "trajectory_id": "",
                 "candidate": candidate or PlanCandidate(),
                 "plan": PlanRecord(),
             }
@@ -4562,6 +5787,10 @@ class MotionManager(Node):
         plan.message = "План проверен и сохранён Motion Manager без исполнения"
         plan.trajectory = copy.deepcopy(trajectory)
         plan.scene_snapshot = copy.deepcopy(snapshot.scene)
+        plan_trajectory_id = self._store_planning_trajectory(
+            plan, trajectory, snapshot, format_name="plan",
+            message="Траектория сохранена по результату планирования Motion Manager",
+        )
         with self._lock:
             self._plans[plan.plan_id] = copy.deepcopy(plan)
             self._plan_order.append(plan.plan_id)
@@ -4572,12 +5801,24 @@ class MotionManager(Node):
                 f"План {plan.plan_id} сохранён (plan_only) в состоянии LOCKED; "
                 "команды приводу не отправлялись, блокировка сохранена"
             )
-            self._update_task_locked(
+            self._record_task_result_locked(
                 task_id,
                 state=MotionState.READY,
                 plan_id=plan.plan_id,
+                trajectory_id=plan_trajectory_id,
                 code=MotionCode.OK,
                 message=self._message,
+                result={
+                    "task_id": task_id,
+                    "state": "succeeded",
+                    "code": MotionCode.OK,
+                    "message": self._message,
+                    "plan_id": plan.plan_id,
+                    "trajectory_id": plan_trajectory_id,
+                    "target_type": goal_type,
+                    "mode": "plan_only",
+                    "locked": True,
+                },
             )
         self._publish_status()
         return {
@@ -4587,6 +5828,7 @@ class MotionManager(Node):
             "state": MotionState.LOCKED,
             "task_id": task_id,
             "plan_id": plan.plan_id,
+            "trajectory_id": plan_trajectory_id,
             "candidate": candidate,
             "plan": plan,
         }
@@ -4896,12 +6138,38 @@ class MotionManager(Node):
                     self._message = message or "Исполнение плана остановлено"
                     self._owner = ""
                 task = self._tasks.get(task_id)
-                if task is not None and task.state == MotionState.EXECUTING:
-                    self._update_task_locked(
+                if task is not None and task.state in (
+                    MotionState.EXECUTING,
+                    MotionState.PLANNING,
+                ):
+                    canceled = bool(task.cancel_requested)
+                    if canceled:
+                        state_value = "STOPPING"
+                        code_value = "CANCEL_REQUESTED"
+                        message_value = (
+                            "Отмена запрошена: ожидается подтверждение контролируемого останова"
+                        )
+                        public_state = "cancel_requested"
+                    else:
+                        state_value = "STOPPED"
+                        code_value = MotionCode.STOPPED
+                        message_value = (
+                            "Исполнение плана остановлено контролируемым остановом"
+                        )
+                        public_state = "failed"
+                    self._record_task_result_locked(
                         task_id,
-                        state="STOPPED",
-                        code=MotionCode.STOPPED,
-                        message="Исполнение плана остановлено контролируемым остановом",
+                        state=state_value,
+                        code=code_value,
+                        message=message_value,
+                        result={
+                            "task_id": task_id,
+                            "state": public_state,
+                            "code": code_value,
+                            "message": message_value,
+                            "plan_id": plan.plan_id,
+                            "trajectory_id": str(task.trajectory_id or ""),
+                        },
                     )
                 state_now = self._state
             self._publish_status()
@@ -4925,13 +6193,42 @@ class MotionManager(Node):
                 self._source = ""
                 self._active_servo_stream = ""
                 self._servo_deadline = 0.0
-                self._update_task_locked(
-                    task_id,
-                    state="DONE",
-                    plan_id=plan.plan_id,
-                    code=MotionCode.OK,
-                    message=self._message,
-                )
+                task = self._tasks.get(task_id)
+                trajectory_value = str(task.trajectory_id) if task is not None else ""
+                if task is not None and task.cancel_requested and self._stop_confirmed:
+                    self._record_task_result_locked(
+                        task_id,
+                        state="CANCELED",
+                        plan_id=plan.plan_id,
+                        code=MotionCode.CANCELED,
+                        message="Задача отменена: контролируемый останов подтверждён",
+                        result={
+                            "task_id": task_id,
+                            "state": "canceled",
+                            "code": MotionCode.CANCELED,
+                            "message": "Задача отменена: контролируемый останов подтверждён",
+                            "plan_id": plan.plan_id,
+                            "trajectory_id": trajectory_value,
+                        },
+                    )
+                else:
+                    self._record_task_result_locked(
+                        task_id,
+                        state="DONE",
+                        plan_id=plan.plan_id,
+                        code=MotionCode.OK,
+                        message=self._message,
+                        result={
+                            "task_id": task_id,
+                            "state": "succeeded",
+                            "code": MotionCode.OK,
+                            "message": self._message,
+                            "plan_id": plan.plan_id,
+                            "trajectory_id": trajectory_value,
+                            "mode": mode,
+                            "source": source,
+                        },
+                    )
                 state_now = self._state
                 code_now = self._code
                 message_now = self._message
@@ -4999,6 +6296,7 @@ class MotionManager(Node):
         response.plan_id = result["plan_id"]
         response.candidate = result["candidate"]
         response.plan = result["plan"]
+        response.trajectory_id = str(result.get("trajectory_id") or "")
         with self._lock:
             response.status = self._build_status_locked()
         return response
@@ -5107,6 +6405,47 @@ class MotionManager(Node):
     def _new_trajectory_id(self) -> str:
         """Создаёт уникальный идентификатор неизменяемой версии траектории."""
         return f"traj-{uuid.uuid4().hex[:16]}"
+
+    def _store_planning_trajectory(
+        self,
+        plan: PlanRecord,
+        trajectory,
+        snapshot,
+        *,
+        task_id: str = "",
+        format_name: str = "plan",
+        message: str = "Траектория сохранена по результату планирования",
+    ) -> str:
+        """Сохраняет построенную траекторию как версию хранилища Motion Manager."""
+        if snapshot is None or trajectory is None:
+            return ""
+        try:
+            data = trajectory_store.from_robot_trajectory(copy.deepcopy(trajectory))
+            data.ensure_shapes()
+            record = self._build_trajectory_record(
+                data,
+                format_name=format_name,
+                snapshot=snapshot,
+                execution_authorized=False,
+                message=message,
+            )
+            record.start_joints = [float(v) for v in plan.start_joints]
+            with self._lock:
+                self._trajectories[record.id] = copy.deepcopy(record)
+                self._trajectory_order.append(record.id)
+            if task_id:
+                with self._lock:
+                    self._record_task_result_locked(
+                        task_id,
+                        trajectory_id=record.id,
+                        plan_id=plan.plan_id,
+                    )
+            return str(record.id)
+        except Exception as exc:
+            self.get_logger().warn(
+                f"Не удалось сохранить траекторию результата планирования: {exc}"
+            )
+            return ""
 
     def _revoke_all_trajectory_authorizations_locked(self, reason: str) -> None:
         """Отменяет разрешения на исполнение всех сохранённых версий под блокировкой."""

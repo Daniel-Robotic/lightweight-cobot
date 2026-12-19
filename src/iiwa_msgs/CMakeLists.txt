@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.8)
 project(iiwa_msgs)
 
-# Генерируемый код типов сообщений компилируется заметно быстрее с -O1,
-# сохраняя Release-сборку и функциональность сериализации.
+# Генерируемый код типов сообщений — это структуры сериализации; при -O0
+# он компилируется существенно быстрее, не меняя функциональность и
+# оставляя тип сборки Release. Это важно для чистых установок интерфейсов.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-  set(CMAKE_C_FLAGS_RELEASE "-O1 -DNDEBUG")
-  set(CMAKE_CXX_FLAGS_RELEASE "-O1 -DNDEBUG")
+  set(CMAKE_C_FLAGS_RELEASE "-O0 -DNDEBUG")
+  set(CMAKE_CXX_FLAGS_RELEASE "-O0 -DNDEBUG")
 endif()
 
 find_package(ament_cmake REQUIRED)
@@ -68,6 +69,13 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GetMotionStatus.srv"
   "srv/ControlMotion.srv"
   "srv/SubmitMotion.srv"
+  "srv/SubmitMotionTask.srv"
+  "srv/SubmitParallelTask.srv"
+  "srv/SubmitBenchmarkTask.srv"
+  "srv/ExecuteTrajectoryTask.srv"
+  "srv/GetMotionTask.srv"
+  "srv/CancelMotionTask.srv"
+  "srv/GetMotionControllers.srv"
   "srv/ManagePlan.srv"
   "srv/ListMotionTasks.srv"
   "srv/StartServo.srv"

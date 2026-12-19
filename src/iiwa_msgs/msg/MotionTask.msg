@@ -18,3 +18,10 @@ string message
 builtin_interfaces/Time created_at
 # Время последнего изменения задачи
 builtin_interfaces/Time updated_at
+
+# Запрошена отмена задачи; canceled выдаётся только после подтверждения останова
+bool cancel_requested
+# Связанная версия траектории в хранилище Motion Manager
+string trajectory_id
+# Результат задачи в JSON для отдельной выдачи результата
+string result_json

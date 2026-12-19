@@ -61,3 +61,6 @@ bool safety_stop_confirmed
 uint64 motion_epoch
 # Идентификатор последней записанной трассы
 string trace_id
+
+# Имя активного инструмента
+string tool_name

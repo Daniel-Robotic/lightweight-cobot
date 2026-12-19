@@ -1,0 +1,17 @@
+# Асинхронный параллельный расчёт кандидатов через Motion Manager
+string[] planners
+float64[] timeouts
+iiwa_msgs/PlanningGoal goal
+bool has_start_state
+moveit_msgs/RobotState start_state
+uint32 expected_revision
+uint32 expected_epoch
+bool smooth_ruckig
+float64 timeout
+---
+# Задача принята в очередь
+bool success
+string code
+string message
+string task_id
+string state

@@ -1,0 +1,12 @@
+# Отмена задачи Motion Manager через единый контролируемый останов
+string task_id
+string reason
+---
+bool success
+string code
+string message
+string state
+bool cancel_requested
+bool stop_confirmed
+iiwa_msgs/MotionTask task
+iiwa_msgs/MotionStatus status

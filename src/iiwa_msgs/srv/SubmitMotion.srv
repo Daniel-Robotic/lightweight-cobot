@@ -10,3 +10,5 @@ string plan_id
 iiwa_msgs/PlanCandidate candidate
 iiwa_msgs/PlanRecord plan
 iiwa_msgs/MotionStatus status
+# Идентификатор версии траектории, созданной по результату планирования
+string trajectory_id

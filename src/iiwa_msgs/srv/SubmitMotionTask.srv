@@ -1,0 +1,11 @@
+# Асинхронная постановка задачи движения в Motion Manager
+iiwa_msgs/MotionRequest request
+---
+# Задача принята в очередь
+bool success
+string code
+string message
+# Идентификатор задачи, созданный Motion Manager
+string task_id
+# Состояние задачи: queued | running | succeeded | failed | canceled
+string state

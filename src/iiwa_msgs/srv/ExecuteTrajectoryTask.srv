@@ -1,0 +1,14 @@
+# Асинхронное исполнение сохранённой траектории через Motion Manager
+string trajectory_id
+string mode
+string source
+# Выдать разрешение на исполнение после повторной проверки
+bool authorize
+---
+bool success
+string code
+string message
+string task_id
+string state
+string plan_id
+string trajectory_id

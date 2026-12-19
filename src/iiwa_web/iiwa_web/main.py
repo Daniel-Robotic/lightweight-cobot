@@ -1,59 +1,117 @@
-import threading
-from contextlib import asynccontextmanager
+"""Точка входа веб-сервера iiwa_web с версионированным REST API /api/v1.
 
-import rclpy
-import uvicorn
+Все операции выполняются через единый асинхронный ROS-мост и
+маршрутизаторы по областям; старые маршруты без /api/v1 удалены.
+"""
+
+from __future__ import annotations
+
 from fastapi import FastAPI
-from fastmcp import FastMCP
-from sensor_msgs.msg import JointState
+import uvicorn
 
-from .dynamic_router import build_dynamic_router
-from .ros_node import CobotWebNode, get_bridge, set_bridge
-from . import runner, trajectory, positions
+from .config_loader import load_api_catalog
+from .errors import install_error_handlers
+from .ros_node import get_bridge, init_ros_node, shutdown_ros_node
+from .routers import (
+    benchmarks,
+    cameras,
+    kinematics,
+    motion,
+    planners,
+    positions,
+    robot,
+    scene,
+    servo,
+    simulation,
+    system,
+    tasks,
+    tools,
+    trajectories,
+    ws,
+)
+from .trajectory import request_motion_stop  # noqa: F401 - совместимый адаптер
+
+
+def _catalog_tags() -> list[dict[str, str]]:
+    """Формирует русские описания тегов OpenAPI из api_endpoints.yaml."""
+    try:
+        catalog = load_api_catalog()
+    except Exception:
+        catalog = {}
+    groups = catalog.get("groups", {}) if isinstance(catalog, dict) else {}
+    tags: list[dict[str, str]] = []
+    if isinstance(groups, dict):
+        for name, data in groups.items():
+            if isinstance(data, dict):
+                tags.append(
+                    {
+                        "name": str(name),
+                        "description": str(data.get("description", "")),
+                    }
+                )
+    return tags
+
+
+def create_app() -> FastAPI:
+    """Создаёт приложение FastAPI со всеми 14 группами /api/v1 и WebSocket."""
+    app = FastAPI(
+        title="REST API управления роботом KUKA iiwa 7 (версия /api/v1)",
+        description=(
+            "Версионированный REST API и WebSocket для управления симуляцией "
+            "KUKA LBR iiwa 7 R800. Все величины в SI: метры, радианы, секунды. "
+            "Ориентация задаётся углами KUKA ABC (ZYX) в радианах. "
+            "Долгие операции возвращают 202 и task_id ROS-владельца; "
+            "статус и результат доступны отдельно в группе tasks. "
+            "WebSocket: /api/v1/ws/telemetry, /api/v1/ws/cameras/{id}/{stream}, "
+            "/api/v1/ws/servo."
+        ),
+        version="1.0.0",
+        openapi_url="/openapi.json",
+        docs_url="/docs",
+        redoc_url=None,
+        openapi_tags=_catalog_tags(),
+    )
+    install_error_handlers(app)
+    for module in (
+        system,
+        robot,
+        motion,
+        planners,
+        kinematics,
+        servo,
+        trajectories,
+        scene,
+        simulation,
+        cameras,
+        tools,
+        positions,
+        benchmarks,
+        tasks,
+    ):
+        app.include_router(module.router)
+    app.include_router(ws.router)
+    return app
 
 
 def main():
-    rclpy.init()
-    node = CobotWebNode()
-    set_bridge(node)
-    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
-
-    host = node.get_parameter('host').value
-    port = node.get_parameter('port').value
-    endpoints_path = node.get_parameter('endpoints_path').value or None
-    joint_limits_path = node.get_parameter('joint_limits_path').value or None
-
-    positions.init()
-
-    _schema_app = FastAPI()
-    _schema_app.include_router(build_dynamic_router(endpoints_path, joint_limits_path))
-    _schema_app.include_router(runner.router)
-    _schema_app.include_router(trajectory.router)
-    _schema_app.include_router(positions.router)
-
-    mcp = FastMCP.from_fastapi(app=_schema_app)
-    mcp_http = mcp.http_app(path='/mcp')
-
-    @asynccontextmanager
-    async def lifespan(_: FastAPI):
-        async with mcp_http.router.lifespan_context(_):
-            get_bridge().subscribe("/joint_states", JointState)
-            yield
-
-    app = FastAPI(lifespan=lifespan)
-    app.include_router(build_dynamic_router(endpoints_path, joint_limits_path))
-    app.include_router(runner.router)
-    app.include_router(trajectory.router)
-    app.include_router(positions.router)
-    app.mount("/mcp", mcp_http)
-
-    @app.post("/stop", tags=["stop"], summary="Единый останов через Motion Manager")
-    def stop_all():
-        result = trajectory.request_motion_stop()
-        runner.stop_if_running()
-        return {"status": "stopped" if result.get("success") else "failed", **result}
-
-    uvicorn.run(app, host=host, port=port)
+    """Запускает ROS-мост и HTTP-сервер /api/v1."""
+    node = init_ros_node()
+    host = node.get_parameter("host").value
+    port = int(node.get_parameter("port").value)
+    app = create_app()
+    try:
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            log_level="info",
+            ws_ping_interval=1.0,
+            ws_ping_timeout=1.0,
+            ws_max_queue=4,
+            ws_max_size=32 * 1024 * 1024,
+        )
+    finally:
+        shutdown_ros_node()
 
 
 if __name__ == "__main__":

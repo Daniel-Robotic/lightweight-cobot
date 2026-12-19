@@ -239,11 +239,8 @@ class ReadinessWatchdog(Node):
 
     def _poll(self) -> None:
         """Запрашивает controller_manager и проверяет готовность либо таймаут."""
-        if self._manager.service_is_ready() and not self._list_pending:
-            self._list_pending = True
-            future = self._manager.call_async(ListControllers.Request())
-            future.add_done_callback(self._controllers_response)
-
+        if self.ready or self.failure_reason is not None:
+            return
         missing = self._missing_conditions()
         if not missing:
             self.ready = True
@@ -252,6 +249,12 @@ class ReadinessWatchdog(Node):
                 "iiwa_arm_controller и joint_state_broadcaster активны."
             )
             return
+        # Не запускаем новый запрос после достижения готовности: висящий
+        # клиентский запрос мог бы задержать штатное завершение сторожа.
+        if self._manager.service_is_ready() and not self._list_pending:
+            self._list_pending = True
+            future = self._manager.call_async(ListControllers.Request())
+            future.add_done_callback(self._controllers_response)
 
         elapsed = time.monotonic() - self.started_at
         if elapsed >= self.timeout:
