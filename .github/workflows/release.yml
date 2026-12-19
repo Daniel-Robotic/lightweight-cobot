@@ -1,0 +1,292 @@
+name: Сборка и доставка
+
+on:
+  pull_request:
+  push:
+    branches:
+      - dev
+      - master
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  plan:
+    name: План событий и меток
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.plan.outputs.revision }}
+      version: ${{ steps.plan.outputs.version }}
+      build_type: ${{ steps.plan.outputs.build_type }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Вычислить план сборки и доставки
+        id: plan
+        env:
+          PR_FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          PR_REPO_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+          REPO_IS_FORK: ${{ github.event.repository.fork }}
+        run: |
+          set -euo pipefail
+          args=(plan --platform github --owner "${{ github.repository_owner }}" --output dist/plan/plan.json --github-output "$GITHUB_OUTPUT")
+          if [ "${PR_FROM_FORK}" = "true" ] || [ "${PR_REPO_FORK}" = "true" ]; then
+            args+=(--is-fork)
+          fi
+          if [ "${REPO_IS_FORK}" = "true" ]; then
+            args+=(--repository-fork)
+          fi
+          python3 scripts/ci/pipeline.py "${args[@]}"
+
+      - name: Загрузить план
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-plan
+          path: dist/plan
+
+  quality:
+    name: Качество и контракты workflow
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Установить PyYAML
+        run: python3 -m pip install pyyaml
+
+      - name: Проверить качество и синтаксис workflow
+        run: python3 scripts/ci/quality.py --report dist/quality/report.json
+
+      - name: Загрузить отчёт качества
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-report
+          path: dist/quality
+
+  colcon:
+    name: Сборка colcon и проверки colcon
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Подготовить ROS 2 Jazzy
+        run: bash scripts/ci/setup_ros.sh
+
+      - name: Собрать workspace с миксином release
+        run: bash scripts/ci/colcon.sh
+
+      - name: Загрузить собранный workspace
+        uses: actions/upload-artifact@v4
+        with:
+          name: colcon-install
+          path: install
+
+  build:
+    name: Сборка обоих образов без публикации
+    needs:
+      - plan
+      - quality
+      - colcon
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Собрать lwc и lwc-gazebo локально
+        run: |
+          python3 scripts/ci/pipeline.py build \
+            --revision "${{ needs.plan.outputs.revision }}" \
+            --version "${{ needs.plan.outputs.version }}" \
+            --build-type "${{ needs.plan.outputs.build_type || 'release' }}" \
+            --output-dir dist/images \
+            --metadata dist/images/build-metadata.json
+
+      - name: Загрузить собранные образы
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-images
+          path: dist/images
+
+  checks:
+    name: Проверки ${{ matrix.suite }}
+    needs:
+      - plan
+      - colcon
+      - build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - headless-moveit
+          - cameras
+          - api
+          - cli
+          - planner-ompl
+          - planner-pilz
+          - planner-other
+          - browser
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Скачать собранные образы
+        uses: actions/download-artifact@v4
+        with:
+          name: build-images
+          path: dist/images
+
+      - name: Скачать собранный workspace
+        uses: actions/download-artifact@v4
+        with:
+          name: colcon-install
+          path: install
+
+      - name: Подготовить ROS 2 Jazzy и зависимости
+        run: bash scripts/ci/setup_ros.sh
+
+      - name: Загрузить образы для проверок
+        run: python3 scripts/ci/pipeline.py load --metadata dist/images/build-metadata.json
+
+      - name: Запустить проверку ${{ matrix.suite }}
+        run: |
+          python3 scripts/ci/check.py \
+            --suite "${{ matrix.suite }}" \
+            --artifacts "dist/checks/${{ matrix.suite }}"
+
+      - name: Загрузить артефакты проверки
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checks-${{ matrix.suite }}
+          path: dist/checks/${{ matrix.suite }}
+          if-no-files-found: warn
+
+  intentional-failure:
+    name: Проверка намеренного отказа
+    needs:
+      - quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Подтвердить ненулевой код падающей проверки
+        run: python3 scripts/ci/intentional_failure.py --report dist/intentional-failure/report.json
+
+      - name: Загрузить отчёт намеренного отказа
+        uses: actions/upload-artifact@v4
+        with:
+          name: intentional-failure-report
+          path: dist/intentional-failure
+          if-no-files-found: warn
+
+  publish:
+    name: Публикация в Docker Hub и GHCR
+    if: >-
+      ${{ github.server_url == 'https://github.com' &&
+          github.event_name == 'push' &&
+          !github.event.repository.fork &&
+          (github.ref == 'refs/heads/dev' ||
+           github.ref == 'refs/heads/master' ||
+           startsWith(github.ref, 'refs/tags/v')) }}
+    needs:
+      - plan
+      - quality
+      - colcon
+      - build
+      - checks
+      - intentional-failure
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Установить crane для переноса OCI-манифеста
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/google/go-containerregistry/releases/download/v0.21.2/go-containerregistry_Linux_x86_64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin crane
+          crane version
+
+      - name: Скачать собранные образы
+        uses: actions/download-artifact@v4
+        with:
+          name: build-images
+          path: dist/images
+
+      - name: Вход в Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Вход в GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Опубликовать один манифест и сверить digest
+        env:
+          REPO_IS_FORK: ${{ github.event.repository.fork }}
+        run: |
+          set -euo pipefail
+          args=(publish --platform github --owner "${{ github.repository_owner }}" \
+            --metadata dist/images/build-metadata.json \
+            --status-file dist/publication/status.json \
+            --remote-url origin --ref "${{ github.ref }}" \
+            --expected-sha "${{ github.sha }}")
+          if [ "${REPO_IS_FORK}" = "true" ]; then
+            args+=(--repository-fork)
+          fi
+          python3 scripts/ci/pipeline.py "${args[@]}"
+
+      - name: Загрузить статус публикации
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: publication-status
+          path: dist/publication
+          if-no-files-found: warn

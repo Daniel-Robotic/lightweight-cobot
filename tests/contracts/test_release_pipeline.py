@@ -1,0 +1,1143 @@
+"""Контрактные тесты этапа 17: сборка и доставка.
+
+Проверяются три сценария спецификации release-pipeline на реальных
+изолированных Docker-сборках, локальном OCI registry и разборе workflow:
+- «События»: запрос на слияние (в том числе из форка) либо сбой обязательной
+  проверки не даёт доступа к секретам публикации и не выпускает новые
+  рабочие теги; адаптеры GitHub и GitVerse проверяют события запроса на
+  слияние, dev, master и релизные теги, GitVerse ничего не публикует.
+- «Метки»: стабильные jazzy/jazzy-gazebo, суффикс -dev для dev, vX.Y.Z и
+  sha-<коммит> с суффиксом -gazebo для второго варианта; проверенный релиз
+  на GitHub публикует один и тот же OCI-манифест в оба реестра с одинаковым
+  digest, GitVerse ничего не перезаписывает.
+- «Частичный отказ»: второй реестр отказал — публикация помечена неполной,
+  релиз не объявлен успешным, повтор использует исходный digest без
+  пересборки.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import pytest
+import yaml
+
+
+REPO = Path(__file__).resolve().parents[2]
+PIPELINE = REPO / "scripts" / "ci" / "pipeline.py"
+VALIDATOR = REPO / "scripts" / "ci" / "validate_workflows.py"
+CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+GITHUB_WORKFLOW = REPO / ".github" / "workflows" / "release.yml"
+GITVERSE_WORKFLOW = REPO / ".gitverse" / "workflows" / "ci.yml"
+REVISION = "a" * 40
+VERSION = "2026.06.11"
+HUB_REPO = "evilfisru/lwc"
+GHCR_REPO = "ghcr.io/Daniel-Robotic/lightweight-cobot"
+
+
+class WorkflowLoader(yaml.SafeLoader):
+    """Загрузчик YAML, сохраняющий ключ on и логические значения true/false."""
+
+
+def _construct_bool(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    value = loader.construct_scalar(node)
+    if value in ("on", "off", "yes", "no"):
+        return value
+    return value in ("true", "True", "TRUE", "1")
+
+
+WorkflowLoader.add_constructor("tag:yaml.org,2002:bool", _construct_bool)
+
+
+def _load_workflow(path: Path) -> dict[str, Any]:
+    data = yaml.load(path.read_text(encoding="utf-8"), Loader=WorkflowLoader)
+    assert isinstance(data, dict), f"Workflow не является YAML-объектом: {path}"
+    return data
+
+
+def _run(
+    args: list[str],
+    *,
+    cwd: Path = REPO,
+    env: Optional[dict[str, str]] = None,
+    timeout: float = 180.0,
+    input_text: Optional[str] = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd),
+        env=env,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _workflow_expr_strings(node: Any) -> list[str]:
+    """Возвращает все строковые значения YAML, содержащие выражения."""
+    found: list[str] = []
+    if isinstance(node, str):
+        if "${{" in node:
+            found.append(node)
+    elif isinstance(node, dict):
+        for value in node.values():
+            found.extend(_workflow_expr_strings(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_workflow_expr_strings(item))
+    return found
+
+
+def _contains_registry_secret(node: Any) -> list[str]:
+    """Находит ссылки на secrets в произвольной части workflow."""
+    found: list[str] = []
+    if isinstance(node, str):
+        if "secrets." in node:
+            found.append(node)
+    elif isinstance(node, dict):
+        for value in node.values():
+            found.extend(_contains_registry_secret(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_contains_registry_secret(item))
+    return found
+
+
+def _all_strings(node: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, str):
+        found.append(node)
+    elif isinstance(node, dict):
+        for value in node.values():
+            found.extend(_all_strings(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_all_strings(item))
+    return found
+
+
+@dataclass
+class Registry:
+    """Запущенный локальный OCI registry на базе crane registry serve."""
+
+    host: str
+    port: int
+    proc: subprocess.Popen[str]
+    log_path: Path
+
+    @property
+    def url(self) -> str:
+        return f"{self.host}:{self.port}"
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.proc.wait(timeout=3.0)
+
+    def utils_tags(self, repository: str) -> list[str]:
+        result = _run(
+            ["crane", "ls", "--insecure", f"{self.url}/{repository}"],
+            timeout=30.0,
+        )
+        if result.returncode != 0:
+            return []
+        return sorted(item for item in result.stdout.splitlines() if item.strip())
+
+    def digest(self, repository: str, tag: str) -> Optional[str]:
+        result = _run(
+            [
+                "crane",
+                "digest",
+                "--insecure",
+                f"{self.url}/{repository}:{tag}",
+            ],
+            timeout=30.0,
+        )
+        if result.returncode != 0:
+            return None
+        value = result.stdout.strip()
+        return value if value.startswith("sha256:") else None
+
+
+def _start_registry(log_dir: Path, *, port: Optional[int] = None) -> Registry:
+    assert shutil.which("crane"), (
+        "Для контрактной проверки публикации нужен crane "
+        "(локальный OCI registry и перенос манифеста)"
+    )
+    port = int(port if port is not None else _free_port())
+    log_path = log_dir / f"registry-{port}.log"
+    handle = open(log_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        ["crane", "registry", "serve", "--address", f"127.0.0.1:{port}"],
+        stdout=handle,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            handle.close()
+            raise AssertionError(
+                f"Локальный OCI registry завершился до готовности: "
+                f"{log_path.read_text(encoding='utf-8', errors='replace')}"
+            )
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/", timeout=0.5) as response:
+                if response.status == 200:
+                    return Registry(host="127.0.0.1", port=port, proc=proc, log_path=log_path)
+        except Exception:
+            time.sleep(0.1)
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    handle.close()
+    raise AssertionError(f"Локальный OCI registry не ответил на /v2/: {log_path}")
+
+
+@pytest.fixture(scope="session")
+def git_remote(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Создаёт локальный git-репозиторий с bare-remote и refs dev/master/tag."""
+    root = tmp_path_factory.mktemp("release_git_remote")
+    source = root / "source"
+    bare = root / "remote.git"
+    source.mkdir()
+    _git = ["git", "-c", "user.name=Проверка", "-c", "user.email=check@example.invalid"]
+    assert _run(["git", "init", "-b", "dev", str(source)]).returncode == 0
+    (source / "marker.txt").write_text("исходник\n", encoding="utf-8")
+    assert _run([*_git, "add", "marker.txt"], cwd=source).returncode == 0
+    assert _run([*_git, "commit", "-m", "Исходная ревизия"], cwd=source).returncode == 0
+    revision = _run(["git", "rev-parse", "HEAD"], cwd=source).stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{40}", revision)
+    assert _run(["git", "init", "--bare", str(bare)]).returncode == 0
+    assert _run(["git", "remote", "add", "origin", str(bare)], cwd=source).returncode == 0
+    assert _run(["git", "push", "origin", "HEAD:refs/heads/dev"], cwd=source).returncode == 0
+    assert _run(["git", "push", "origin", "HEAD:refs/heads/master"], cwd=source).returncode == 0
+    assert _run([*_git, "tag", "v1.2.3"], cwd=source).returncode == 0
+    assert _run(["git", "push", "origin", "refs/tags/v1.2.3"], cwd=source).returncode == 0
+    return {"source": source, "bare": bare, "revision": revision, "git": _git}
+
+
+@pytest.fixture(scope="session")
+def other_git_remote(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Создаёт второй remote с другой ревизией для проверки устаревшей публикации."""
+    root = tmp_path_factory.mktemp("release_git_remote_other")
+    source = root / "source"
+    bare = root / "remote.git"
+    source.mkdir()
+    git = ["git", "-c", "user.name=Проверка", "-c", "user.email=check@example.invalid"]
+    assert _run(["git", "init", "-b", "master", str(source)]).returncode == 0
+    (source / "marker.txt").write_text("другая ревизия\n", encoding="utf-8")
+    assert _run([*git, "add", "marker.txt"], cwd=source).returncode == 0
+    assert _run([*git, "commit", "-m", "Другая ревизия"], cwd=source).returncode == 0
+    revision = _run(["git", "rev-parse", "HEAD"], cwd=source).stdout.strip()
+    assert _run(["git", "init", "--bare", str(bare)]).returncode == 0
+    assert _run(["git", "remote", "add", "origin", str(bare)], cwd=source).returncode == 0
+    assert _run(["git", "push", "origin", "HEAD:refs/heads/master"], cwd=source).returncode == 0
+    return {"source": source, "bare": bare, "revision": revision}
+
+
+def _write_tiny_project(root: Path) -> None:
+    """Создаёт минимальный проект с теми же Dockerfile-цепочками, что и в репозитории."""
+    for relative in (
+        "docker/jazzy/ros-core/Dockerfile",
+        "docker/jazzy/ros-base/Dockerfile",
+        "docker/jazzy/lwc/Dockerfile",
+        "docker/jazzy/lwc-gazebo/Dockerfile",
+    ):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+    (root / "docker/jazzy/ros-core/Dockerfile").write_text(
+        "FROM scratch\n"
+        "ARG REVISION=unknown\n"
+        "ARG VERSION=unknown\n"
+        'LABEL org.opencontainers.image.revision="${REVISION}" \\\n'
+        '      org.opencontainers.image.version="${VERSION}"\n'
+        "COPY root.txt /root.txt\n",
+        encoding="utf-8",
+    )
+    (root / "docker/jazzy/ros-core/root.txt").write_text("ros-core\n", encoding="utf-8")
+    (root / "docker/jazzy/ros-base/Dockerfile").write_text(
+        "ARG IMAGE=lwc-local:ros-core-jazzy\n"
+        "FROM ${IMAGE}\n"
+        "ARG REVISION=unknown\n"
+        "ARG VERSION=unknown\n"
+        'LABEL org.opencontainers.image.revision="${REVISION}" \\\n'
+        '      org.opencontainers.image.version="${VERSION}"\n'
+        "COPY base.txt /base.txt\n",
+        encoding="utf-8",
+    )
+    (root / "docker/jazzy/ros-base/base.txt").write_text("ros-base\n", encoding="utf-8")
+    (root / "docker/jazzy/lwc/Dockerfile").write_text(
+        "ARG IMAGE=lwc-local:ros-base-jazzy\n"
+        "FROM ${IMAGE}\n"
+        "ARG REVISION=unknown\n"
+        "ARG VERSION=unknown\n"
+        "ARG BUILD_TYPE=release\n"
+        'LABEL org.opencontainers.image.revision="${REVISION}" \\\n'
+        '      org.opencontainers.image.version="${VERSION}"\n'
+        "COPY lwc.txt /lwc.txt\n",
+        encoding="utf-8",
+    )
+    (root / "lwc.txt").write_text("lwc\n", encoding="utf-8")
+    (root / "docker/jazzy/lwc-gazebo/Dockerfile").write_text(
+        "ARG IMAGE=lwc-local:lwc-jazzy\n"
+        "FROM ${IMAGE}\n"
+        "ARG REVISION=unknown\n"
+        "ARG VERSION=unknown\n"
+        "ARG BUILD_TYPE=release\n"
+        'LABEL org.opencontainers.image.revision="${REVISION}" \\\n'
+        '      org.opencontainers.image.version="${VERSION}"\n'
+        "COPY gazebo.txt /gazebo.txt\n",
+        encoding="utf-8",
+    )
+    (root / "gazebo.txt").write_text("lwc-gazebo\n", encoding="utf-8")
+
+
+@pytest.fixture(scope="session")
+def tiny_build(
+    tmp_path_factory: pytest.TempPathFactory, git_remote: dict[str, Any]
+) -> dict[str, Any]:
+    """Реально собирает оба образа общим скриптом без публикации."""
+    root = tmp_path_factory.mktemp("release_tiny_project")
+    project = root / "project"
+    project.mkdir()
+    _write_tiny_project(project)
+    output_dir = root / "dist"
+    metadata = output_dir / "build-metadata.json"
+    prefix = f"lwc-ci-test-{os.getpid()}"
+    result = _run(
+        [
+            sys.executable,
+            str(PIPELINE),
+            "build",
+            "--project-root",
+            str(project),
+            "--output-dir",
+            str(output_dir),
+            "--metadata",
+            str(metadata),
+            "--prefix",
+            prefix,
+            "--revision",
+            git_remote["revision"],
+            "--version",
+            VERSION,
+            "--build-type",
+            "release",
+        ],
+        timeout=300.0,
+    )
+    assert result.returncode == 0, (
+        "Общий скрипт сборки образов завершился ошибкой.\n"
+        f"stdout:\n{result.stdout[-4000:]}\nstderr:\n{result.stderr[-4000:]}"
+    )
+    assert metadata.is_file(), f"Скрипт сборки не создал метаданные: {metadata}"
+    data = json.loads(metadata.read_text(encoding="utf-8"))
+    return {
+        "project": project,
+        "output_dir": output_dir,
+        "metadata": metadata,
+        "prefix": prefix,
+        "revision": git_remote["revision"],
+        "data": data,
+    }
+
+
+@pytest.fixture
+def registry_pair(tmp_path: Path):
+    """Два независимых локальных OCI registry для публикации."""
+    first = _start_registry(tmp_path)
+    second = _start_registry(tmp_path)
+    try:
+        yield first, second
+    finally:
+        second.stop()
+        first.stop()
+
+
+def _plan(tmp_path: Path, *args: str) -> dict[str, Any]:
+    output = tmp_path / f"plan-{time.monotonic_ns()}.json"
+    result = _run(
+        [
+            sys.executable,
+            str(PIPELINE),
+            "plan",
+            "--output",
+            str(output),
+            *args,
+        ],
+        timeout=60.0,
+    )
+    assert result.returncode == 0, (
+        "Скрипт планирования завершился ошибкой.\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def _images_by_name(plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    images = plan.get("images")
+    assert isinstance(images, list) and len(images) == 2, plan
+    return {str(item["name"]): item for item in images}
+
+
+def _tags_for_plan(plan: dict[str, Any], name: str) -> set[str]:
+    image = _images_by_name(plan)[name]
+    tags = image.get("tags")
+    assert isinstance(tags, list), image
+    return set(str(tag) for tag in tags)
+
+
+def _publish_args(
+    *,
+    registry_primary: str,
+    registry_secondary: str,
+    metadata: Path,
+    status_file: Path,
+    remote: Path,
+    ref: str,
+    revision: str,
+    event: str = "push",
+    platform: str = "github",
+    extra: Optional[list[str]] = None,
+) -> list[str]:
+    args = [
+        sys.executable,
+        str(PIPELINE),
+        "publish",
+        "--platform",
+        platform,
+        "--event",
+        event,
+        "--ref",
+        ref,
+        "--revision",
+        revision,
+        "--version",
+        VERSION,
+        "--owner",
+        "Daniel-Robotic",
+        "--primary-repo",
+        f"{registry_primary}/test/lwc",
+        "--secondary-repo",
+        f"{registry_secondary}/test/lightweight-cobot",
+        "--metadata",
+        str(metadata),
+        "--status-file",
+        str(status_file),
+        "--remote-url",
+        str(remote),
+        "--expected-sha",
+        revision,
+    ]
+    args.extend(extra or [])
+    return args
+
+
+def _event_tags(revision: str, kind: str) -> dict[str, set[str]]:
+    sha = f"sha-{revision}"
+    if kind == "dev":
+        return {
+            "lwc": {"jazzy-dev", sha},
+            "lwc-gazebo": {"jazzy-gazebo-dev", f"{sha}-gazebo"},
+        }
+    if kind == "master":
+        return {
+            "lwc": {"jazzy", sha},
+            "lwc-gazebo": {"jazzy-gazebo", f"{sha}-gazebo"},
+        }
+    if kind == "release":
+        return {
+            "lwc": {"v1.2.3", "jazzy", sha},
+            "lwc-gazebo": {"v1.2.3-gazebo", "jazzy-gazebo", f"{sha}-gazebo"},
+        }
+    raise AssertionError(f"Неизвестный вид события: {kind}")
+
+
+# ---------------------------------------------------------------------------
+# «События» и синтаксис адаптеров
+# ---------------------------------------------------------------------------
+
+
+def test_workflow_syntax_events_secrets_and_shared_scripts() -> None:
+    """Workflow обеих площадок: события, checkout, Docker, артефакты, секреты."""
+    assert GITHUB_WORKFLOW.is_file(), f"Нет workflow GitHub: {GITHUB_WORKFLOW}"
+    assert GITVERSE_WORKFLOW.is_file(), f"Нет workflow GitVerse: {GITVERSE_WORKFLOW}"
+    assert VALIDATOR.is_file(), f"Нет проверки синтаксиса workflow: {VALIDATOR}"
+    validated = _run([sys.executable, str(VALIDATOR)], timeout=60.0)
+    assert validated.returncode == 0, (
+        "Проверка синтаксиса workflow завершилась ошибкой.\n"
+        f"stdout:\n{validated.stdout}\nstderr:\n{validated.stderr}"
+    )
+    assert CYRILLIC.search(validated.stdout), validated.stdout
+
+    for path in (GITHUB_WORKFLOW, GITVERSE_WORKFLOW):
+        workflow = _load_workflow(path)
+        events = workflow.get("on")
+        assert isinstance(events, dict), f"Нет описания событий в {path}: {events!r}"
+        assert "pull_request" in events, f"Нет события запроса на слияние: {path}"
+        assert "pull_request_target" not in events, (
+            f"Нельзя использовать pull_request_target с секретами: {path}"
+        )
+        push = events.get("push")
+        assert isinstance(push, dict), f"Нет события push в {path}: {push!r}"
+        branches = push.get("branches") or []
+        assert "dev" in branches and "master" in branches, (
+            f"Не проверяются dev и master в {path}: {branches}"
+        )
+        tags = push.get("tags") or []
+        assert any(
+            fnmatch.fnmatch("v1.2.3", str(pattern)) for pattern in tags
+        ), f"Нет шаблона релизных тегов vX.Y.Z в {path}: {tags}"
+
+        jobs = workflow.get("jobs")
+        assert isinstance(jobs, dict) and jobs, f"Нет заданий в {path}"
+        for job_name, job in jobs.items():
+            assert isinstance(job, dict), (path, job_name)
+            assert job.get("runs-on"), f"Задание {job_name} без runs-on: {path}"
+            steps = job.get("steps") or []
+            uses = [str(step.get("uses", "")) for step in steps if isinstance(step, dict)]
+            if job_name != "publish":
+                assert any(item.startswith("actions/checkout@") for item in uses), (
+                    f"В задании {job_name} ({path}) нет checkout"
+                )
+        strings = _all_strings(workflow)
+        assert any(item.startswith("actions/upload-artifact@") for item in strings), (
+            f"Нет загрузки артефактов в {path}"
+        )
+        assert any(item.startswith("actions/download-artifact@") for item in strings), (
+            f"Нет скачивания артефактов в {path}"
+        )
+        assert any("scripts/ci/" in item for item in strings), (
+            f"Адаптер {path} не вызывает общие сценарии scripts/ci"
+        )
+
+        expressions = _workflow_expr_strings(workflow)
+        for expr_string in expressions:
+            assert expr_string.count("${{") == expr_string.count("}}"), (
+                f"Несбалансированные выражения в {path}: {expr_string}"
+            )
+            for match in re.finditer(r"\$\{\{(.*?)\}\}", expr_string, re.S):
+                body = match.group(1).strip()
+                assert body, f"Пустое выражение в {path}"
+                assert body.count("(") == body.count(")"), (
+                    f"Несбалансированные скобки в выражении {path}: {body}"
+                )
+                quotes = body.count("'")
+                assert quotes % 2 == 0, (
+                    f"Несбалансированные кавычки в выражении {path}: {body}"
+                )
+
+    github = _load_workflow(GITHUB_WORKFLOW)
+    github_jobs = github["jobs"]
+    github_text = GITHUB_WORKFLOW.read_text(encoding="utf-8")
+    assert "docker" in github_text.lower(), "Workflow GitHub не использует Docker"
+    permissions = github.get("permissions") or {}
+    assert permissions.get("contents") == "read", (
+        f"Верхние права GitHub должны быть только на чтение: {permissions}"
+    )
+    concurrency = github.get("concurrency")
+    assert isinstance(concurrency, dict), "Нет ограничения конкурентных запусков"
+    assert "github.ref" in str(concurrency.get("group", "")), (
+        f"Группа конкурентности не учитывает ref: {concurrency}"
+    )
+
+    publish_job = github_jobs.get("publish")
+    assert isinstance(publish_job, dict), "Нет отдельного задания публикации GitHub"
+    publish_if = str(publish_job.get("if", ""))
+    for needle in (
+        "github.server_url == 'https://github.com'",
+        "github.event_name == 'push'",
+        "!github.event.repository.fork",
+    ):
+        assert needle in publish_if, (
+            f"Условие публикации не содержит {needle!r}: {publish_if}"
+        )
+    publish_needs = publish_job.get("needs") or []
+    if isinstance(publish_needs, str):
+        publish_needs = [publish_needs]
+    for required in ("quality", "colcon", "build", "checks", "intentional-failure"):
+        assert required in publish_needs, (
+            f"Публикация не ждёт обязательную проверку {required}: {publish_needs}"
+        )
+    publish_concurrency = publish_job.get("concurrency") or {}
+    assert publish_concurrency.get("cancel-in-progress") is True, (
+        f"Публикация не отменяет устаревшие запуски: {publish_concurrency}"
+    )
+    assert publish_job.get("permissions", {}).get("packages") == "write", (
+        "Задание публикации должно иметь право packages: write"
+    )
+    publish_strings = _all_strings(publish_job)
+    assert any("scripts/ci/pipeline.py" in item and "publish" in item for item in publish_strings), (
+        "Публикация должна вызывать общий скрипт scripts/ci/pipeline.py publish"
+    )
+    assert any("--expected-sha" in item for item in publish_strings), (
+        "Публикация должна передавать ожидаемую ревизию SHA"
+    )
+    secrets_refs = _contains_registry_secret(publish_job)
+    assert secrets_refs, "Задание публикации не получает секреты реестров"
+
+    all_secret_owners: dict[str, list[str]] = {}
+    for job_name, job in github_jobs.items():
+        refs = _contains_registry_secret(job)
+        if refs:
+            all_secret_owners[job_name] = refs
+    assert set(all_secret_owners) == {"publish"}, (
+        "Секреты публикации доступны вне доверенного задания publish: "
+        f"{sorted(all_secret_owners)}"
+    )
+    top_refs = _contains_registry_secret(
+        {key: value for key, value in github.items() if key != "jobs"}
+    )
+    assert not top_refs, f"Секреты указаны на уровне всего workflow: {top_refs}"
+
+    gitverse = _load_workflow(GITVERSE_WORKFLOW)
+    assert not _contains_registry_secret(gitverse), (
+        "Workflow GitVerse не должен обращаться к секретам"
+    )
+    gitverse_strings = _all_strings(gitverse)
+    joined_gitverse = "\n".join(gitverse_strings)
+    for forbidden in ("docker login", HUB_REPO, "ghcr.io"):
+        assert forbidden not in joined_gitverse, (
+            f"Workflow GitVerse не должен выполнять публикацию/перезапись: {forbidden}"
+        )
+    assert "--platform gitverse" in joined_gitverse, (
+        "Workflow GitVerse должен передавать площадку gitverse в общий план"
+    )
+
+
+def test_events_fork_mandatory_failure_and_stale_sha_block_publication(
+    tmp_path: Path,
+    registry_pair: tuple[Registry, Registry],
+    tiny_build: dict[str, Any],
+    git_remote: dict[str, Any],
+    other_git_remote: dict[str, Any],
+) -> None:
+    """Форк, PR, сбой обязательной проверки, GitVerse и устаревший SHA не публикуют."""
+    revision = git_remote["revision"]
+    common = [
+        "--revision",
+        revision,
+        "--version",
+        VERSION,
+        "--owner",
+        "Daniel-Robotic",
+    ]
+
+    fork_pr = _plan(
+        tmp_path,
+        "--platform",
+        "github",
+        "--event",
+        "pull_request",
+        "--ref",
+        "refs/pull/7/merge",
+        *common,
+        "--is-fork",
+    )
+    assert fork_pr["trusted"] is False
+    assert fork_pr["publish_allowed"] is False
+    assert fork_pr["is_fork"] is True
+    assert fork_pr["verification_only"] is False
+    assert all(not _tags_for_plan(fork_pr, name) for name in ("lwc", "lwc-gazebo"))
+    assert CYRILLIC.search(str(fork_pr.get("blocked_reason", ""))), fork_pr
+
+    same_repo_pr = _plan(
+        tmp_path,
+        "--platform",
+        "github",
+        "--event",
+        "pull_request",
+        "--ref",
+        "refs/heads/dev",
+        *common,
+    )
+    assert same_repo_pr["publish_allowed"] is False
+    assert all(not _tags_for_plan(same_repo_pr, name) for name in ("lwc", "lwc-gazebo"))
+
+    failed_check = _plan(
+        tmp_path,
+        "--platform",
+        "github",
+        "--event",
+        "push",
+        "--ref",
+        "refs/heads/master",
+        *common,
+        "--mandatory-failed",
+    )
+    assert failed_check["publish_allowed"] is False
+    assert failed_check["mandatory_checks_passed"] is False
+    assert all(not _tags_for_plan(failed_check, name) for name in ("lwc", "lwc-gazebo"))
+
+    fork_repo_push = _plan(
+        tmp_path,
+        "--platform",
+        "github",
+        "--event",
+        "push",
+        "--ref",
+        "refs/heads/master",
+        *common,
+        "--repository-fork",
+    )
+    assert fork_repo_push["trusted"] is False
+    assert fork_repo_push["publish_allowed"] is False
+    assert all(not _tags_for_plan(fork_repo_push, name) for name in ("lwc", "lwc-gazebo"))
+
+    gitverse = _plan(
+        tmp_path,
+        "--platform",
+        "gitverse",
+        "--event",
+        "push",
+        "--ref",
+        "refs/heads/master",
+        *common,
+    )
+    assert gitverse["verification_only"] is True
+    assert gitverse["publish_allowed"] is False
+    assert all(not _tags_for_plan(gitverse, name) for name in ("lwc", "lwc-gazebo"))
+
+    primary, secondary = registry_pair
+    status_file = tmp_path / "events-status.json"
+    metadata = tiny_build["metadata"]
+
+    fork_attempt = _run(
+        _publish_args(
+            registry_primary=primary.url,
+            registry_secondary=secondary.url,
+            metadata=metadata,
+            status_file=status_file,
+            remote=git_remote["bare"],
+            ref="refs/heads/master",
+            revision=revision,
+            event="pull_request",
+            extra=["--is-fork"],
+        )
+    )
+    assert fork_attempt.returncode != 0, (
+        "Публикация для запроса из форка не была отклонена"
+    )
+    assert CYRILLIC.search(fork_attempt.stdout + fork_attempt.stderr), (
+        fork_attempt.stdout + fork_attempt.stderr
+    )
+    assert primary.utils_tags("test/lwc") == [], (
+        "Запрос из форка выпустил рабочие теги в первом реестре"
+    )
+    assert secondary.utils_tags("test/lightweight-cobot") == []
+
+    failed_attempt = _run(
+        _publish_args(
+            registry_primary=primary.url,
+            registry_secondary=secondary.url,
+            metadata=metadata,
+            status_file=status_file,
+            remote=git_remote["bare"],
+            ref="refs/heads/master",
+            revision=revision,
+            extra=["--mandatory-failed"],
+        )
+    )
+    assert failed_attempt.returncode != 0, (
+        "Публикация после сбоя обязательной проверки не была отклонена"
+    )
+    assert primary.utils_tags("test/lwc") == [], (
+        "Сбой обязательной проверки выпустил новые рабочие теги"
+    )
+    assert secondary.utils_tags("test/lightweight-cobot") == []
+
+    stale_attempt = _run(
+        _publish_args(
+            registry_primary=primary.url,
+            registry_secondary=secondary.url,
+            metadata=metadata,
+            status_file=status_file,
+            remote=other_git_remote["bare"],
+            ref="refs/heads/master",
+            revision=revision,
+        )
+    )
+    assert stale_attempt.returncode != 0, (
+        "Устаревшая публикация по несовпадающей ревизии SHA не была отклонена"
+    )
+    stale_output = stale_attempt.stdout + stale_attempt.stderr
+    assert CYRILLIC.search(stale_output), stale_output
+    assert primary.utils_tags("test/lwc") == [], (
+        "Устаревшая публикация успела выпустить теги"
+    )
+    assert secondary.utils_tags("test/lightweight-cobot") == []
+
+
+# ---------------------------------------------------------------------------
+# «Метки» и сборка без публикации
+# ---------------------------------------------------------------------------
+
+
+def test_build_builds_both_images_without_publication(tiny_build: dict[str, Any]) -> None:
+    """Общий скрипт собирает оба образа с метками ревизии/версии и не публикует их."""
+    data = tiny_build["data"]
+    assert data.get("schema") == "build-metadata-v1", data
+    assert data.get("revision") == tiny_build["revision"]
+    assert data.get("version") == VERSION
+    assert data.get("build_type") == "release"
+    images = {str(item["name"]): item for item in data.get("images", [])}
+    assert set(images) == {"lwc", "lwc-gazebo"}, images
+    for name, item in images.items():
+        archive = tiny_build["output_dir"] / str(item["archive"])
+        assert archive.is_file() and archive.stat().st_size > 0, (
+            f"Нет архива собранного образа {name}: {archive}"
+        )
+        local_ref = str(item["local_ref"])
+        inspect = _run(
+            ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", local_ref],
+            timeout=30.0,
+        )
+        assert inspect.returncode == 0, inspect.stderr
+        labels = json.loads(inspect.stdout.strip())
+        assert labels.get("org.opencontainers.image.revision") == data["revision"]
+        assert labels.get("org.opencontainers.image.version") == VERSION
+
+
+def test_labels_distinguish_stable_dev_and_release_tags(tmp_path: Path, git_remote: dict[str, Any]) -> None:
+    """Метки различают jazzy/jazzy-gazebo, -dev, vX.Y.Z и sha-<коммит>-gazebo."""
+    revision = git_remote["revision"]
+    common = [
+        "--revision",
+        revision,
+        "--version",
+        VERSION,
+        "--owner",
+        "Daniel-Robotic",
+    ]
+
+    dev = _plan(
+        tmp_path,
+        "--platform",
+        "github",
+        "--event",
+        "push",
+        "--ref",
+        "refs/heads/dev",
+        *common,
+    )
+    assert dev["publish_allowed"] is True, dev
+    assert _tags_for_plan(dev, "lwc") == _event_tags(revision, "dev")["lwc"]
+    assert _tags_for_plan(dev, "lwc-gazebo") == _event_tags(revision, "dev")["lwc-gazebo"]
+    assert "jazzy" not in _tags_for_plan(dev, "lwc")
+    assert "jazzy-gazebo" not in _tags_for_plan(dev, "lwc-gazebo")
+
+    master = _plan(
+        tmp_path,
+        "--platform",
+        "github",
+        "--event",
+        "push",
+        "--ref",
+        "refs/heads/master",
+        *common,
+    )
+    assert master["publish_allowed"] is True, master
+    assert _tags_for_plan(master, "lwc") == _event_tags(revision, "master")["lwc"]
+    assert _tags_for_plan(master, "lwc-gazebo") == _event_tags(revision, "master")["lwc-gazebo"]
+
+    release = _plan(
+        tmp_path,
+        "--platform",
+        "github",
+        "--event",
+        "push",
+        "--ref",
+        "refs/tags/v1.2.3",
+        *common,
+    )
+    assert release["publish_allowed"] is True, release
+    assert release["kind"] == "release"
+    assert _tags_for_plan(release, "lwc") == _event_tags(revision, "release")["lwc"]
+    assert _tags_for_plan(release, "lwc-gazebo") == _event_tags(revision, "release")["lwc-gazebo"]
+
+    registries = release.get("registries") or {}
+    assert registries.get("dockerhub") == HUB_REPO, registries
+    assert registries.get("ghcr") == GHCR_REPO, registries
+
+
+# ---------------------------------------------------------------------------
+# «Метки»: реальная публикация в тестовом пространстве и локальный registry
+# ---------------------------------------------------------------------------
+
+
+def test_verified_release_publishes_same_digest_to_both_registries(
+    tmp_path: Path,
+    registry_pair: tuple[Registry, Registry],
+    tiny_build: dict[str, Any],
+    git_remote: dict[str, Any],
+) -> None:
+    """Релиз GitHub: одинаковый digest в обоих реестрах, GitVerse ничего не пишет."""
+    revision = git_remote["revision"]
+    primary, secondary = registry_pair
+    status_file = tmp_path / "publication" / "status.json"
+
+    gitverse_attempt = _run(
+        _publish_args(
+            registry_primary=primary.url,
+            registry_secondary=secondary.url,
+            metadata=tiny_build["metadata"],
+            status_file=tmp_path / "gitverse-status.json",
+            remote=git_remote["bare"],
+            ref="refs/tags/v1.2.3",
+            revision=revision,
+            platform="gitverse",
+        )
+    )
+    assert gitverse_attempt.returncode != 0, (
+        "GitVerse не должен ничего публиковать или перезаписывать"
+    )
+    assert CYRILLIC.search(gitverse_attempt.stdout + gitverse_attempt.stderr)
+    assert primary.utils_tags("test/lwc") == []
+    assert secondary.utils_tags("test/lightweight-cobot") == []
+
+    published = _run(
+        _publish_args(
+            registry_primary=primary.url,
+            registry_secondary=secondary.url,
+            metadata=tiny_build["metadata"],
+            status_file=status_file,
+            remote=git_remote["bare"],
+            ref="refs/tags/v1.2.3",
+            revision=revision,
+        ),
+        timeout=180.0,
+    )
+    assert published.returncode == 0, (
+        "Публикация проверенного релиза завершилась ошибкой.\n"
+        f"stdout:\n{published.stdout[-4000:]}\nstderr:\n{published.stderr[-4000:]}"
+    )
+    status = json.loads(status_file.read_text(encoding="utf-8"))
+    assert status.get("complete") is True, status
+    assert status.get("incomplete") is False, status
+    assert status.get("release_success") is True, status
+    assert status.get("marker") == "PUBLICATION_COMPLETE", status
+    assert (status_file.parent / "PUBLICATION_COMPLETE").is_file()
+    assert not (status_file.parent / "PUBLICATION_INCOMPLETE").exists()
+
+    expected = _event_tags(revision, "release")
+    all_tags = sorted(expected["lwc"] | expected["lwc-gazebo"])
+    assert primary.utils_tags("test/lwc") == all_tags
+    assert secondary.utils_tags("test/lightweight-cobot") == all_tags
+
+    status_images = status.get("images")
+    assert isinstance(status_images, dict), status
+    digests: dict[str, str] = {}
+    for name in ("lwc", "lwc-gazebo"):
+        image_status = status_images.get(name)
+        assert isinstance(image_status, dict), status_images
+        digest = str(image_status.get("digest", ""))
+        assert digest.startswith("sha256:"), image_status
+        digests[name] = digest
+        for tag in sorted(expected[name]):
+            first_digest = primary.digest("test/lwc", tag)
+            second_digest = secondary.digest("test/lightweight-cobot", tag)
+            assert first_digest == digest, (
+                f"Digest {name}:{tag} в первом реестре не совпал с исходным: "
+                f"{first_digest} != {digest}"
+            )
+            assert second_digest == digest, (
+                f"Digest {name}:{tag} во втором реестре не совпал с исходным: "
+                f"{second_digest} != {digest}"
+            )
+    assert digests["lwc"] != digests["lwc-gazebo"], (
+        "Базовый и симуляционный образы должны иметь разные манифесты"
+    )
+
+
+# ---------------------------------------------------------------------------
+# «Частичный отказ»
+# ---------------------------------------------------------------------------
+
+
+def test_partial_failure_marks_incomplete_and_resume_reuses_digest(
+    tmp_path: Path,
+    registry_pair: tuple[Registry, Registry],
+    tiny_build: dict[str, Any],
+    git_remote: dict[str, Any],
+) -> None:
+    """Второй реестр отказал: статус неполный, повтор без пересборки берёт digest."""
+    revision = git_remote["revision"]
+    primary, _secondary = registry_pair
+    _secondary.stop()
+    dead_port = _free_port()
+    status_dir = tmp_path / "partial"
+    status_file = status_dir / "status.json"
+
+    failed = _run(
+        _publish_args(
+            registry_primary=primary.url,
+            registry_secondary=f"127.0.0.1:{dead_port}",
+            metadata=tiny_build["metadata"],
+            status_file=status_file,
+            remote=git_remote["bare"],
+            ref="refs/heads/master",
+            revision=revision,
+        ),
+        timeout=180.0,
+    )
+    assert failed.returncode != 0, "При отказе второго реестра публикация должна упасть"
+    output = failed.stdout + failed.stderr
+    assert CYRILLIC.search(output), output
+    assert status_file.is_file(), f"Нет файла статуса публикации: {status_file}"
+    status = json.loads(status_file.read_text(encoding="utf-8"))
+    assert status.get("complete") is False, status
+    assert status.get("incomplete") is True, status
+    assert status.get("release_success") is False, status
+    assert status.get("marker") == "PUBLICATION_INCOMPLETE", status
+    assert status.get("errors"), "Неполная публикация должна содержать причину"
+    marker = status_dir / "PUBLICATION_INCOMPLETE"
+    assert marker.is_file(), "Нет явного маркера неполной публикации"
+    assert not (status_dir / "PUBLICATION_COMPLETE").exists()
+
+    expected = _event_tags(revision, "master")
+    all_tags = sorted(expected["lwc"] | expected["lwc-gazebo"])
+    assert primary.utils_tags("test/lwc") == all_tags
+
+    original_digests: dict[str, str] = {}
+    for name in ("lwc", "lwc-gazebo"):
+        image_status = status["images"][name]
+        digest = str(image_status.get("digest", ""))
+        assert digest.startswith("sha256:"), image_status
+        original_digests[name] = digest
+        assert image_status.get("digest_original", digest) == digest
+        for tag in expected[name]:
+            assert primary.digest("test/lwc", tag) == digest
+
+    # Запускаем второй реестр на прежнем адресе и запрещаем вызов docker,
+    # чтобы подтвердить: повтор использует исходный digest без пересборки.
+    second = _start_registry(tmp_path, port=dead_port)
+    try:
+        fake_bin = tmp_path / "fake-bin"
+        fake_bin.mkdir()
+        docker_trap = fake_bin / "docker"
+        docker_trap.write_text(
+            "#!/bin/sh\n"
+            "echo 'docker не должен вызываться при повторе публикации' >&2\n"
+            "exit 99\n",
+            encoding="utf-8",
+        )
+        docker_trap.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+
+        copied_dir = tmp_path / "no-archives"
+        copied_dir.mkdir()
+        (copied_dir / "build-metadata.json").write_text(
+            json.dumps(
+                {
+                    "schema": "build-metadata-v1",
+                    "revision": revision,
+                    "version": VERSION,
+                    "images": [
+                        {"name": "lwc", "archive": "images/lwc.tar"},
+                        {"name": "lwc-gazebo", "archive": "images/lwc-gazebo.tar"},
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        resumed = _run(
+            [
+                sys.executable,
+                str(PIPELINE),
+                "publish",
+                "--platform",
+                "github",
+                "--event",
+                "push",
+                "--ref",
+                "refs/heads/master",
+                "--revision",
+                revision,
+                "--version",
+                VERSION,
+                "--owner",
+                "Daniel-Robotic",
+                "--primary-repo",
+                f"{primary.url}/test/lwc",
+                "--secondary-repo",
+                f"{second.url}/test/lightweight-cobot",
+                "--resume",
+                "--status-file",
+                str(status_file),
+                "--remote-url",
+                str(git_remote["bare"]),
+                "--expected-sha",
+                revision,
+            ],
+            env=env,
+            timeout=180.0,
+        )
+        assert resumed.returncode == 0, (
+            "Повтор публикации с исходным digest завершился ошибкой.\n"
+            f"stdout:\n{resumed.stdout[-4000:]}\nstderr:\n{resumed.stderr[-4000:]}"
+        )
+        resumed_status = json.loads(status_file.read_text(encoding="utf-8"))
+        assert resumed_status.get("complete") is True, resumed_status
+        assert resumed_status.get("incomplete") is False, resumed_status
+        assert resumed_status.get("release_success") is True, resumed_status
+        assert resumed_status.get("marker") == "PUBLICATION_COMPLETE", resumed_status
+        assert resumed_status.get("resumed") is True, resumed_status
+        assert resumed_status.get("build_performed") is False, resumed_status
+        assert resumed_status.get("digest_reused") is True, resumed_status
+        assert not marker.exists(), "Маркер неполной публикации должен быть снят"
+        assert (status_dir / "PUBLICATION_COMPLETE").is_file()
+
+        for name in ("lwc", "lwc-gazebo"):
+            digest = resumed_status["images"][name]["digest"]
+            assert digest == original_digests[name], (
+                "Повтор изменил исходный digest без пересборки"
+            )
+            for tag in expected[name]:
+                assert primary.digest("test/lwc", tag) == original_digests[name]
+                assert second.digest("test/lightweight-cobot", tag) == original_digests[name]
+        assert second.utils_tags("test/lightweight-cobot") == all_tags
+    finally:
+        second.stop()
