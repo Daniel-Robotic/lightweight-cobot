@@ -24,6 +24,12 @@
   <exec_depend>gz_tools_vendor</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
 
+  <!-- Gazebo Harmonic и симуляционный профиль (не требуются физическому образу) -->
+  <exec_depend>ros_gz_sim</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
+  <exec_depend>ros_gz_image</exec_depend>
+  <exec_depend>gz_ros2_control</exec_depend>
+
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>

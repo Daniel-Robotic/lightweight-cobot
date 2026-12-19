@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from cobot import process, ui
+from cobot import container_runtime, process, ui
 from cobot.ui import done
 
 _PROJECT_DIR = Path(__file__).parent.parent.parent
@@ -27,11 +27,11 @@ _PROJECT_DIR = Path(__file__).parent.parent.parent
 
 def _timeout_from_env() -> float:
     """Возвращает таймаут ожидания подтверждения останова движения."""
-    raw = os.environ.get("COBOT_STOP_TIMEOUT", "5").strip()
+    raw = os.environ.get("COBOT_STOP_TIMEOUT", "10").strip()
     try:
         value = float(raw)
     except ValueError:
-        return 5.0
+        return 10.0
     return max(0.2, value)
 
 
@@ -64,6 +64,7 @@ def _wait_stop_confirmed(api: Dict[str, Any], timeout: float) -> Tuple[bool, str
         return False, "Не указан порт API /api/v1 для запроса останова движения."
     base = f"http://{host}:{port}"
     deadline = time.monotonic() + max(0.2, float(timeout))
+    request_timeout = max(5.0, min(30.0, float(timeout)))
     last_reason = "API /api/v1 не ответил на запрос останова движения."
     sent = False
     while time.monotonic() < deadline:
@@ -73,7 +74,7 @@ def _wait_stop_confirmed(api: Dict[str, Any], timeout: float) -> Tuple[bool, str
                     "POST",
                     f"{base}/api/v1/motion/stop",
                     {"reason": "Останов через cobot stop"},
-                    timeout=2.0,
+                    timeout=request_timeout,
                 )
                 sent = True
             else:
@@ -81,7 +82,7 @@ def _wait_stop_confirmed(api: Dict[str, Any], timeout: float) -> Tuple[bool, str
                     "GET",
                     f"{base}/api/v1/motion/stop/status",
                     None,
-                    timeout=2.0,
+                    timeout=request_timeout,
                 )
             if response.get("stop_confirmed") is True:
                 return True, str(response.get("message") or "Останов движения подтверждён.")
@@ -165,13 +166,26 @@ def stop_running(timeout: Optional[float] = None, *, quiet: bool = False) -> int
 
     container = state.get("container") or ""
     process_kind = str(state.get("process_kind", ""))
+    container_stopped = False
     if process_kind == "docker" and container:
         if _docker_container_owned(container, instance_id):
-            subprocess.run(["docker", "kill", container], capture_output=True)
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+            container_stopped = container_runtime.stop_container(
+                container, instance_id=instance_id, grace=15.0
+            )
 
-    if not process.terminate_owned_process(state):
-        # Процесс мог завершиться между проверкой и сигналом.
+    if process.process_is_owned(
+        int(state.get("pid", 0)),
+        state.get("starttime"),
+        instance_id,
+    ):
+        if not process.terminate_owned_process(state) and not container_stopped:
+            # Процесс мог завершиться между проверкой и сигналом.
+            ui.error(
+                "Не удалось подтвердить принадлежность процесса экземпляру. "
+                "Сигналы не отправлены; проверьте состояние вручную."
+            )
+            return 1
+    elif not container_stopped:
         ui.error(
             "Не удалось подтвердить принадлежность процесса экземпляру. "
             "Сигналы не отправлены; проверьте состояние вручную."

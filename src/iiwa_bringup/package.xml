@@ -15,9 +15,7 @@
   <exec_depend>iiwa_description</exec_depend>
   <exec_depend>iiwa_msgs</exec_depend>
   <exec_depend>iiwa_planning</exec_depend>
-  <exec_depend>iiwa_simulation</exec_depend>
   <exec_depend>iiwa_web</exec_depend>
-  <exec_depend>iiwa_visualization</exec_depend>
   <exec_depend>foxglove_bridge</exec_depend>
 
   <!-- ROS 2 infrastructure -->
@@ -36,12 +34,6 @@
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>joint_trajectory_controller</exec_depend>
   <exec_depend>forward_command_controller</exec_depend>
-
-  <!-- Gazebo Harmonic (только симуляционный профиль) -->
-  <exec_depend>ros_gz_sim</exec_depend>
-  <exec_depend>ros_gz_bridge</exec_depend>
-  <exec_depend>ros_gz_image</exec_depend>
-  <exec_depend>gz_ros2_control</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>

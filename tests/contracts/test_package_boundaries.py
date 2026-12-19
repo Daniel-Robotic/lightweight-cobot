@@ -228,8 +228,16 @@ def test_resource_owner_map_and_manifest_boundaries() -> None:
         "Симуляционные зависимости Webots не должны оставаться в активном iiwa_bringup"
     )
     for dep in ("ros_gz_sim", "ros_gz_bridge", "ros_gz_image", "gz_ros2_control"):
-        assert dep in bringup_exec, (
-            f"В iiwa_bringup/package.xml не объявлена исполнительная зависимость Gazebo: {dep}"
+        assert dep not in bringup_all, (
+            f"Физический iiwa_bringup не должен требовать Gazebo даже транзитивно: {dep}"
+        )
+    assert {"iiwa_simulation", "iiwa_visualization"} & bringup_exec == set(), (
+        "Физический iiwa_bringup не должен зависеть от пакетов симуляции"
+    )
+    simulation_exec = _deps(_package_xml("iiwa_simulation"), "exec_depend")
+    for dep in ("ros_gz_sim", "ros_gz_bridge", "ros_gz_image", "gz_ros2_control"):
+        assert dep in simulation_exec, (
+            f"Симуляционный iiwa_simulation должен объявлять исполнительную зависимость Gazebo: {dep}"
         )
     assert "iiwa_sunrise" not in bringup_exec, "iiwa_bringup не должен зависеть от iiwa_sunrise"
 
@@ -270,8 +278,8 @@ def test_resource_owner_map_and_manifest_boundaries() -> None:
     # Утилиты объявляют только исполнительные зависимости и не тянут bringup/API.
     utils = _package_xml("iiwa_utils")
     utils_exec = _deps(utils, "exec_depend")
-    assert "webots_ros2_msgs" in utils_exec, (
-        "Зависимость webots_ros2_msgs в iiwa_utils должна быть исполнительной (exec_depend)"
+    assert "webots_ros2_msgs" not in utils_exec, (
+        "Зависимость webots_ros2_msgs не должна требоваться физическим профилем iiwa_utils"
     )
     assert not _deps(utils, "depend"), (
         "В iiwa_utils зависимости библиотеки должны быть объявлены как exec_depend"

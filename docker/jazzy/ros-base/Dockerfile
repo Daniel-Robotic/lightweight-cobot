@@ -1,5 +1,11 @@
-ARG IMAGE=evilfisru/ros:core-jazzy
+ARG IMAGE=lwc-local:ros-core-jazzy
 FROM ${IMAGE}
+
+ARG REVISION=unknown
+ARG VERSION=unknown
+
+LABEL org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update && apt-get install --no-install-recommends -y \
     build-essential \
@@ -13,12 +19,11 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 RUN rosdep init && \
     rosdep update --rosdistro $ROS_DISTRO || true
 
-RUN colcon mixin add default \
-      https://raw.githubusercontent.com/colcon/colcon-mixin-repository/master/index.yaml && \
-    colcon mixin update && \
-    colcon metadata add default \
-      https://raw.githubusercontent.com/colcon/colcon-metadata-repository/master/index.yaml && \
-    colcon metadata update
+# Локальный миксин release не зависит от доступности GitHub при сборке образа.
+RUN mkdir -p /root/.colcon/mixin/default && \
+    printf '%s\n' \
+    '{"build": {"release": {"cmake-args": ["-DCMAKE_BUILD_TYPE=Release"]}}}' \
+    > /root/.colcon/mixin/default/release.mixin
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-jazzy-ros-base \

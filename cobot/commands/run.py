@@ -23,6 +23,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from cobot import container_runtime as runtime
 from cobot import process, runtime_settings, ui
 from cobot.commands import instance as inst
 from cobot.ui import done, header
@@ -32,12 +33,19 @@ _CONFIG_PATH = inst.DEFAULT_CONFIG_PATH
 _INSTALL_DIR = _PROJECT_DIR / "install"
 _JAZZY_DIR = Path("/opt/ros/jazzy")
 _CONFIG_IN_CONTAINER = "/ros2_ws/cobot-setting.yaml"
+_CONTAINER_WORKSPACE = "/ros2_ws"
+_XAUTHORITY_IN_CONTAINER = "/tmp/.cobot-xauthority"
 
-# Кандидаты локальных Docker-образов без привязки к устаревшему симулятору.
-_CONTROLLER_IMAGES = [
-    "lwc-local:ros-iiwa7-jazzy",
-    "evilfisru/lwc:iiwa-jazzy",
-    "evilfisru/lwc:iiwa-jazzy-dev",
+# Кандидаты локальных Docker-образов: базовый lwc и симуляционный lwc-gazebo.
+_BASE_IMAGES = [
+    "lwc-local:lwc-jazzy",
+    "evilfisru/lwc:lwc-jazzy",
+    "evilfisru/lwc:lwc-jazzy-dev",
+]
+_GAZEBO_IMAGES = [
+    "lwc-local:lwc-gazebo-jazzy",
+    "evilfisru/lwc:lwc-gazebo-jazzy",
+    "evilfisru/lwc:lwc-gazebo-jazzy-dev",
 ]
 
 
@@ -80,13 +88,8 @@ def _load_base_settings(config_path: Path) -> Any:
 
 
 def _detect_gpu() -> str:
-    """Возвращает тип доступного GPU: nvidia, mesa или software."""
-    if shutil.which("nvidia-smi"):
-        if subprocess.run(["nvidia-smi"], capture_output=True).returncode == 0:
-            return "nvidia"
-    if Path("/dev/dri").exists():
-        return "mesa"
-    return "software"
+    """Возвращает тип доступного GPU: nvidia, intel, amd или cpu."""
+    return str(runtime.detect_gpu_profile().get("kind", "cpu"))
 
 
 def _docker_images() -> set[str]:
@@ -95,6 +98,7 @@ def _docker_images() -> set[str]:
         ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     return set(result.stdout.strip().splitlines())
 
@@ -106,6 +110,47 @@ def _find_image(candidates: List[str]) -> Optional[str]:
         if image in available:
             return image
     return None
+
+
+def _resolve_docker_image(mode: str) -> str:
+    """Выбирает и проверяет образ до запуска; несовпадение ревизии отклоняется."""
+    override = os.environ.get("COBOT_DOCKER_IMAGE", "").strip()
+    if override:
+        image = override
+    else:
+        candidates = _GAZEBO_IMAGES if mode == "simulation" else _BASE_IMAGES
+        image = _find_image(candidates)
+        if image is None:
+            variant = (
+                "симуляционный образ lwc с Gazebo"
+                if mode == "simulation"
+                else "базовый образ lwc без симулятора"
+            )
+            _fail(
+                f"Локальный Docker-образ проекта не найден ({variant}). "
+                "Получите или пересоберите нужный образ: выполните cobot docker-setup "
+                "и выберите "
+                + (
+                    "«Контроллер и симуляция Gazebo»."
+                    if mode == "simulation"
+                    else "«Только контроллер»."
+                ),
+                code=1,
+            )
+    try:
+        runtime.verify_image_identity(
+            image,
+            revision=runtime.project_revision(_PROJECT_DIR),
+            version=runtime.project_version(),
+        )
+    except runtime.ImageIdentityError as exc:
+        _fail(str(exc), code=1)
+    except Exception as exc:
+        _fail(
+            f"Не удалось проверить соответствие Docker-образа {image} рабочей копии: {exc}",
+            code=1,
+        )
+    return image
 
 
 def _camera_label(entry: Any) -> str:
@@ -401,6 +446,7 @@ def _local_command(settings: Any, effective_path: Path, rviz: bool, visualizatio
         f"runtime_mode:={settings.runtime.mode} "
         f"runtime_backend:={settings.runtime.backend} "
         f"runtime_viewer:={settings.runtime.viewer} "
+        f"motion_manager:{'=true' if settings.runtime.mode == 'simulation' else '=false'} "
         f"rviz:{'=true' if rviz else '=false'} "
         f"visualization:{'=true' if visualization else '=false'}"
     )
@@ -409,6 +455,91 @@ def _local_command(settings: Any, effective_path: Path, rviz: bool, visualizatio
         f"source {_INSTALL_DIR}/setup.bash && "
         f"exec {ros_cmd}"
     )
+
+
+def _gui_docker_args() -> List[str]:
+    """Формирует аргументы GUI-контейнера с авторизованным X11/XWayland.
+
+    Используется только авторизация через XAUTHORITY и локальные сокеты;
+    глобальный ``xhost +`` не применяется.
+    """
+    display = os.environ.get("DISPLAY", "").strip()
+    wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if not display and not wayland:
+        _fail(
+            "Для режима --gui не найден графический дисплей (DISPLAY или "
+            "WAYLAND_DISPLAY). Задайте авторизованный X11/XWayland, используйте "
+            "--web или --headless.",
+            code=1,
+        )
+    args: List[str] = []
+    if display:
+        args += ["-e", f"DISPLAY={display}", "-e", "QT_X11_NO_MITSHM=1"]
+        auth = os.environ.get("XAUTHORITY") or str(Path.home() / ".Xauthority")
+        auth_path = Path(auth)
+        if not auth_path.is_file() or auth_path.stat().st_size == 0:
+            _fail(
+                "Для GUI-режима не найден файл авторизации X11 (XAUTHORITY). "
+                "Используйте авторизованный X11/XWayland; глобальный xhost + "
+                "не используется.",
+                code=1,
+            )
+        xauth = shutil.which("xauth")
+        if xauth:
+            check = subprocess.run(
+                [xauth, "-f", str(auth_path), "list", display],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if check.returncode != 0 or not check.stdout.strip():
+                _fail(
+                    f"В файле {auth_path} нет действующей авторизации для дисплея "
+                    f"{display}. Выполните xauth для этого дисплея; глобальный "
+                    "xhost + не используется.",
+                    code=1,
+                )
+        args += [
+            "-e",
+            f"XAUTHORITY={_XAUTHORITY_IN_CONTAINER}",
+            "-v",
+            f"{auth_path}:{_XAUTHORITY_IN_CONTAINER}:ro",
+        ]
+        if display.startswith(":"):
+            args += ["-v", "/tmp/.X11-unix:/tmp/.X11-unix:ro"]
+    if wayland:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        socket_path = Path(runtime_dir) / wayland if runtime_dir else None
+        if socket_path is None or not socket_path.exists():
+            _fail(
+                f"Не найден сокет Wayland {wayland!r} в XDG_RUNTIME_DIR. "
+                "Проверьте авторизованную сессию X11/XWayland.",
+                code=1,
+            )
+        args += [
+            "-e",
+            f"WAYLAND_DISPLAY={wayland}",
+            "-e",
+            "XDG_RUNTIME_DIR=/tmp/cobot-xdg-runtime",
+            "-v",
+            f"{runtime_dir}:/tmp/cobot-xdg-runtime:ro",
+        ]
+    return args
+
+
+def _container_settings_yaml(settings: Any) -> str:
+    """Готовит эффективные настройки с путями рабочей области внутри контейнера."""
+    text = inst.settings_to_yaml_text(settings)
+    replacements = [
+        (str(_PROJECT_DIR / "install"), f"{_CONTAINER_WORKSPACE}/install"),
+        (str(_PROJECT_DIR / "src"), f"{_CONTAINER_WORKSPACE}/src"),
+        (str(_PROJECT_DIR), _CONTAINER_WORKSPACE),
+    ]
+    for old, new in replacements:
+        if old:
+            text = text.replace(old, new)
+    return text
 
 
 def _docker_command(
@@ -422,7 +553,12 @@ def _docker_command(
     rviz: bool,
     visualization: bool,
 ) -> List[str]:
-    """Формирует команду запуска контейнера с уникальным именем экземпляра."""
+    """Формирует команду запуска контейнера без host network и без глобального xhost.
+
+    Настройки монтируются только для чтения, порты пробрасываются на
+    127.0.0.1, для web/headless не передаётся DISPLAY, а GPU выбирается по
+    протоколу NVIDIA/Intel/AMD или резервному CPU-пути.
+    """
     ros_cmd = (
         "source /ros2_ws/install/setup.bash && "
         "exec ros2 launch iiwa_bringup iiwa.launch.py "
@@ -430,38 +566,47 @@ def _docker_command(
         f"runtime_mode:={settings.runtime.mode} "
         f"runtime_backend:={settings.runtime.backend} "
         f"runtime_viewer:={settings.runtime.viewer} "
+        f"motion_manager:{'=true' if settings.runtime.mode == 'simulation' else '=false'} "
         f"rviz:{'=true' if rviz else '=false'} "
         f"visualization:{'=true' if visualization else '=false'}"
     )
     cmd = [
-        "docker", "run", "--rm",
-        "--name", container_name,
-        "--label", f"cobot.instance={instance_id}",
-        "--network", "host",
-        "--hostname", socket.gethostname(),
-        "-e", "USER=root",
-        "-v", f"{effective_path}:{_CONFIG_IN_CONTAINER}:ro",
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--label",
+        f"cobot.instance={instance_id}",
+        "--label",
+        "cobot.project=lightweight-cobot",
+        "--shm-size",
+        "512m",
+        "--hostname",
+        socket.gethostname(),
+        "-e",
+        "USER=root",
+        "-v",
+        f"{effective_path}:{_CONFIG_IN_CONTAINER}:ro",
     ]
+    if settings.web.enabled:
+        web_port = int(settings.web.port)
+        cmd += ["-p", f"127.0.0.1:{web_port}:{web_port}"]
+    if viewer == "web" and settings.runtime.mode == "simulation" and settings.web.enabled:
+        viz_port = int(inst.visualization_port())
+        cmd += ["-p", f"127.0.0.1:{viz_port}:{viz_port}"]
+    if settings.foxglove.enabled:
+        fox_port = int(settings.foxglove.port)
+        cmd += ["-p", f"127.0.0.1:{fox_port}:{fox_port}"]
+
+    gpu = runtime.detect_gpu_profile()
+    cmd += list(gpu.get("docker_args", []))
+    for key, value in (gpu.get("env") or {}).items():
+        cmd += ["-e", f"{key}={value}"]
     if viewer == "gui":
-        gpu = _detect_gpu()
-        cmd += [
-            "-e", f"DISPLAY={os.environ.get('DISPLAY', ':0')}",
-            "-e", "QT_X11_NO_MITSHM=1",
-            "-v", "/tmp/.X11-unix:/tmp/.X11-unix:rw",
-        ]
-        if gpu == "nvidia":
-            cmd += [
-                "--gpus", "all",
-                "-e", "NVIDIA_VISIBLE_DEVICES=all",
-                "-e", "NVIDIA_DRIVER_CAPABILITIES=graphics,utility,compute",
-            ]
-        elif gpu == "mesa":
-            cmd += ["--device", "/dev/dri"]
-        else:
-            cmd += [
-                "-e", "LIBGL_ALWAYS_SOFTWARE=1",
-                "-e", "GALLIUM_DRIVER=llvmpipe",
-            ]
+        cmd += _gui_docker_args()
+    else:
+        cmd += ["-e", "QT_QPA_PLATFORM=offscreen"]
     cmd += [image, "bash", "-c", ros_cmd]
     return cmd
 
@@ -515,7 +660,9 @@ def _remove_instance_files(instance_id: str, inst_dir: Optional[Path] = None) ->
 
 
 def _open_browser(url: str) -> None:
-    """Пытается открыть браузер с адресом сцены в неблокирующем режиме."""
+    """Пытается открыть браузер с адресом сцены, если это не запрещено окружением."""
+    if os.environ.get("COBOT_NO_BROWSER", "").strip().lower() in ("1", "true", "yes", "да"):
+        return
     try:
         webbrowser.open(url)
     except Exception:
@@ -584,8 +731,11 @@ def run(args: argparse.Namespace) -> None:
     foxglove_enabled = resolved["foxglove_enabled"]
 
     adapter = inst.adapter_command()
+    image: Optional[str] = None
     if adapter is None:
         _real_preflight(backend, mode)
+        if backend == "docker":
+            image = _resolve_docker_image(mode)
 
     _check_ports(settings, viewer, mode)
 
@@ -611,7 +761,10 @@ def run(args: argparse.Namespace) -> None:
     effective_path = inst_dir / "effective-settings.yaml"
     request_path = inst_dir / "request.json"
     log_file = process.log_dir() / f"{instance_id}.log"
-    effective_path.write_text(inst.settings_to_yaml_text(settings), encoding="utf-8")
+    if backend == "docker":
+        effective_path.write_text(_container_settings_yaml(settings), encoding="utf-8")
+    else:
+        effective_path.write_text(inst.settings_to_yaml_text(settings), encoding="utf-8")
 
     visualization_enabled = bool(
         viewer == "web" and mode == "simulation" and api_enabled
@@ -634,14 +787,7 @@ def run(args: argparse.Namespace) -> None:
         command = ["/bin/bash", "-c", bash_command]
         process_kind = "local"
     else:
-        image = _find_image(_CONTROLLER_IMAGES)
-        if image is None:
-            _remove_instance_files(instance_id, inst_dir)
-            _fail(
-                "Локальный Docker-образ проекта не найден. "
-                "Выполните cobot docker-setup или выберите local.",
-                code=1,
-            )
+        assert image is not None
         command = _docker_command(
             settings,
             container_name=container_name,
@@ -653,8 +799,8 @@ def run(args: argparse.Namespace) -> None:
             visualization=visualization_enabled,
         )
         process_kind = "docker"
-        kill_fn = lambda: subprocess.run(
-            ["docker", "kill", container_name], capture_output=True
+        kill_fn = lambda: runtime.stop_container(
+            container_name, instance_id=instance_id, grace=15.0
         )
 
     settings_dict: Dict[str, Any] = settings.to_dict()
@@ -692,6 +838,7 @@ def run(args: argparse.Namespace) -> None:
             "should_open": browser_should_open,
         },
         "real_confirmed": bool(resolved["real_confirmed"]),
+        "image": image,
         "command": command,
     }
     request_path.write_text(
@@ -735,6 +882,7 @@ def run(args: argparse.Namespace) -> None:
         "sid": os.getsid(proc.pid),
         "starttime": process.proc_start_time(proc.pid),
         "container": container_name if process_kind == "docker" else None,
+        "image": image,
         "ports": ports,
         "port_hosts": {
             "web": str(settings.web.host),
@@ -747,7 +895,12 @@ def run(args: argparse.Namespace) -> None:
             "port": int(settings.web.port),
         },
         "browser_url": browser_url,
-        "browser_opened": bool(browser_should_open and process_kind != "adapter"),
+        "browser_opened": bool(
+            browser_should_open
+            and process_kind != "adapter"
+            and os.environ.get("COBOT_NO_BROWSER", "").strip().lower()
+            not in ("1", "true", "yes", "да")
+        ),
         "signals": ["SIGTERM", "SIGKILL"],
         "log_file": str(log_file),
         "request_file": str(request_path),
@@ -786,6 +939,8 @@ def run(args: argparse.Namespace) -> None:
             proc.wait()
             rc = int(proc.returncode or 0)
     finally:
+        if process_kind == "docker":
+            runtime.stop_container(container_name, instance_id=instance_id, grace=5.0)
         process.remove_instance_state(instance_id)
         _remove_instance_files(instance_id, inst_dir)
 
