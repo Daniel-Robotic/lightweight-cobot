@@ -32,6 +32,7 @@
 #include <moveit/robot_state/robot_state.hpp>
 #include <moveit/robot_trajectory/robot_trajectory.hpp>
 #include <moveit/trajectory_processing/ruckig_traj_smoothing.hpp>
+#include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
 #include <pilz_industrial_motion_planner/command_list_manager.hpp>
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
 
@@ -728,6 +729,13 @@ private:
       response->message = "Масштабы скорости и ускорения Ruckig должны быть в диапазоне (0, 1]";
       return;
     }
+    const double requested_sample_period = request->sample_period;
+    if (!std::isfinite(requested_sample_period) || requested_sample_period < 0.0)
+    {
+      response->code = "INVALID_REQUEST";
+      response->message = "Шаг дискретизации результата Ruckig должен быть неотрицательным конечным числом";
+      return;
+    }
     const auto& trajectory_msg = request->trajectory;
     if (trajectory_msg.joint_trajectory.points.size() < 2)
     {
@@ -762,8 +770,50 @@ private:
     }
 
     robot_trajectory::RobotTrajectory output(robot_model_, group_name_);
-    moveit::core::RobotState first_state(input.getWayPoint(0));
-    output.addSuffixWayPoint(first_state, 0.0);
+    const std::string method = request->method;
+    if (method == "time_optimal" || method == "totg")
+    {
+      const double step = requested_sample_period > 0.0 ? requested_sample_period : 0.01;
+      double path_tolerance = request->path_tolerance;
+      if (!std::isfinite(path_tolerance) || path_tolerance <= 0.0)
+      {
+        path_tolerance = 0.001;
+      }
+      try
+      {
+        trajectory_processing::TimeOptimalTrajectoryGeneration totg(path_tolerance, step, 1e-4);
+        robot_trajectory::RobotTrajectory totg_output(input);
+        if (!totg.computeTimeStamps(totg_output, vel_scale, acc_scale) ||
+            totg_output.getWayPointCount() < 2)
+        {
+          response->code = "TIME_OPTIMAL_FAILED";
+          response->message = "Планировщик MoveIt TOTG не смог перепараметризовать траекторию с общим шагом";
+          return;
+        }
+        output = totg_output;
+      }
+      catch (const std::exception& exception)
+      {
+        response->code = "TIME_OPTIMAL_FAILED";
+        response->message = std::string("Исключение MoveIt TOTG при параметризации: ") + exception.what();
+        return;
+      }
+    }
+    else
+    {
+    struct FixedSegment
+    {
+      bool stationary{ false };
+      double duration{ 0.0 };
+      Vec7 position{};
+      ruckig::Trajectory<7> trajectory;
+    };
+    std::vector<FixedSegment> fixed_segments;
+    if (requested_sample_period <= 0.0)
+    {
+      moveit::core::RobotState first_state(input.getWayPoint(0));
+      output.addSuffixWayPoint(first_state, 0.0);
+    }
     for (std::size_t segment = 1; segment < input.getWayPointCount(); ++segment)
     {
       Vec7 p0{};
@@ -805,8 +855,19 @@ private:
         {
           dt_original = 0.01;
         }
-        moveit::core::RobotState stationary(state_next);
-        output.addSuffixWayPoint(stationary, dt_original);
+        if (requested_sample_period > 0.0)
+        {
+          FixedSegment fixed;
+          fixed.stationary = true;
+          fixed.duration = dt_original;
+          fixed.position = p1;
+          fixed_segments.push_back(std::move(fixed));
+        }
+        else
+        {
+          moveit::core::RobotState stationary(state_next);
+          output.addSuffixWayPoint(stationary, dt_original);
+        }
         continue;
       }
       ruckig::InputParameter<7> ruckig_input;
@@ -842,6 +903,15 @@ private:
         response->code = "RUCKIG_FAILED";
         response->message = "Ruckig вернул нечисловую или нулевую длительность участка";
         return;
+      }
+      if (requested_sample_period > 0.0)
+      {
+        FixedSegment fixed;
+        fixed.stationary = false;
+        fixed.duration = duration;
+        fixed.trajectory = segment_trajectory;
+        fixed_segments.push_back(std::move(fixed));
+        continue;
       }
       double sample_period = std::max(0.01, duration / 200.0);
       std::size_t samples = std::max<std::size_t>(
@@ -879,7 +949,98 @@ private:
         output.addSuffixWayPoint(state, dt);
       }
     }
-    LimitValidation limits = validateLimits(output, vel_scale, acc_scale);
+    if (requested_sample_period > 0.0)
+    {
+      double total_duration = 0.0;
+      for (const auto& fixed : fixed_segments)
+      {
+        total_duration += fixed.duration;
+      }
+      if (fixed_segments.empty() || !std::isfinite(total_duration) || total_duration <= 0.0)
+      {
+        response->code = "INVALID_TRAJECTORY";
+        response->message = "Не удалось построить общую сетку дискретизации траектории";
+        return;
+      }
+      const double step = requested_sample_period;
+      std::vector<double> sample_times;
+      sample_times.push_back(0.0);
+      double next_time = step;
+      while (next_time < total_duration - 1e-9)
+      {
+        sample_times.push_back(next_time);
+        next_time += step;
+      }
+      if (std::abs(sample_times.back() - total_duration) > 1e-9)
+      {
+        sample_times.push_back(total_duration);
+      }
+      else
+      {
+        sample_times.back() = total_duration;
+      }
+      if (sample_times.size() < 2)
+      {
+        sample_times.push_back(total_duration);
+      }
+      std::size_t segment_index = 0;
+      double segment_start = 0.0;
+      double previous_time = 0.0;
+      for (std::size_t sample_index = 0; sample_index < sample_times.size(); ++sample_index)
+      {
+        const double global_time = sample_times[sample_index];
+        while (segment_index + 1 < fixed_segments.size() &&
+               global_time >= segment_start + fixed_segments[segment_index].duration - 1e-12)
+        {
+          segment_start += fixed_segments[segment_index].duration;
+          ++segment_index;
+        }
+        const FixedSegment& fixed = fixed_segments[segment_index];
+        double local_time = global_time - segment_start;
+        if (local_time < 0.0)
+        {
+          local_time = 0.0;
+        }
+        if (local_time > fixed.duration)
+        {
+          local_time = fixed.duration;
+        }
+        Vec7 position{};
+        Vec7 velocity{};
+        Vec7 acceleration{};
+        if (fixed.stationary)
+        {
+          position = fixed.position;
+          velocity.fill(0.0);
+          acceleration.fill(0.0);
+        }
+        else
+        {
+          fixed.trajectory.at_time(local_time, position, velocity, acceleration);
+        }
+        moveit::core::RobotState state(robot_model_);
+        state.setToDefaultValues();
+        for (std::size_t joint = 0; joint < 7; ++joint)
+        {
+          const std::string& variable = variables[joint];
+          state.setVariablePosition(variable, position[joint]);
+          state.setVariableVelocity(variable, velocity[joint]);
+          state.setVariableAcceleration(variable, acceleration[joint]);
+        }
+        state.update();
+        const double dt = sample_index == 0 ? 0.0 : global_time - previous_time;
+        previous_time = global_time;
+        if (sample_index > 0 && (!std::isfinite(dt) || dt <= 1e-9))
+        {
+          continue;
+        }
+        output.addSuffixWayPoint(state, dt);
+      }
+    }
+    }
+    const bool time_optimal_method = (method == "time_optimal" || method == "totg");
+    LimitValidation limits = validateLimits(
+        output, vel_scale, acc_scale, !time_optimal_method, !time_optimal_method);
     response->max_velocity_excess = limits.max_velocity_excess;
     response->max_acceleration_excess = limits.max_acceleration_excess;
     response->max_jerk_excess = limits.max_jerk_excess;
@@ -887,7 +1048,9 @@ private:
     if (!limits.violations.empty())
     {
       response->code = "LIMIT_VIOLATION";
-      response->message = "После временной параметризации Ruckig нарушены лимиты: " +
+      response->message = (time_optimal_method
+                               ? "После параметризации MoveIt TOTG нарушены лимиты: "
+                               : "После временной параметризации Ruckig нарушены лимиты: ") +
                           limits.violations.front();
       return;
     }
@@ -905,7 +1068,9 @@ private:
     if (collision)
     {
       response->code = "COLLISION_AFTER_RETIME";
-      response->message = "После временной параметризации Ruckig траектория пересекает препятствие в точке " +
+      response->message = (time_optimal_method
+                               ? "После параметризации MoveIt TOTG траектория пересекает препятствие в точке "
+                               : "После временной параметризации Ruckig траектория пересекает препятствие в точке ") +
                           std::to_string(collision_index);
       return;
     }
@@ -918,11 +1083,14 @@ private:
     response->waypoint_count = static_cast<uint32_t>(output.getWayPointCount());
     response->success = true;
     response->code = "OK";
-    response->message = "Траектория перепараметризована библиотекой Ruckig и повторно проверена";
+    response->message = time_optimal_method
+                            ? "Траектория перепараметризована MoveIt TOTG с общим шагом и повторно проверена"
+                            : "Траектория перепараметризована библиотекой Ruckig и повторно проверена";
   }
 
   LimitValidation validateLimits(const robot_trajectory::RobotTrajectory& trajectory,
-                                 double velocity_scaling, double acceleration_scaling) const
+                                 double velocity_scaling, double acceleration_scaling,
+                                 bool enforce_jerk = true, bool enforce_limits = true) const
   {
     LimitValidation result;
     const std::vector<std::string>& variables = group_->getVariableNames();
@@ -958,7 +1126,7 @@ private:
           {
             result.max_velocity_excess = excess;
           }
-          if (excess > tolerance)
+          if (enforce_limits && excess > tolerance)
           {
             result.violations.push_back("Скорость сустава " + variable + " превышает лимит");
           }
@@ -972,7 +1140,7 @@ private:
           {
             result.max_acceleration_excess = excess;
           }
-          if (excess > tolerance)
+          if (enforce_limits && excess > tolerance)
           {
             result.violations.push_back("Ускорение сустава " + variable + " превышает лимит");
           }
@@ -986,7 +1154,7 @@ private:
           {
             result.max_jerk_excess = excess;
           }
-          if (excess > tolerance)
+          if (enforce_jerk && excess > tolerance)
           {
             result.violations.push_back("Рывок сустава " + variable + " превышает лимит");
           }

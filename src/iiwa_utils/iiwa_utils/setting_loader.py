@@ -130,6 +130,7 @@ class MoveitCfg:
     moveit_controllers: str
     moveit_cpp: str
     controlled_stop: str
+    benchmark: str
 
 
 @dataclass(frozen=True)
@@ -1169,6 +1170,18 @@ def build_settings(
             settings_dir,
             key="controller.moveit.controlled_stop",
         ),
+        benchmark=resolve_path(
+            _as_str(
+                require(
+                    moveit_raw,
+                    "benchmark",
+                    "controller.moveit.benchmark",
+                ),
+                "controller.moveit.benchmark",
+            ),
+            settings_dir,
+            key="controller.moveit.benchmark",
+        ),
     )
     controller = ControllerCfg(
         controller_path=resolve_path(
@@ -1263,6 +1276,10 @@ def build_settings(
         assert_file(
             settings.controller.moveit.controlled_stop,
             "controller.moveit.controlled_stop",
+        )
+        assert_file(
+            settings.controller.moveit.benchmark,
+            "controller.moveit.benchmark",
         )
         if settings.web.enabled:
             assert_file(settings.web.endpoints, "web.endpoints")

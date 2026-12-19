@@ -1,0 +1,11 @@
+# Идентификатор серии
+string series_id
+---
+# Серия найдена и прочитана
+bool success
+# Стабильный машинный код
+string code
+# Русское сообщение
+string message
+# Серия с прогонами и сводкой
+iiwa_msgs/BenchmarkSeries series

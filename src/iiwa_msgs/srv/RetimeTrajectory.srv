@@ -9,6 +9,12 @@ string group_name
 float64 velocity_scaling_factor
 # Масштаб ускорения в диапазоне (0, 1]
 float64 acceleration_scaling_factor
+# Общий шаг дискретизации результата [с]; 0 — автоматический выбор
+float64 sample_period
+# Способ параметризации: пусто — Ruckig по участкам; time_optimal — MoveIt TOTG
+string method
+# Допуск отклонения от исходного пути для time_optimal [рад]
+float64 path_tolerance
 ---
 bool success
 string code

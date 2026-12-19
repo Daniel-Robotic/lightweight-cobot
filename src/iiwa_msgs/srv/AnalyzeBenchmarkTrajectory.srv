@@ -1,0 +1,33 @@
+# Идентификатор сохраняемой справочной серии; пусто — сгенерировать
+string series_id
+# Известная траектория для расчёта метрик
+moveit_msgs/RobotTrajectory trajectory
+# Снимок сцены для проверки зазора
+moveit_msgs/PlanningScene planning_scene
+# Группа планирования
+string group_name
+# Цель для записи в снимок
+iiwa_msgs/PlanningGoal goal
+# Перепараметризовать траекторию Ruckig с общим шагом из профиля
+bool parametrize
+# Сохранить справочную серию в хранилище
+bool store_series
+---
+# Метрики рассчитаны
+bool success
+# Стабильный машинный код
+string code
+# Русское сообщение
+string message
+# Идентификатор серии
+string series_id
+# Метрики траектории
+iiwa_msgs/BenchmarkMetrics metrics
+# Нормализованная траектория с общим шагом
+moveit_msgs/RobotTrajectory normalized_trajectory
+# Справочная серия из одной записи
+iiwa_msgs/BenchmarkSeries series
+# Экспорт справочной серии в JSON
+string json
+# Экспорт справочной серии в CSV
+string csv

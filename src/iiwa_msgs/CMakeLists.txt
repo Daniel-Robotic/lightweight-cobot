@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.8)
 project(iiwa_msgs)
 
+# Генерируемый код типов сообщений компилируется заметно быстрее с -O1,
+# сохраняя Release-сборку и функциональность сериализации.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(CMAKE_C_FLAGS_RELEASE "-O1 -DNDEBUG")
+  set(CMAKE_CXX_FLAGS_RELEASE "-O1 -DNDEBUG")
+endif()
+
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -32,6 +39,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PlanningGoal.msg"
   "msg/PlanRequest.msg"
   "msg/PlanCandidate.msg"
+  "msg/BenchmarkMetrics.msg"
+  "msg/BenchmarkRun.msg"
+  "msg/BenchmarkSeries.msg"
   "srv/GetSimulationStatus.srv"
   "srv/ControlSimulation.srv"
   "srv/ControlCamera.srv"
@@ -76,6 +86,12 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/ManageNamedPose.srv"
   "srv/ValidateTrajectory.srv"
   "srv/RetimeTrajectory.srv"
+  "srv/RunPlannerBenchmark.srv"
+  "srv/ExportPlannerBenchmark.srv"
+  "srv/GetPlannerBenchmark.srv"
+  "srv/ListPlannerBenchmarks.srv"
+  "srv/CancelPlannerBenchmark.srv"
+  "srv/AnalyzeBenchmarkTrajectory.srv"
   "action/MoveToPose.action"
   "action/MoveToJoints.action"
   "action/PlanMotion.action"

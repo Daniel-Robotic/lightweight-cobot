@@ -1,0 +1,13 @@
+# Максимальное число серий; 0 — все
+uint32 limit
+---
+# Список получен
+bool success
+# Стабильный машинный код
+string code
+# Русское сообщение
+string message
+# Идентификаторы сохранённых серий
+string[] series_ids
+# Сводки серий в JSON в том же порядке, что series_ids
+string[] summaries_json

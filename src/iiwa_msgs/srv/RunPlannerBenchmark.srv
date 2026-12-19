@@ -1,0 +1,29 @@
+# Явный список планировщиков pipeline/planner_id; auto и скрытый fallback запрещены
+string[] planners
+# Идентификатор серии; пусто — сгенерировать
+string series_id
+# Единая цель всех запусков серии
+iiwa_msgs/PlanningGoal goal
+# Использовать переданный снимок стартового состояния
+bool has_start_state
+# Снимок стартового состояния
+moveit_msgs/RobotState start_state
+# Ожидаемая ревизия сцены; 0 — не проверять
+uint32 expected_revision
+# Ожидаемая эпоха мира; 0 — не проверять
+uint32 expected_epoch
+# Число повторов каждого планировщика; 0 — значение профиля
+int32 repeats
+# Таймаут одного запуска [с]; 0 — значение профиля
+float64 timeout
+---
+# Запрос серии обработан (отдельные запуски могли завершиться неудачей)
+bool success
+# Стабильный машинный код
+string code
+# Русское сообщение
+string message
+# Идентификатор созданной серии
+string series_id
+# Полная серия с сырыми прогонами и сводкой
+iiwa_msgs/BenchmarkSeries series

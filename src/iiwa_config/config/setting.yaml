@@ -48,6 +48,7 @@ controller:
     moveit_controllers: pkg://iiwa_config/config/moveit/moveit_controllers.yaml
     moveit_cpp: pkg://iiwa_config/config/moveit/moveit_cpp.yaml
     controlled_stop: pkg://iiwa_config/config/moveit/controlled_stop.yaml
+    benchmark: pkg://iiwa_config/config/moveit/planning_benchmark_profile.yaml
 
 tool:
   active: "patron"            # Активный инструмент: none | patron | ... (из tools.yaml)

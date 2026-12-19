@@ -1,0 +1,19 @@
+# Идентификатор серии
+string series_id
+# Формат экспорта: json | csv
+string format
+# Путь к файлу; пусто — только вернуть содержимое
+string path
+---
+# Экспорт выполнен
+bool success
+# Стабильный машинный код
+string code
+# Русское сообщение
+string message
+# Формат экспорта
+string format
+# Содержимое JSON или CSV
+string content
+# Путь записанного файла; пусто, если файл не записывался
+string path

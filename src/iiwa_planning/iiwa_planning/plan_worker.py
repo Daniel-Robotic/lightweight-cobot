@@ -55,7 +55,7 @@ def _error_text(code_value: int) -> str:
     mapping = {
         -27: "планировщик не уложился в отведённое время",
         -6: "планировщик не смог построить траекторию",
-        -2: "запрос недопустим для выбранного планировщика",
+        -2: "запрос недопустим или путь заблокирован для выбранного планировщика",
         -17: "недопустимое начальное состояние робота",
         -3: "неизвестная группа планирования",
         -1: "планирование завершилось неудачей",
@@ -97,6 +97,7 @@ def _lookup_world_from_frame(scene, state, frame: str) -> np.ndarray:
 def _build_scene(model, scene_msg):
     """Создаёт локальную копию Planning Scene из снимка сообщения."""
     from moveit.core.planning_scene import PlanningScene
+    from iiwa_planning import planning_benchmarks as benchmarks
 
     scene = PlanningScene(model)
     if scene_msg is not None:
@@ -105,6 +106,12 @@ def _build_scene(model, scene_msg):
         except Exception:
             for obj in scene_msg.world.collision_objects:
                 scene.apply_collision_object(obj)
+        acm = benchmarks.build_allowed_collision_matrix(scene_msg)
+        if acm is not None:
+            try:
+                scene.allowed_collision_matrix = acm
+            except Exception:
+                pass
         attached = getattr(scene_msg.robot_state, "attached_collision_objects", [])
         for item in attached:
             try:
@@ -247,9 +254,15 @@ def run_worker(args: dict) -> int:
                 else utils.PlanningCode.PLANNING_FAILED
             )
             result["timed_out"] = code_value == -27
+            detail = ""
+            try:
+                detail = str(plan_result.error_code.message or "").strip()
+            except Exception:
+                detail = ""
             result["message"] = (
                 f"Планировщик '{pipeline}/{planner_id}' не построил траекторию: "
                 f"{_error_text(code_value)} (код MoveIt {code_value})"
+                + (f": {detail}" if detail else "")
             )
         else:
             trajectory_msg = plan_result.trajectory.get_robot_trajectory_msg()

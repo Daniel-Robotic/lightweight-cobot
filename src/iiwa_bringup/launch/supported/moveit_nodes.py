@@ -117,6 +117,7 @@ def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool, moti
                 "default_frame": settings.planning.default_frame,
                 "planning_attempts": settings.planning.planning_attempts,
                 "planning_profile_path": profile_path,
+                "benchmark_profile_path": settings.controller.moveit.benchmark,
                 # При включённом Motion Manager старые действия /cobot/*
                 # отключаются: единственный владелец движения — диспетчер.
                 "motion_manager_enabled": bool(motion_manager_enabled),

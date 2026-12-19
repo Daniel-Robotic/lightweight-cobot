@@ -61,6 +61,9 @@ from shape_msgs.msg import SolidPrimitive
 
 from iiwa_msgs.action import MoveToJoints, MoveToPose, PlanMotion as PlanMotionAction
 from iiwa_msgs.msg import (
+    BenchmarkMetrics,
+    BenchmarkRun,
+    BenchmarkSeries,
     PlanCandidate,
     PlanRequest,
     PlannerInfo,
@@ -70,20 +73,28 @@ from iiwa_msgs.msg import (
     SimulationStatus,
 )
 from iiwa_msgs.srv import (
+    AnalyzeBenchmarkTrajectory,
+    CancelPlannerBenchmark,
     CheckRobotState,
     ComputeFK,
     ComputeJacobian,
+    ExportPlannerBenchmark,
     GetFrameTransform,
+    GetPlannerBenchmark,
     GetPlannerRegistry,
+    ListPlannerBenchmarks,
     MoveToNamedPose,
     PlanMotion,
     PlanParallel,
     PlanSequence,
+    RetimeTrajectory,
+    RunPlannerBenchmark,
     SmoothTrajectory,
     SolveIK,
     GetSceneSnapshot,
 )
 
+from iiwa_planning import planning_benchmarks as benchmarks
 from iiwa_planning import planning_utils as utils
 from iiwa_planning.planning_utils import PlanningCode, PlanningValidationError
 
@@ -91,7 +102,7 @@ from iiwa_planning.planning_utils import PlanningCode, PlanningValidationError
 _PLANNER_ERROR_MESSAGES = {
     -27: "планировщик не уложился в отведённое время",
     -6: "планировщик не смог построить траекторию",
-    -2: "запрос недопустим для выбранного планировщика",
+    -2: "запрос недопустим или путь заблокирован для выбранного планировщика",
     -17: "недопустимое начальное состояние робота",
     -3: "неизвестная группа планирования",
     -1: "планирование завершилось неудачей",
@@ -135,8 +146,18 @@ class IiwaMotionServer(Node):
         self._sim_revision = 0
         self._sim_epoch = 0
         self._sim_available = False
+        self._benchmark_lock = threading.Lock()
+        self._benchmark_series = {}
+        self._benchmark_order = []
+        self._benchmark_cancel_events = {}
         self._setup_parameters()
         self._profile = utils.load_planning_profile(self._profile_path)
+        try:
+            self._benchmark_profile = benchmarks.load_benchmark_profile(
+                self._benchmark_profile_path
+            )
+        except benchmarks.BenchmarkError:
+            raise
         self._setup_moveit()
         self._setup_simulation_subscription()
         self._setup_servers()
@@ -173,6 +194,18 @@ class IiwaMotionServer(Node):
             except Exception:
                 profile_path = ""
         self._profile_path = profile_path
+        benchmark_profile_path = str(self._param("benchmark_profile_path", ""))
+        if not benchmark_profile_path:
+            try:
+                benchmark_profile_path = str(
+                    Path(get_package_share_directory("iiwa_config"))
+                    / "config"
+                    / "moveit"
+                    / "planning_benchmark_profile.yaml"
+                )
+            except Exception:
+                benchmark_profile_path = ""
+        self._benchmark_profile_path = benchmark_profile_path
         # Скрытый планировщик по умолчанию запрещён контрактом.
         self._default_planner = ""
 
@@ -278,6 +311,33 @@ class IiwaMotionServer(Node):
         )
         self._service_clients["get_scene"] = self.create_client(
             GetPlanningScene, "get_planning_scene", callback_group=cb
+        )
+        self._service_clients["retime"] = self.create_client(
+            RetimeTrajectory, "planning/retime_ruckig", callback_group=cb
+        )
+        self.create_service(
+            RunPlannerBenchmark, "planning/benchmark/run", self._handle_benchmark_run,
+            callback_group=cb,
+        )
+        self.create_service(
+            ExportPlannerBenchmark, "planning/benchmark/export", self._handle_benchmark_export,
+            callback_group=cb,
+        )
+        self.create_service(
+            GetPlannerBenchmark, "planning/benchmark/get", self._handle_benchmark_get,
+            callback_group=cb,
+        )
+        self.create_service(
+            ListPlannerBenchmarks, "planning/benchmark/list", self._handle_benchmark_list,
+            callback_group=cb,
+        )
+        self.create_service(
+            CancelPlannerBenchmark, "planning/benchmark/cancel", self._handle_benchmark_cancel,
+            callback_group=cb,
+        )
+        self.create_service(
+            AnalyzeBenchmarkTrajectory, "planning/benchmark/analyze",
+            self._handle_benchmark_analyze, callback_group=cb,
         )
 
     # ------------------------------------------------------------------
@@ -1606,6 +1666,1191 @@ class IiwaMotionServer(Node):
             return ""
         text = text.strip()
         return text[-limit:] if len(text) > limit else text
+
+    # ------------------------------------------------------------------
+    # Сравнение планировщиков
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _benchmark_has_russian(text: str) -> bool:
+        """Проверяет наличие кириллицы в сообщении пользователю."""
+        return any("\u0400" <= ch <= "\u04ff" for ch in str(text or ""))
+
+    def _benchmark_metrics_message(self, metrics: dict) -> BenchmarkMetrics:
+        """Строит сообщение метрик; отсутствующие значения задаются как NaN."""
+        message = BenchmarkMetrics()
+        present = benchmarks.metrics_present(metrics)
+        message.available = bool(benchmarks.metrics_available(metrics))
+        message.present = [bool(value) for value in present]
+        message.missing = [str(name) for name in benchmarks.missing_metrics(metrics)]
+        for key in benchmarks.METRIC_KEYS:
+            value = metrics.get(key)
+            setattr(
+                message,
+                key,
+                float(value) if value is not None else float("nan"),
+            )
+        return message
+
+    def _benchmark_series_message(
+        self,
+        *,
+        payload: dict,
+        created_at,
+        scene_msg,
+        start_q: list[float],
+        goal,
+        selected_entries,
+        run_messages,
+    ) -> BenchmarkSeries:
+        """Строит сообщение серии с зафиксированным снимком, прогонами и сводкой."""
+        snapshot = payload["snapshot"]
+        summary = payload["summary"]
+        message = BenchmarkSeries()
+        message.series_id = str(payload["series_id"])
+        message.created_at = copy.deepcopy(created_at)
+        message.group_name = str(snapshot.get("group_name", ""))
+        message.pose_link = str(snapshot.get("pose_link", ""))
+        message.scene = copy.deepcopy(scene_msg)
+        start_state = RobotStateMsg()
+        start_state.joint_state.name = list(benchmarks.JOINT_NAMES)
+        start_state.joint_state.position = [float(v) for v in start_q]
+        message.start_state = start_state
+        message.start_joints = [float(v) for v in start_q]
+        message.goal = copy.deepcopy(goal)
+        message.moveit_version = str(snapshot.get("moveit_version", ""))
+        message.ompl_version = str(snapshot.get("ompl_version", ""))
+        message.selected_planners = [copy.deepcopy(entry) for entry in selected_entries]
+        message.repeats = int(snapshot.get("repeats", 0))
+        seeds = snapshot.get("seeds", [])
+        message.seed_names = [str(seed.get("name", "")) for seed in seeds]
+        message.seed_joints_flat = [
+            float(value)
+            for seed in seeds
+            for value in seed.get("joints", [])
+        ]
+        message.planning_time_budget_s = float(snapshot.get("planning_time_budget_s", 0.0))
+        message.timeout_s = float(snapshot.get("timeout_s", 0.0))
+        message.velocity_scaling = float(snapshot.get("velocity_scaling", 0.0))
+        message.acceleration_scaling = float(snapshot.get("acceleration_scaling", 0.0))
+        message.planning_attempts = int(snapshot.get("planning_attempts", 0))
+        message.smooth_ruckig = bool(snapshot.get("smooth_ruckig", False))
+        message.discretization_step_s = float(snapshot.get("discretization_step_s", 0.0))
+        message.parametrization = str(snapshot.get("parametrization", ""))
+        message.jerk_method = str(snapshot.get("jerk_method", ""))
+        message.clearance_method = str(snapshot.get("clearance_method", ""))
+        message.revision = int(snapshot.get("revision", 0))
+        message.epoch = int(snapshot.get("epoch", 0))
+        message.runs = list(run_messages)
+        message.total_runs = int(summary.get("total_runs", 0))
+        message.success_count = int(summary.get("success_count", 0))
+        message.failure_count = int(summary.get("failure_count", 0))
+        message.timeout_count = int(summary.get("timeout_count", 0))
+        message.cancelled_count = int(summary.get("cancelled_count", 0))
+        message.success_rate = float(summary.get("success_rate", 0.0))
+        available = []
+        counts = []
+        means = []
+        minimums = []
+        maximums = []
+        metric_stats = summary.get("metrics", {})
+        for metric_key in benchmarks.METRIC_KEYS:
+            stats = metric_stats.get(metric_key, {})
+            available.append(bool(stats.get("available", False)))
+            counts.append(int(stats.get("count", 0)))
+            for target, source in ((means, "mean"), (minimums, "min"), (maximums, "max")):
+                value = stats.get(source)
+                target.append(float(value) if value is not None else float("nan"))
+        message.summary_metric_available = available
+        message.summary_metric_count = counts
+        message.summary_metric_mean = means
+        message.summary_metric_min = minimums
+        message.summary_metric_max = maximums
+        message.summary_json = json.dumps(
+            summary, ensure_ascii=False, sort_keys=True, allow_nan=False
+        )
+        return message
+
+    def _benchmark_run_message(self, record: dict, trajectory) -> BenchmarkRun:
+        """Строит сообщение одной записи запуска серии."""
+        message = BenchmarkRun()
+        message.series_id = str(record.get("series_id", ""))
+        message.index = int(record.get("index", 0))
+        message.planner = str(record.get("planner", ""))
+        message.pipeline = str(record.get("pipeline", ""))
+        message.planner_id = str(record.get("planner_id", ""))
+        message.repeat = int(record.get("repeat", 0))
+        message.seed = str(record.get("seed", ""))
+        message.outcome = str(record.get("outcome", ""))
+        message.code = str(record.get("code", ""))
+        message.message = str(record.get("message", ""))
+        message.success = bool(record.get("success", False))
+        message.timed_out = bool(record.get("timed_out", False))
+        message.cancelled = bool(record.get("cancelled", False))
+        message.timeout_s = float(record.get("timeout_s", 0.0))
+        metrics = {key: record.get(key) for key in benchmarks.METRIC_KEYS}
+        message.metrics = self._benchmark_metrics_message(metrics)
+        message.has_trajectory = bool(record.get("has_trajectory", False))
+        message.trajectory = (
+            copy.deepcopy(trajectory) if trajectory is not None else RobotTrajectory()
+        )
+        return message
+
+    def _compute_min_clearance(self, scene_msg, trajectory_msg, group_name: str) -> float:
+        """Вычисляет минимальный зазор траектории до препятствий сцены [м]."""
+        from moveit.core.collision_detection import CollisionRequest, CollisionResult
+        from moveit.core.planning_scene import PlanningScene as CorePlanningScene
+        from moveit.core.robot_state import RobotState as CoreRobotState
+
+        try:
+            scene = CorePlanningScene(self._robot_model)
+            try:
+                scene.process_planning_scene_world(scene_msg.world)
+            except Exception:
+                for obj in scene_msg.world.collision_objects:
+                    scene.apply_collision_object(obj)
+            acm = benchmarks.build_allowed_collision_matrix(scene_msg)
+            if acm is not None:
+                scene.allowed_collision_matrix = acm
+            attached = getattr(scene_msg.robot_state, "attached_collision_objects", [])
+            for item in attached:
+                try:
+                    scene.process_attached_collision_object(item)
+                except Exception:
+                    pass
+        except Exception as exc:
+            raise benchmarks.BenchmarkError(
+                benchmarks.BenchmarkCode.INVALID_SCENE,
+                f"Не удалось применить снимок Planning Scene для расчёта зазора: {exc}",
+            ) from exc
+        samples = benchmarks.parse_trajectory_samples(trajectory_msg)
+        joint_names = list(self._joint_names) if self._joint_names else list(benchmarks.JOINT_NAMES)
+        request = CollisionRequest()
+        if group_name:
+            request.joint_model_group_name = str(group_name)
+        request.distance = True
+        request.contacts = False
+        minimum = None
+        for index, position in enumerate(samples["positions"]):
+            mapping = dict(zip(benchmarks.JOINT_NAMES, position))
+            ordered = [float(mapping.get(name, position[index_name])) for index_name, name in enumerate(joint_names)]
+            state = CoreRobotState(self._robot_model)
+            try:
+                state.set_joint_group_positions(group_name, ordered)
+                state.update()
+                result = CollisionResult()
+                scene.check_collision(request, result, state)
+            except Exception as exc:
+                raise benchmarks.BenchmarkError(
+                    benchmarks.BenchmarkCode.CLEARANCE_FAILED,
+                    f"Ошибка расчёта зазора в точке {index}: {exc}",
+                ) from exc
+            distance = float(result.distance)
+            if not math.isfinite(distance):
+                continue
+            if distance < 0.0:
+                distance = 0.0
+            if minimum is None or distance < minimum:
+                minimum = distance
+        if minimum is None:
+            raise benchmarks.BenchmarkError(
+                benchmarks.BenchmarkCode.CLEARANCE_FAILED,
+                "Не удалось получить минимальный зазор траектории до препятствий",
+            )
+        self.get_logger().info(
+            "Минимальный зазор траектории: "
+            f"{minimum:.6f} м; объектов в сцене={len(scene_msg.world.collision_objects)}; "
+            f"идентификаторы={[obj.id for obj in scene_msg.world.collision_objects]}"
+        )
+        return float(minimum)
+
+    def _kill_benchmark_worker(self, process, log_handle) -> None:
+        """Завершает группу процессов рабочего процесса бенчмарка."""
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=3.0)
+            except Exception:
+                pass
+            for handle in (process.stdin, process.stdout):
+                try:
+                    if handle is not None:
+                        handle.close()
+                except Exception:
+                    pass
+        try:
+            if log_handle is not None:
+                log_handle.close()
+        except Exception:
+            pass
+
+    def _run_benchmark_worker(
+        self,
+        *,
+        workdir: Path,
+        index: int,
+        series_id: str,
+        scene_path: Path,
+        goal_path: Path,
+        entry,
+        start_q: list[float],
+        timeout: float,
+        base_params: dict,
+        cancel_event: threading.Event,
+    ) -> dict:
+        """Запускает изолированный реальный запрос планирования без исполнителя."""
+        node_name = f"planning_benchmark_{uuid.uuid4().hex[:10]}"
+        run_dir = workdir / f"run_{index}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        request_path = run_dir / "request.json"
+        result_path = run_dir / "result.json"
+        trajectory_path = run_dir / "trajectory.cdr"
+        params_path = run_dir / "params.yaml"
+        log_path = run_dir / "worker.log"
+        request_payload = {
+            "node_name": node_name,
+            "pipeline": entry.pipeline,
+            "planner_id": entry.planner_id,
+            "goal_file": str(goal_path),
+            "scene_file": str(scene_path),
+            "start_joints": [float(v) for v in start_q],
+            "group_name": self._planning_group,
+            "pose_link": self._pose_link,
+            "timeout": float(timeout),
+        }
+        request_path.write_text(
+            json.dumps(request_payload, ensure_ascii=False), encoding="utf-8"
+        )
+        worker_params = copy.deepcopy(base_params)
+        worker_params["use_sim_time"] = False
+        params_payload = {node_name: {"ros__parameters": worker_params}}
+        params_path.write_text(
+            yaml.safe_dump(params_payload, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        log_handle = open(log_path, "w", encoding="utf-8")
+        command = [
+            sys.executable,
+            "-m",
+            "iiwa_planning.plan_worker",
+            "--request", str(request_path),
+            "--result", str(result_path),
+            "--trajectory", str(trajectory_path),
+            "--ros-args",
+            "--params-file", str(params_path),
+        ]
+        worker_env = os.environ.copy()
+        parent_domain = int(worker_env.get("ROS_DOMAIN_ID", "0") or 0)
+        worker_domain = 10 + (uuid.uuid4().int % 200)
+        if worker_domain == parent_domain:
+            worker_domain = 10 + ((worker_domain - 9) % 200)
+        worker_env["ROS_DOMAIN_ID"] = str(worker_domain)
+        worker_env["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+        process = subprocess.Popen(
+            command,
+            cwd=run_dir,
+            env=worker_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=log_handle,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+
+        def cancelled_result(elapsed):
+            return {
+                "outcome": benchmarks.BenchmarkCode.OUTCOME_CANCELLED,
+                "code": benchmarks.BenchmarkCode.CANCELLED,
+                "message": (
+                    f"Планировщик '{entry.id}' остановлен: "
+                    "серия сравнения планировщиков отменена пользователем"
+                ),
+                "planning_time_s": elapsed,
+                "trajectory": None,
+            }
+
+        try:
+            ready = False
+            ready_deadline = time.monotonic() + 25.0
+            while time.monotonic() < ready_deadline:
+                if cancel_event.is_set():
+                    self._kill_benchmark_worker(process, log_handle)
+                    return cancelled_result(None)
+                line = self._read_line_timeout(process, 0.1)
+                if line is not None and line.strip() == "READY":
+                    ready = True
+                    break
+                if process.poll() is not None:
+                    break
+            if cancel_event.is_set():
+                self._kill_benchmark_worker(process, log_handle)
+                return cancelled_result(None)
+            if not ready:
+                return {
+                    "outcome": benchmarks.BenchmarkCode.OUTCOME_FAILED,
+                    "code": benchmarks.BenchmarkCode.PLANNING_FAILED,
+                    "message": (
+                        f"Рабочий процесс планировщика '{entry.id}' не подтвердил готовность: "
+                        + self._tail_log(log_path)
+                    ),
+                    "planning_time_s": None,
+                    "trajectory": None,
+                }
+            started = time.monotonic()
+            try:
+                process.stdin.write("GO\n")
+                process.stdin.flush()
+            except Exception as exc:
+                return {
+                    "outcome": benchmarks.BenchmarkCode.OUTCOME_FAILED,
+                    "code": benchmarks.BenchmarkCode.PLANNING_FAILED,
+                    "message": f"Не удалось запустить планирование '{entry.id}': {exc}",
+                    "planning_time_s": None,
+                    "trajectory": None,
+                }
+            while True:
+                if cancel_event.is_set():
+                    elapsed = time.monotonic() - started
+                    self._kill_benchmark_worker(process, log_handle)
+                    return cancelled_result(float(elapsed))
+                if process.poll() is not None:
+                    break
+                if time.monotonic() - started >= timeout:
+                    self._kill_benchmark_worker(process, log_handle)
+                    return {
+                        "outcome": benchmarks.BenchmarkCode.OUTCOME_TIMEOUT,
+                        "code": benchmarks.BenchmarkCode.PLANNER_TIMEOUT,
+                        "message": (
+                            f"Планировщик '{entry.id}' превысил таймаут "
+                            f"{timeout:.3f} с и был остановлен"
+                        ),
+                        "planning_time_s": float(timeout),
+                        "trajectory": None,
+                    }
+                time.sleep(0.01)
+            result_data = None
+            read_error = "некорректный формат файла результата"
+            if result_path.is_file():
+                try:
+                    loaded = json.loads(result_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        result_data = loaded
+                    else:
+                        read_error = "корень файла результата не является объектом"
+                except Exception as exc:
+                    result_data = None
+                    read_error = str(exc)
+            else:
+                read_error = "файл результата не создан"
+            if not isinstance(result_data, dict):
+                return {
+                    "outcome": benchmarks.BenchmarkCode.OUTCOME_FAILED,
+                    "code": benchmarks.BenchmarkCode.PLANNING_FAILED,
+                    "message": (
+                        f"Рабочий процесс '{entry.id}' завершился без результата: "
+                        f"{read_error}; " + self._tail_log(log_path)
+                    ),
+                    "planning_time_s": None,
+                    "trajectory": None,
+                }
+            planning_time = benchmarks.finite_or_none(result_data.get("planning_time"))
+            if result_data.get("success"):
+                try:
+                    trajectory = self._deserialize_message(trajectory_path, RobotTrajectory)
+                except Exception as exc:
+                    return {
+                        "outcome": benchmarks.BenchmarkCode.OUTCOME_FAILED,
+                        "code": benchmarks.BenchmarkCode.PLANNING_FAILED,
+                        "message": f"Не удалось прочитать траекторию '{entry.id}': {exc}",
+                        "planning_time_s": planning_time,
+                        "trajectory": None,
+                    }
+                points = len(trajectory.joint_trajectory.points)
+                if points < 2:
+                    return {
+                        "outcome": benchmarks.BenchmarkCode.OUTCOME_FAILED,
+                        "code": benchmarks.BenchmarkCode.PLANNING_FAILED,
+                        "message": f"Планировщик '{entry.id}' вернул пустую траекторию",
+                        "planning_time_s": planning_time,
+                        "trajectory": None,
+                    }
+                message = str(
+                    result_data.get("message")
+                    or f"План построен планировщиком '{entry.id}'"
+                )
+                if not self._benchmark_has_russian(message):
+                    message = f"План построен планировщиком '{entry.id}'"
+                return {
+                    "outcome": benchmarks.BenchmarkCode.OUTCOME_SUCCESS,
+                    "code": benchmarks.BenchmarkCode.OK,
+                    "message": message,
+                    "planning_time_s": planning_time,
+                    "trajectory": trajectory,
+                }
+            code = str(result_data.get("code") or benchmarks.BenchmarkCode.PLANNING_FAILED)
+            timed_out = bool(result_data.get("timed_out", False)) or code == "PLANNER_TIMEOUT"
+            message = str(
+                result_data.get("message") or "Планировщик не построил траекторию"
+            )
+            if not self._benchmark_has_russian(message):
+                message = "Ошибка планировщика: " + message
+            if not timed_out:
+                log_tail = self._tail_log(log_path, 500).strip()
+                if log_tail:
+                    self.get_logger().info(
+                        f"Диагностика планировщика '{entry.id}': {log_tail}"
+                    )
+            if timed_out:
+                code = benchmarks.BenchmarkCode.PLANNER_TIMEOUT
+                outcome = benchmarks.BenchmarkCode.OUTCOME_TIMEOUT
+            else:
+                outcome = benchmarks.BenchmarkCode.OUTCOME_FAILED
+            return {
+                "outcome": outcome,
+                "code": code,
+                "message": message,
+                "planning_time_s": planning_time,
+                "trajectory": None,
+            }
+        finally:
+            self._kill_benchmark_worker(process, log_handle)
+
+    def _handle_benchmark_run(
+        self,
+        request: RunPlannerBenchmark.Request,
+        response: RunPlannerBenchmark.Response,
+    ) -> RunPlannerBenchmark.Response:
+        """Обработчик /planning/benchmark/run: серия реальных запросов без исполнителя."""
+        response.success = False
+        response.code = benchmarks.BenchmarkCode.INVALID_REQUEST
+        response.message = "Серия сравнения планировщиков не выполнена"
+        series_id = str(request.series_id or "").strip() or f"benchmark_{uuid.uuid4().hex[:12]}"
+        workdir = None
+        cancel_event = None
+        try:
+            registry = self._ensure_registry()
+            self._check_scene_expectation(request.expected_revision, request.expected_epoch)
+            profile = self._benchmark_profile
+            planners_raw = [str(item or "").strip() for item in request.planners]
+            allowed = self._allowed_ids_message(registry)
+            if not planners_raw:
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.PLANNER_SELECTION_REQUIRED,
+                    "Не выбран ни один планировщик для сравнения. "
+                    f"Допустимые идентификаторы: {allowed}",
+                )
+            if any(item.lower() == "auto" for item in planners_raw):
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.PLANNER_NOT_FOUND,
+                    "Автоматический выбор планировщика 'auto' запрещён: укажите явные "
+                    f"идентификаторы. Допустимые идентификаторы: {allowed}",
+                )
+            if len(set(planners_raw)) != len(planners_raw):
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.DUPLICATE_PLANNER,
+                    "Список планировщиков содержит дубликаты; укажите каждого один раз",
+                )
+            entries = {}
+            selected_entries = []
+            for item in planners_raw:
+                matching = None
+                for entry in registry.planners:
+                    if entry.id == item:
+                        matching = entry
+                        break
+                if matching is None:
+                    raise PlanningValidationError(
+                        benchmarks.BenchmarkCode.PLANNER_NOT_FOUND,
+                        f"Планировщик '{item}' отсутствует в реестре MoveIt. "
+                        f"Допустимые идентификаторы: {allowed}",
+                    )
+                if not matching.available:
+                    raise PlanningValidationError(
+                        benchmarks.BenchmarkCode.PLANNER_INCOMPATIBLE,
+                        f"Планировщик '{item}' несовместим: "
+                        f"{matching.reason or 'недоступен'}. Допустимые идентификаторы: {allowed}",
+                    )
+                entries[item] = matching
+                selected_entries.append(matching)
+            goal_type = str(request.goal.type or "").strip().lower()
+            if goal_type not in ("joints", "pose", "named"):
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.INVALID_GOAL_TYPE,
+                    "Сравнение планировщиков поддерживает цели joints, pose и named",
+                )
+            for entry in entries.values():
+                self._check_goal_supported(entry, goal_type)
+            repeats = int(request.repeats) if int(request.repeats) > 0 else int(profile["repeats"])
+            if repeats <= 0 or repeats > int(profile["max_repeats"]):
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.INVALID_REPEATS,
+                    f"Число повторов должно быть в диапазоне [1; {profile['max_repeats']}], "
+                    f"получено {repeats}",
+                )
+            total_runs = len(planners_raw) * repeats
+            if total_runs > int(profile["max_runs"]):
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.INVALID_REPEATS,
+                    f"Число запусков серии {total_runs} превышает предел профиля "
+                    f"{profile['max_runs']}",
+                )
+            if request.timeout and float(request.timeout) != 0.0:
+                timeout = self._parse_timeout(float(request.timeout))
+            else:
+                timeout = float(profile["timeout_s"])
+            if not math.isfinite(timeout) or timeout <= 0.0:
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.INVALID_TIMEOUT,
+                    "Таймаут запуска бенчмарка должен быть положительным конечным числом",
+                )
+            velocity = self._validate_scaling(
+                request.goal.velocity_scaling, profile["velocity_scaling"]
+            )
+            acceleration = self._validate_scaling(
+                request.goal.acceleration_scaling, profile["acceleration_scaling"]
+            )
+            attempts = (
+                int(request.goal.planning_attempts)
+                if int(request.goal.planning_attempts) > 0
+                else int(profile["planning_attempts"])
+            )
+            if attempts <= 0 or attempts > 100:
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.INVALID_REQUEST,
+                    f"Недопустимое число попыток планирования: {attempts}",
+                )
+            planning_time_budget = float(request.goal.planning_time or 0.0)
+            if planning_time_budget <= 0.0:
+                planning_time_budget = float(profile["planning_time_s"])
+            if not math.isfinite(planning_time_budget) or planning_time_budget <= 0.0:
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.INVALID_TIMEOUT,
+                    "Время планирования бенчмарка должно быть положительным конечным числом",
+                )
+            with self._benchmark_lock:
+                if series_id in self._benchmark_series or series_id in self._benchmark_cancel_events:
+                    raise PlanningValidationError(
+                        benchmarks.BenchmarkCode.SERIES_EXISTS,
+                        f"Серия сравнения планировщиков '{series_id}' уже существует",
+                    )
+            scene_msg, current_q, _ = self._build_scene_snapshot()
+            start_q = (
+                self._joints_from_state_msg(request.start_state)
+                if request.has_start_state
+                else current_q
+            )
+            original_goal = copy.deepcopy(request.goal)
+            goal_copy = copy.deepcopy(request.goal)
+            goal_copy.velocity_scaling = velocity
+            goal_copy.acceleration_scaling = acceleration
+            goal_copy.planning_attempts = attempts
+            goal_copy.planning_time = float(min(planning_time_budget, timeout))
+            created_at = self.get_clock().now().to_msg()
+            created_at_dict = {
+                "sec": int(created_at.sec),
+                "nanosec": int(created_at.nanosec),
+            }
+            digest = benchmarks.scene_digest(scene_msg)
+            seeds = [{"name": "start", "joints": [float(v) for v in start_q]}]
+            selected_payload = [
+                {
+                    "id": entry.id,
+                    "pipeline": entry.pipeline,
+                    "planner_id": entry.planner_id,
+                    "plugin": entry.plugin,
+                    "version": entry.version,
+                    "algorithm_type": entry.algorithm_type,
+                    "available": bool(entry.available),
+                }
+                for entry in selected_entries
+            ]
+            discretization = benchmarks.discretization_metadata(
+                step_s=profile["discretization_step_s"],
+                parametrization=profile["parametrization"],
+                jerk_method=profile["jerk_method"],
+                clearance_method=profile["clearance_method"],
+                clearance_group=profile["clearance_group"],
+                velocity_scaling=velocity,
+                acceleration_scaling=acceleration,
+                uniform_discretization=True,
+                path_tolerance_rad=profile.get("path_tolerance_rad"),
+            )
+            snapshot_dict = benchmarks.snapshot_to_dict(
+                series_id=series_id,
+                created_at=created_at_dict,
+                group_name=self._planning_group,
+                pose_link=self._pose_link,
+                scene_msg=scene_msg,
+                start_joints=start_q,
+                goal=goal_copy,
+                moveit_version=registry.moveit_version,
+                ompl_version=registry.ompl_version,
+                selected_planners=selected_payload,
+                repeats=repeats,
+                seeds=seeds,
+                planning_time_budget_s=planning_time_budget,
+                timeout_s=timeout,
+                velocity_scaling=velocity,
+                acceleration_scaling=acceleration,
+                planning_attempts=attempts,
+                smooth_ruckig=False,
+                discretization=discretization,
+                revision=self._sim_revision,
+                epoch=self._sim_epoch,
+                digest=digest,
+            )
+            workdir = Path(tempfile.mkdtemp(prefix="iiwa_benchmark_", dir="/tmp"))
+            scene_path = workdir / "scene.cdr"
+            goal_path = workdir / "goal.cdr"
+            self._serialize_message(scene_path, scene_msg)
+            self._serialize_message(goal_path, goal_copy)
+            base_params = self._collect_parameters()
+            cancel_event = threading.Event()
+            with self._benchmark_lock:
+                self._benchmark_cancel_events[series_id] = cancel_event
+            run_records = []
+            run_messages = []
+            run_index = 0
+            for planner_id in planners_raw:
+                entry = entries[planner_id]
+                for repeat_index in range(1, repeats + 1):
+                    if cancel_event.is_set():
+                        metrics = benchmarks.empty_metrics(None)
+                        record = benchmarks.make_run_record(
+                            series_id=series_id,
+                            index=run_index,
+                            planner=entry.id,
+                            pipeline=entry.pipeline,
+                            planner_id=entry.planner_id,
+                            repeat=repeat_index,
+                            seed="start",
+                            outcome=benchmarks.BenchmarkCode.OUTCOME_CANCELLED,
+                            code=benchmarks.BenchmarkCode.CANCELLED,
+                            message=(
+                                "Серия сравнения планировщиков отменена пользователем "
+                                "до запуска"
+                            ),
+                            timeout_s=timeout,
+                            metrics=metrics,
+                            has_trajectory=False,
+                        )
+                        run_records.append(record)
+                        run_messages.append(self._benchmark_run_message(record, None))
+                        run_index += 1
+                        continue
+                    worker_result = self._run_benchmark_worker(
+                        workdir=workdir,
+                        index=run_index,
+                        series_id=series_id,
+                        scene_path=scene_path,
+                        goal_path=goal_path,
+                        entry=entry,
+                        start_q=start_q,
+                        timeout=timeout,
+                        base_params=base_params,
+                        cancel_event=cancel_event,
+                    )
+                    outcome = worker_result["outcome"]
+                    code = worker_result["code"]
+                    message = worker_result["message"]
+                    planning_time = worker_result.get("planning_time_s")
+                    trajectory = worker_result.get("trajectory")
+                    normalized_trajectory = None
+                    metrics = benchmarks.empty_metrics(planning_time)
+                    has_trajectory = False
+                    point_count = 0
+                    if outcome == benchmarks.BenchmarkCode.OUTCOME_SUCCESS and trajectory is not None:
+                        retime_request = RetimeTrajectory.Request()
+                        retime_request.trajectory = copy.deepcopy(trajectory)
+                        retime_request.planning_scene = copy.deepcopy(scene_msg)
+                        retime_request.group_name = self._planning_group
+                        retime_request.velocity_scaling_factor = float(velocity)
+                        retime_request.acceleration_scaling_factor = float(acceleration)
+                        retime_request.sample_period = float(profile["discretization_step_s"])
+                        retime_request.method = "time_optimal"
+                        retime_request.path_tolerance = float(
+                            profile.get("path_tolerance_rad", 0.00001)
+                        )
+                        retime_response, retime_error = self._call_sync(
+                            "retime", retime_request, timeout=max(20.0, timeout + 15.0)
+                        )
+                        if retime_error or retime_response is None or not retime_response.success:
+                            outcome = benchmarks.BenchmarkCode.OUTCOME_FAILED
+                            code = benchmarks.BenchmarkCode.PARAMETRIZATION_FAILED
+                            detail = (
+                                retime_error
+                                or (
+                                    retime_response.message
+                                    if retime_response is not None
+                                    else "нет ответа"
+                                )
+                            )
+                            message = (
+                                "Не удалось нормализовать траекторию Ruckig с общим шагом: "
+                                + str(detail)
+                            )
+                            metrics = benchmarks.empty_metrics(planning_time)
+                        else:
+                            normalized_trajectory = retime_response.trajectory
+                            try:
+                                clearance = self._compute_min_clearance(
+                                    scene_msg,
+                                    normalized_trajectory,
+                                    profile["clearance_group"],
+                                )
+                                metrics = benchmarks.compute_trajectory_metrics(
+                                    normalized_trajectory,
+                                    planning_time_s=planning_time,
+                                    clearance_m=clearance,
+                                )
+                                has_trajectory = True
+                                point_count = len(
+                                    normalized_trajectory.joint_trajectory.points
+                                )
+                            except benchmarks.BenchmarkError as exc:
+                                outcome = benchmarks.BenchmarkCode.OUTCOME_FAILED
+                                code = exc.code
+                                message = exc.message
+                                metrics = benchmarks.empty_metrics(planning_time)
+                                normalized_trajectory = None
+                    if outcome != benchmarks.BenchmarkCode.OUTCOME_SUCCESS and not self._benchmark_has_russian(message):
+                        message = "Ошибка планирования: " + str(message)
+                    record = benchmarks.make_run_record(
+                        series_id=series_id,
+                        index=run_index,
+                        planner=entry.id,
+                        pipeline=entry.pipeline,
+                        planner_id=entry.planner_id,
+                        repeat=repeat_index,
+                        seed="start",
+                        outcome=outcome,
+                        code=code,
+                        message=message,
+                        timeout_s=timeout,
+                        metrics=metrics,
+                        has_trajectory=has_trajectory,
+                        trajectory_waypoint_count=point_count,
+                    )
+                    run_records.append(record)
+                    run_messages.append(
+                        self._benchmark_run_message(
+                            record,
+                            normalized_trajectory if has_trajectory else None,
+                        )
+                    )
+                    run_index += 1
+            payload = benchmarks.make_series_payload(
+                series_id=series_id,
+                created_at=created_at_dict,
+                snapshot=snapshot_dict,
+                runs=run_records,
+                discretization=discretization,
+            )
+            summary_payload = payload["summary"]
+            series_message = self._benchmark_series_message(
+                payload=payload,
+                created_at=created_at,
+                scene_msg=scene_msg,
+                start_q=start_q,
+                goal=goal_copy,
+                selected_entries=selected_entries,
+                run_messages=run_messages,
+            )
+            with self._benchmark_lock:
+                self._benchmark_series[series_id] = {
+                    "payload": payload,
+                    "message": series_message,
+                }
+                self._benchmark_order.append(series_id)
+            response.success = True
+            response.code = benchmarks.BenchmarkCode.OK
+            response.message = (
+                f"Серия сравнения планировщиков '{series_id}' завершена: успешно "
+                f"{summary_payload['success_count']} из {summary_payload['total_runs']} запусков; "
+                "цели исполнителю не отправлялись"
+            )
+            response.series_id = series_id
+            response.series = series_message
+        except PlanningValidationError as exc:
+            response.success = False
+            response.code = exc.code
+            response.message = exc.message
+        except benchmarks.BenchmarkError as exc:
+            response.success = False
+            response.code = exc.code
+            response.message = exc.message
+        except Exception as exc:
+            response.success = False
+            response.code = benchmarks.BenchmarkCode.PLANNING_FAILED
+            response.message = f"Внутренняя ошибка сравнения планировщиков: {exc}"
+        finally:
+            if cancel_event is not None:
+                with self._benchmark_lock:
+                    self._benchmark_cancel_events.pop(series_id, None)
+            if workdir is not None:
+                try:
+                    import shutil
+
+                    shutil.rmtree(workdir, ignore_errors=True)
+                except Exception:
+                    pass
+        return response
+
+    def _handle_benchmark_export(
+        self,
+        request: ExportPlannerBenchmark.Request,
+        response: ExportPlannerBenchmark.Response,
+    ) -> ExportPlannerBenchmark.Response:
+        """Обработчик /planning/benchmark/export: JSON или CSV одной серии."""
+        response.success = False
+        response.code = benchmarks.BenchmarkCode.INVALID_FORMAT
+        response.message = "Экспорт серии сравнения планировщиков не выполнен"
+        response.format = str(request.format or "")
+        response.content = ""
+        response.path = ""
+        try:
+            fmt = str(request.format or "").strip().lower()
+            if fmt not in ("json", "csv"):
+                raise benchmarks.BenchmarkError(
+                    benchmarks.BenchmarkCode.INVALID_FORMAT,
+                    f"Неизвестный формат экспорта '{request.format}': допустимы json и csv",
+                )
+            series_id = str(request.series_id or "").strip()
+            with self._benchmark_lock:
+                stored = self._benchmark_series.get(series_id)
+            if stored is None:
+                raise benchmarks.BenchmarkError(
+                    benchmarks.BenchmarkCode.SERIES_NOT_FOUND,
+                    f"Серия сравнения планировщиков '{series_id}' не найдена",
+                )
+            payload = stored["payload"]
+            content = (
+                benchmarks.export_json(payload)
+                if fmt == "json"
+                else benchmarks.export_csv(payload)
+            )
+            path_text = str(request.path or "").strip()
+            if path_text:
+                try:
+                    output_path = Path(path_text)
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    output_path.write_text(content, encoding="utf-8")
+                except Exception as exc:
+                    raise benchmarks.BenchmarkError(
+                        benchmarks.BenchmarkCode.EXPORT_FAILED,
+                        f"Не удалось записать файл экспорта '{path_text}': {exc}",
+                    ) from exc
+            response.success = True
+            response.code = benchmarks.BenchmarkCode.OK
+            response.message = f"Серия сравнения планировщиков экспортирована в {fmt.upper()}"
+            response.format = fmt
+            response.content = content
+            response.path = path_text
+        except benchmarks.BenchmarkError as exc:
+            response.success = False
+            response.code = exc.code
+            response.message = exc.message
+        except Exception as exc:
+            response.success = False
+            response.code = benchmarks.BenchmarkCode.EXPORT_FAILED
+            response.message = f"Ошибка экспорта серии сравнения планировщиков: {exc}"
+        return response
+
+    def _handle_benchmark_get(
+        self,
+        request: GetPlannerBenchmark.Request,
+        response: GetPlannerBenchmark.Response,
+    ) -> GetPlannerBenchmark.Response:
+        """Обработчик /planning/benchmark/get: чтение сохранённой серии."""
+        response.success = False
+        response.code = benchmarks.BenchmarkCode.SERIES_NOT_FOUND
+        response.message = "Серия сравнения планировщиков не найдена"
+        series_id = str(request.series_id or "").strip()
+        with self._benchmark_lock:
+            stored = self._benchmark_series.get(series_id)
+        if stored is None:
+            response.message = f"Серия сравнения планировщиков '{series_id}' не найдена"
+            return response
+        response.success = True
+        response.code = benchmarks.BenchmarkCode.OK
+        response.message = f"Серия сравнения планировщиков '{series_id}' прочитана"
+        response.series = copy.deepcopy(stored["message"])
+        return response
+
+    def _handle_benchmark_list(
+        self,
+        request: ListPlannerBenchmarks.Request,
+        response: ListPlannerBenchmarks.Response,
+    ) -> ListPlannerBenchmarks.Response:
+        """Обработчик /planning/benchmark/list: список сохранённых серий."""
+        response.success = False
+        response.code = benchmarks.BenchmarkCode.INVALID_REQUEST
+        response.message = "Список серий сравнения планировщиков не получен"
+        try:
+            limit = int(request.limit)
+            with self._benchmark_lock:
+                ids = list(self._benchmark_order)
+                if limit > 0:
+                    ids = ids[-limit:]
+                items = [self._benchmark_series[series_id] for series_id in ids if series_id in self._benchmark_series]
+            for stored in items:
+                payload = stored["payload"]
+                response.series_ids.append(str(payload["series_id"]))
+                response.summaries_json.append(
+                    json.dumps(
+                        payload["summary"],
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                )
+            response.success = True
+            response.code = benchmarks.BenchmarkCode.OK
+            response.message = f"Получено серий сравнения планировщиков: {len(response.series_ids)}"
+        except Exception as exc:
+            response.success = False
+            response.code = benchmarks.BenchmarkCode.INVALID_REQUEST
+            response.message = f"Ошибка чтения списка серий сравнения планировщиков: {exc}"
+        return response
+
+    def _handle_benchmark_cancel(
+        self,
+        request: CancelPlannerBenchmark.Request,
+        response: CancelPlannerBenchmark.Response,
+    ) -> CancelPlannerBenchmark.Response:
+        """Обработчик /planning/benchmark/cancel: отмена активной серии."""
+        response.success = False
+        response.code = benchmarks.BenchmarkCode.SERIES_NOT_ACTIVE
+        response.message = "Активная серия сравнения планировщиков не найдена"
+        series_id = str(request.series_id or "").strip()
+        with self._benchmark_lock:
+            event = self._benchmark_cancel_events.get(series_id)
+        if event is None:
+            response.message = (
+                f"Активная серия сравнения планировщиков '{series_id}' не найдена "
+                "или уже завершена"
+            )
+            return response
+        event.set()
+        response.success = True
+        response.code = benchmarks.BenchmarkCode.OK
+        response.message = f"Запрос отмены серии сравнения планировщиков '{series_id}' принят"
+        return response
+
+    def _handle_benchmark_analyze(
+        self,
+        request: AnalyzeBenchmarkTrajectory.Request,
+        response: AnalyzeBenchmarkTrajectory.Response,
+    ) -> AnalyzeBenchmarkTrajectory.Response:
+        """Обработчик /planning/benchmark/analyze: метрики известной траектории."""
+        response.success = False
+        response.code = benchmarks.BenchmarkCode.INVALID_TRAJECTORY
+        response.message = "Метрики известной траектории не рассчитаны"
+        response.series_id = ""
+        response.json = ""
+        response.csv = ""
+        started = time.monotonic()
+        try:
+            profile = self._benchmark_profile
+            registry = self._ensure_registry()
+            series_id = (
+                str(request.series_id or "").strip()
+                or f"reference_{uuid.uuid4().hex[:12]}"
+            )
+            group_name = str(request.group_name or self._planning_group).strip() or self._planning_group
+            if group_name != self._planning_group:
+                raise PlanningValidationError(
+                    benchmarks.BenchmarkCode.INVALID_REQUEST,
+                    f"Группа планирования '{group_name}' не поддерживается: "
+                    f"доступна '{self._planning_group}'",
+                )
+            with self._benchmark_lock:
+                if series_id in self._benchmark_series or series_id in self._benchmark_cancel_events:
+                    raise PlanningValidationError(
+                        benchmarks.BenchmarkCode.SERIES_EXISTS,
+                        f"Серия сравнения планировщиков '{series_id}' уже существует",
+                    )
+            if request.parametrize:
+                retime_request = RetimeTrajectory.Request()
+                retime_request.trajectory = copy.deepcopy(request.trajectory)
+                retime_request.planning_scene = copy.deepcopy(request.planning_scene)
+                retime_request.group_name = group_name
+                retime_request.velocity_scaling_factor = float(profile["velocity_scaling"])
+                retime_request.acceleration_scaling_factor = float(profile["acceleration_scaling"])
+                retime_request.sample_period = float(profile["discretization_step_s"])
+                retime_request.method = "time_optimal"
+                retime_request.path_tolerance = float(
+                    profile.get("path_tolerance_rad", 0.00001)
+                )
+                retime_response, retime_error = self._call_sync(
+                    "retime", retime_request, timeout=30.0
+                )
+                if retime_error or retime_response is None or not retime_response.success:
+                    detail = retime_error or (
+                        retime_response.message if retime_response is not None else "нет ответа"
+                    )
+                    raise benchmarks.BenchmarkError(
+                        benchmarks.BenchmarkCode.PARAMETRIZATION_FAILED,
+                        f"Не удалось перепараметризовать траекторию Ruckig: {detail}",
+                    )
+                normalized = retime_response.trajectory
+                parametrization = str(profile["parametrization"])
+                step_s = float(profile["discretization_step_s"])
+                uniform = True
+                velocity_scaling = float(profile["velocity_scaling"])
+                acceleration_scaling = float(profile["acceleration_scaling"])
+            else:
+                normalized = copy.deepcopy(request.trajectory)
+                samples = benchmarks.parse_trajectory_samples(normalized)
+                diffs = [
+                    samples["times"][index + 1] - samples["times"][index]
+                    for index in range(len(samples["times"]) - 1)
+                ]
+                uniform = bool(diffs) and all(abs(diff - diffs[0]) <= 1e-9 for diff in diffs)
+                step_s = float(diffs[0]) if uniform else 0.0
+                parametrization = "fixed_samples"
+                velocity_scaling = 1.0
+                acceleration_scaling = 1.0
+            samples = benchmarks.parse_trajectory_samples(normalized)
+            clearance = self._compute_min_clearance(
+                request.planning_scene, normalized, profile["clearance_group"]
+            )
+            elapsed = time.monotonic() - started
+            if elapsed <= 0.0:
+                elapsed = 1e-6
+            metrics = benchmarks.compute_trajectory_metrics(
+                normalized, planning_time_s=elapsed, clearance_m=clearance
+            )
+            created_at = self.get_clock().now().to_msg()
+            created_at_dict = {
+                "sec": int(created_at.sec),
+                "nanosec": int(created_at.nanosec),
+            }
+            first_positions = [float(v) for v in samples["positions"][0]]
+            reference_info = PlannerInfo()
+            reference_info.id = "reference/known_trajectory"
+            reference_info.pipeline = "reference"
+            reference_info.planner_id = "known_trajectory"
+            reference_info.plugin = "reference"
+            reference_info.version = "1"
+            reference_info.algorithm_type = "reference"
+            reference_info.available = True
+            reference_info.supported_goals = ["joints", "pose", "named"]
+            selected_payload = [
+                {
+                    "id": reference_info.id,
+                    "pipeline": reference_info.pipeline,
+                    "planner_id": reference_info.planner_id,
+                    "plugin": reference_info.plugin,
+                    "version": reference_info.version,
+                    "algorithm_type": reference_info.algorithm_type,
+                    "available": True,
+                }
+            ]
+            discretization = benchmarks.discretization_metadata(
+                step_s=step_s,
+                parametrization=parametrization,
+                jerk_method=profile["jerk_method"],
+                clearance_method=profile["clearance_method"],
+                clearance_group=profile["clearance_group"],
+                velocity_scaling=velocity_scaling,
+                acceleration_scaling=acceleration_scaling,
+                uniform_discretization=uniform,
+                path_tolerance_rad=(
+                    profile.get("path_tolerance_rad") if request.parametrize else None
+                ),
+            )
+            seeds = [{"name": "reference", "joints": first_positions}]
+            snapshot_dict = benchmarks.snapshot_to_dict(
+                series_id=series_id,
+                created_at=created_at_dict,
+                group_name=group_name,
+                pose_link=self._pose_link,
+                scene_msg=request.planning_scene,
+                start_joints=first_positions,
+                goal=request.goal,
+                moveit_version=registry.moveit_version,
+                ompl_version=registry.ompl_version,
+                selected_planners=selected_payload,
+                repeats=1,
+                seeds=seeds,
+                planning_time_budget_s=float(profile["planning_time_s"]),
+                timeout_s=float(profile["timeout_s"]),
+                velocity_scaling=velocity_scaling,
+                acceleration_scaling=acceleration_scaling,
+                planning_attempts=1,
+                smooth_ruckig=False,
+                discretization=discretization,
+                revision=self._sim_revision,
+                epoch=self._sim_epoch,
+            )
+            point_count = len(normalized.joint_trajectory.points)
+            record = benchmarks.make_run_record(
+                series_id=series_id,
+                index=0,
+                planner="reference/known_trajectory",
+                pipeline="reference",
+                planner_id="known_trajectory",
+                repeat=1,
+                seed="reference",
+                outcome=benchmarks.BenchmarkCode.OUTCOME_SUCCESS,
+                code=benchmarks.BenchmarkCode.OK,
+                message="Метрики известной траектории рассчитаны без отправки команд исполнителю",
+                timeout_s=float(profile["timeout_s"]),
+                metrics=metrics,
+                has_trajectory=True,
+                trajectory_waypoint_count=point_count,
+            )
+            payload = benchmarks.make_series_payload(
+                series_id=series_id,
+                created_at=created_at_dict,
+                snapshot=snapshot_dict,
+                runs=[record],
+                discretization=discretization,
+            )
+            series_message = self._benchmark_series_message(
+                payload=payload,
+                created_at=created_at,
+                scene_msg=request.planning_scene,
+                start_q=first_positions,
+                goal=request.goal,
+                selected_entries=[reference_info],
+                run_messages=[self._benchmark_run_message(record, normalized)],
+            )
+            if request.store_series:
+                with self._benchmark_lock:
+                    self._benchmark_series[series_id] = {
+                        "payload": payload,
+                        "message": series_message,
+                    }
+                    self._benchmark_order.append(series_id)
+            response.success = True
+            response.code = benchmarks.BenchmarkCode.OK
+            response.message = (
+                "Метрики известной траектории рассчитаны; единицы и шаг дискретизации "
+                "зафиксированы в экспорте"
+            )
+            response.series_id = series_id
+            response.metrics = self._benchmark_metrics_message(metrics)
+            response.normalized_trajectory = copy.deepcopy(normalized)
+            response.series = series_message
+            response.json = benchmarks.export_json(payload)
+            response.csv = benchmarks.export_csv(payload)
+        except PlanningValidationError as exc:
+            response.success = False
+            response.code = exc.code
+            response.message = exc.message
+        except benchmarks.BenchmarkError as exc:
+            response.success = False
+            response.code = exc.code
+            response.message = exc.message
+        except Exception as exc:
+            response.success = False
+            response.code = benchmarks.BenchmarkCode.INVALID_TRAJECTORY
+            response.message = f"Ошибка расчёта метрик известной траектории: {exc}"
+        return response
 
     # ------------------------------------------------------------------
     # Кинематика

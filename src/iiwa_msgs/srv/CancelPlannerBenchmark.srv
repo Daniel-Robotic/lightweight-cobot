@@ -1,0 +1,9 @@
+# Идентификатор активной серии
+string series_id
+---
+# Запрос отмены принят
+bool success
+# Стабильный машинный код
+string code
+# Русское сообщение
+string message
