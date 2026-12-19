@@ -70,6 +70,18 @@ install(PROGRAMS
   RENAME motion_sequence_runner
 )
 
+install(PROGRAMS
+  scripts/motion_manager.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME motion_manager
+)
+
+install(PROGRAMS
+  scripts/motion_domain_bridge.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME motion_domain_bridge
+)
+
 install(FILES
   scripts/motion_sequence_config.json
   DESTINATION share/${PROJECT_NAME}

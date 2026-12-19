@@ -1,0 +1,11 @@
+# Управление хранилищем сохранённых планов
+# Операция: get | list | delete | clear
+string operation
+# Идентификатор плана для операций get и delete
+string plan_id
+---
+bool success
+string code
+string message
+iiwa_msgs/PlanRecord plan
+iiwa_msgs/PlanRecord[] plans

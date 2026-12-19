@@ -43,7 +43,7 @@ iiwa_arm_controller:
 
     interpolate_from_desired_state: true
     allow_partial_joints_goal: false
-    allow_nonzero_velocity_at_trajectory_end: false
+    allow_nonzero_velocity_at_trajectory_end: true  # разрешает потоковые команды MoveIt Servo
 
     state_publish_rate: 50.0   # половина от update_rate, как в референсе lbr_fri_ros2_stack
     action_monitor_rate: 20.0

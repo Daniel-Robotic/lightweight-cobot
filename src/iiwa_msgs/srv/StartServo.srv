@@ -1,0 +1,12 @@
+# Запуск сессии Servo под управлением Motion Manager
+# Идентификатор нового потока команд Servo
+string stream_id
+# Источник запроса
+string source
+# Таймаут свежести команд [с]; 0 — значение по умолчанию
+float64 timeout
+---
+bool success
+string code
+string message
+iiwa_msgs/MotionStatus status

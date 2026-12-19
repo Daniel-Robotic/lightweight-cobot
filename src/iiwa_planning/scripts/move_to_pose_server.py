@@ -81,6 +81,7 @@ from iiwa_msgs.srv import (
     PlanSequence,
     SmoothTrajectory,
     SolveIK,
+    GetSceneSnapshot,
 )
 
 from iiwa_planning import planning_utils as utils
@@ -159,6 +160,7 @@ class IiwaMotionServer(Node):
         self._planning_group = str(self._param("planning_group", "iiwa_arm"))
         self._default_frame = str(self._param("default_frame", "base_link"))
         self._planning_attempts = int(self._param("planning_attempts", 1))
+        self._motion_manager_enabled = bool(self._param("motion_manager_enabled", False))
         profile_path = str(self._param("planning_profile_path", ""))
         if not profile_path:
             try:
@@ -211,18 +213,21 @@ class IiwaMotionServer(Node):
 
     def _setup_servers(self) -> None:
         cb = ReentrantCallbackGroup()
-        ActionServer(
-            self, MoveToPose, "cobot/move_to_pose", self._execute_pose,
-            callback_group=cb,
-            goal_callback=lambda _: GoalResponse.ACCEPT,
-            cancel_callback=lambda _: CancelResponse.ACCEPT,
-        )
-        ActionServer(
-            self, MoveToJoints, "cobot/move_to_joints", self._execute_joints,
-            callback_group=cb,
-            goal_callback=lambda _: GoalResponse.ACCEPT,
-            cancel_callback=lambda _: CancelResponse.ACCEPT,
-        )
+        # В режиме Motion Manager действия /cobot/* принадлежат диспетчеру,
+        # чтобы старые клиенты не могли обойти единый владелец движения.
+        if not self._motion_manager_enabled:
+            ActionServer(
+                self, MoveToPose, "cobot/move_to_pose", self._execute_pose,
+                callback_group=cb,
+                goal_callback=lambda _: GoalResponse.ACCEPT,
+                cancel_callback=lambda _: CancelResponse.ACCEPT,
+            )
+            ActionServer(
+                self, MoveToJoints, "cobot/move_to_joints", self._execute_joints,
+                callback_group=cb,
+                goal_callback=lambda _: GoalResponse.ACCEPT,
+                cancel_callback=lambda _: CancelResponse.ACCEPT,
+            )
         ActionServer(
             self, PlanMotionAction, "planning/plan_motion", self._execute_plan_motion,
             callback_group=cb,
@@ -250,10 +255,15 @@ class IiwaMotionServer(Node):
         self.create_service(
             CheckRobotState, "planning/check_state", self._handle_check_state, callback_group=cb
         )
+        if not self._motion_manager_enabled:
+            self.create_service(
+                MoveToNamedPose, "cobot/move_to_named", self._handle_named, callback_group=cb
+            )
+            self.create_service(Trigger, "cobot/stop", self._handle_stop, callback_group=cb)
         self.create_service(
-            MoveToNamedPose, "cobot/move_to_named", self._handle_named, callback_group=cb
+            GetSceneSnapshot, "planning/scene_snapshot", self._handle_scene_snapshot,
+            callback_group=cb,
         )
-        self.create_service(Trigger, "cobot/stop", self._handle_stop, callback_group=cb)
         self._service_clients["smooth"] = self.create_client(
             SmoothTrajectory, "planning/smooth_ruckig", callback_group=cb
         )
@@ -2153,6 +2163,22 @@ class IiwaMotionServer(Node):
             response.code = PlanningCode.PLANNING_FAILED
             response.message = f"Выполнение траектории для '{name}' прервано (hardware fault?)"
             self.get_logger().error(response.message)
+        return response
+
+    def _handle_scene_snapshot(self, request: GetSceneSnapshot.Request, response: GetSceneSnapshot.Response):
+        """Возвращает снимок планирующей сцены и её ревизию/эпоху для Motion Manager."""
+        try:
+            scene_msg, _current_q, _scene_copy = self._build_scene_snapshot()
+            response.success = True
+            response.code = PlanningCode.OK
+            response.message = "Снимок планирующей сцены получен"
+            response.revision = int(self._sim_revision)
+            response.epoch = int(self._sim_epoch)
+            response.scene = scene_msg
+        except Exception as exc:
+            response.success = False
+            response.code = PlanningCode.SCENE_STATE_UNAVAILABLE
+            response.message = f"Не удалось получить снимок планирующей сцены: {exc}"
         return response
 
     def _handle_stop(self, request: Trigger.Request, response: Trigger.Response):

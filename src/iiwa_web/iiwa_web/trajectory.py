@@ -1,18 +1,27 @@
+"""Веб-адаптер траекторий к единому Motion Manager.
+
+Модуль не публикует команды напрямую в контроллер привода: каждая траектория
+передаётся через сервис /motion/submit, поэтому блокировка, режимы, проверка
+сцены/лимитов и арбитраж Servo выполняются единым диспетчером движения.
+"""
+
 import csv
 import io
 from collections import deque
 from datetime import datetime
-from builtin_interfaces.msg import Duration
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+from iiwa_msgs.msg import MotionGoal, MotionRequest
+from iiwa_msgs.srv import ControlMotion, SubmitMotion
+from moveit_msgs.msg import RobotTrajectory
 
 from .config_loader import load_joint_limits, load_joint_names
 from .ros_node import get_bridge
 
 router = APIRouter(prefix="/trajectory", tags=["trajectory"])
 
-TOPIC = "/iiwa_arm_controller/joint_trajectory"
 JOINT_NAMES = load_joint_names()
 N_JOINTS = len(JOINT_NAMES)
 
@@ -23,7 +32,9 @@ def _log(msg: str) -> None:
     _log_lines.append(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {msg}")
 
 
-def _to_duration(seconds: float) -> Duration:
+def _to_duration(seconds: float):
+    from builtin_interfaces.msg import Duration
+
     sec = int(seconds)
     nanosec = int(round((seconds - sec) * 1e9))
     return Duration(sec=sec, nanosec=nanosec)
@@ -41,19 +52,51 @@ def _validate_limits(points: list[list[float]]) -> None:
                 )
 
 
-def _build_msg(rows: list[tuple[list[float], float]]) -> JointTrajectory:
-    msg = JointTrajectory()
-    msg.joint_names = JOINT_NAMES
+def _build_trajectory(rows: list[tuple[list[float], float]]) -> RobotTrajectory:
+    """Строит moveit_msgs/RobotTrajectory для единого Motion Manager."""
+    trajectory = RobotTrajectory()
+    joint_trajectory = trajectory.joint_trajectory
+    joint_trajectory.joint_names = list(JOINT_NAMES)
     for positions, t in rows:
-        pt = JointTrajectoryPoint()
-        pt.positions = positions
-        pt.time_from_start = _to_duration(t)
-        msg.points.append(pt)
-    return msg
+        point = JointTrajectoryPoint()
+        point.positions = [float(v) for v in positions]
+        point.velocities = [0.0] * N_JOINTS
+        point.accelerations = [0.0] * N_JOINTS
+        point.time_from_start = _to_duration(float(t))
+        joint_trajectory.points.append(point)
+    return trajectory
 
 
-def _publish(msg: JointTrajectory) -> None:
-    get_bridge().publish(TOPIC, JointTrajectory, msg)
+def _submit_trajectory(rows: list[tuple[list[float], float]]) -> dict:
+    """Передаёт траекторию в Motion Manager; прямой публикации в привод нет."""
+    request = SubmitMotion.Request()
+    request.request.mode = "plan_and_execute"
+    request.request.source = "web:trajectory"
+    request.request.goal.type = "trajectory"
+    request.request.goal.trajectory = _build_trajectory(rows)
+    try:
+        response = get_bridge().call_service(
+            SubmitMotion, "/motion/submit", request, timeout=30.0
+        )
+    except (RuntimeError, TimeoutError) as exc:
+        message = f"Motion Manager недоступен для траектории: {exc}"
+        _log(f"[submit] отказ: {message}")
+        raise HTTPException(503, message) from exc
+    if not response.success:
+        message = response.message or "Motion Manager отклонил траекторию"
+        _log(f"[submit] отказ {response.code}: {message}")
+        raise HTTPException(409, message)
+    _log(
+        f"[submit] принято Motion Manager: plan_id={response.plan_id}, "
+        f"task_id={response.task_id}, mode={response.status.mode}"
+    )
+    return {
+        "status": "sent",
+        "plan_id": response.plan_id,
+        "task_id": response.task_id,
+        "code": response.code,
+        "message": response.message,
+    }
 
 
 class Waypoint(BaseModel):
@@ -69,23 +112,24 @@ class SendRequest(BaseModel):
     validate_limits: bool = Field(True, description="Проверять лимиты суставов")
 
 
-@router.post("/send", summary="Отправить траекторию вручную (JSON)")
+@router.post("/send", summary="Отправить траекторию вручную через Motion Manager")
 def send_trajectory(req: SendRequest):
     """
     Принимает список точек с позициями суставов и временем от начала.
-    Публикует `JointTrajectory` в `/iiwa_arm_controller/joint_trajectory`.
+    Передаёт траекторию в `/motion/submit` Motion Manager; прямой публикации
+    в низкоуровневый контроллер привода нет.
     """
     rows = [(wp.positions, wp.time_from_start) for wp in req.points]
 
     if req.validate_limits:
         _validate_limits([r[0] for r in rows])
 
-    _publish(_build_msg(rows))
+    result = _submit_trajectory(rows)
     _log(f"[send] {len(rows)} точек, t_end={rows[-1][1]:.2f}с")
-    return {"status": "sent", "points": len(rows)}
+    return {"status": "sent", "points": len(rows), **result}
 
 
-@router.post("/send_csv", summary="Загрузить CSV и отправить траекторию")
+@router.post("/send_csv", summary="Загрузить CSV и отправить траекторию через Motion Manager")
 async def send_csv_trajectory(
     file: UploadFile = File(
         ...,
@@ -104,6 +148,7 @@ async def send_csv_trajectory(
     Порядок и имена колонок произвольны — сопоставление идёт по заголовку.
     Имена суставов нормализуются: `joint_1` = `joint1` = `JOINT1`.
     Колонка времени определяется по заголовку `t`, `time` или `time_from_start`.
+    Траектория передаётся только через единый Motion Manager.
     """
     sep = separator.replace("\\t", "\t")
     content = (await file.read()).decode("utf-8")
@@ -122,7 +167,7 @@ async def send_csv_trajectory(
     TIME_ALIASES = {"t", "time", "timefromstart"}
     norm_joint_to_idx = {_norm(j): i for i, j in enumerate(JOINT_NAMES)}
 
-    col_joint: dict[int, int] = {}  # col_index -> joint_index
+    col_joint: dict[int, int] = {}
     col_time: int | None = None
 
     for col_idx, h in enumerate(headers):
@@ -133,11 +178,18 @@ async def send_csv_trajectory(
             col_joint[col_idx] = norm_joint_to_idx[n]
 
     if col_time is None:
-        raise HTTPException(422, f"Колонка времени не найдена. Ожидалось одно из: t, time, time_from_start. Заголовки: {headers}")
+        raise HTTPException(
+            422,
+            "Колонка времени не найдена. Ожидалось одно из: t, time, time_from_start. "
+            f"Заголовки: {headers}",
+        )
 
     missing = sorted(set(range(N_JOINTS)) - set(col_joint.values()))
     if missing:
-        raise HTTPException(422, f"Не найдены колонки для суставов: {[JOINT_NAMES[i] for i in missing]}")
+        raise HTTPException(
+            422,
+            f"Не найдены колонки для суставов: {[JOINT_NAMES[i] for i in missing]}",
+        )
 
     joint_to_col = {j_idx: c_idx for c_idx, j_idx in col_joint.items()}
 
@@ -166,26 +218,24 @@ async def send_csv_trajectory(
     if validate_limits:
         _validate_limits([r[0] for r in rows])
 
-    _publish(_build_msg(rows))
+    result = _submit_trajectory(rows)
     _log(f"[csv] {file.filename} → {len(rows)} точек, t_end={rows[-1][1]:.2f}с")
-    return {"status": "sent", "points": len(rows), "filename": file.filename}
+    return {"status": "sent", "points": len(rows), "filename": file.filename, **result}
 
 
 def send_stop_trajectory() -> None:
-    """Publish a hold-position (or empty) trajectory to freeze joint motion."""
-    bridge = get_bridge()
-    joint_states = bridge.get_latest("/joint_states")
-    if joint_states is not None and len(joint_states.position) >= N_JOINTS:
-        current_positions = list(joint_states.position[:N_JOINTS])
-        hold_msg = _build_msg([(current_positions, 0.5)])
-        _publish(hold_msg)
-        _log("[stop] отправлена точка удержания текущей позиции")
-    else:
-        msg = JointTrajectory()
-        msg.joint_names = JOINT_NAMES
-        _publish(msg)
-        _log("[stop] joint_states недоступны, отправлена пустая траектория")
-
+    """Останавливает движение через контролируемый останов Motion Manager."""
+    request = ControlMotion.Request()
+    request.operation = "stop"
+    request.reason = "Останов движения из веб-интерфейса"
+    try:
+        response = get_bridge().call_service(
+            ControlMotion, "/motion/control", request, timeout=10.0
+        )
+    except (RuntimeError, TimeoutError) as exc:
+        _log(f"[stop] Motion Manager недоступен: {exc}")
+        return
+    _log(f"[stop] {response.code}: {response.message}")
 
 
 @router.get("/logs", summary="Последние лог-записи траекторного модуля")

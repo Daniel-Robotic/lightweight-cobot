@@ -32,7 +32,7 @@ def _load_planning_profiles(settings):
     return pipelines, profiles, str(profile_path)
 
 
-def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool):
+def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool, motion_manager_enabled: bool = False):
     """Возвращает (moveit_configs, [move_group, planning_native, move_to_pose_server])."""
     # Сопоставления XACRO должны соответствовать профилю оборудования:
     # симуляция не должна получать FRI-плагин в описании робота.
@@ -117,6 +117,9 @@ def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool):
                 "default_frame": settings.planning.default_frame,
                 "planning_attempts": settings.planning.planning_attempts,
                 "planning_profile_path": profile_path,
+                # При включённом Motion Manager старые действия /cobot/*
+                # отключаются: единственный владелец движения — диспетчер.
+                "motion_manager_enabled": bool(motion_manager_enabled),
             },
         ],
     )

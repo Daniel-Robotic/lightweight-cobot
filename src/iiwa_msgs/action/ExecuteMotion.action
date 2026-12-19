@@ -1,0 +1,27 @@
+# Цель: исполнить движение через Motion Manager
+iiwa_msgs/MotionRequest request
+---
+# Результат
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Состояние диспетчера
+string state
+# Идентификатор задачи
+string task_id
+# Идентификатор плана
+string plan_id
+# Результат планирования
+iiwa_msgs/PlanCandidate candidate
+# Сохранённый план
+iiwa_msgs/PlanRecord plan
+# Полное состояние диспетчера
+iiwa_msgs/MotionStatus status
+---
+# Обратная связь
+string state
+string task_id
+string plan_id
+string message

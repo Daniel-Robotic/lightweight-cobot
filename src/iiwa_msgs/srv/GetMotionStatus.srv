@@ -1,0 +1,6 @@
+# Запрос состояния диспетчера движения
+---
+bool success
+string code
+string message
+iiwa_msgs/MotionStatus status

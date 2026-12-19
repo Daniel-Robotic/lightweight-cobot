@@ -1,0 +1,10 @@
+# Управление диспетчером движения
+# Операция: status | lock | unlock | stop | stop_and_lock | reset_fault | clear_tasks
+string operation
+# Причина операции для журнала
+string reason
+---
+bool success
+string code
+string message
+iiwa_msgs/MotionStatus status

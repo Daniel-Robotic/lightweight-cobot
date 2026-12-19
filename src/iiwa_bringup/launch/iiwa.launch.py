@@ -19,6 +19,7 @@ from iiwa_utils import converter, setting_loader
 from supported.moveit_nodes import make_moveit_nodes
 from supported.rviz_nodes import make_rviz_nodes
 from supported.optional_nodes import make_foxglove_node, make_web_server_node
+from supported.motion_nodes import make_motion_bridge_node, make_motion_nodes
 
 
 def _context_value(context, name: str) -> str:
@@ -76,12 +77,61 @@ def _simulation_timeout(context) -> float:
     return timeout
 
 
+def _motion_manager_settings(context, simulate: bool) -> tuple[bool, int, str]:
+    """Читает явное включение Motion Manager и вычисляет домен привода.
+
+    По умолчанию новый путь исполнения выключен до приёмки этапа 09.
+    В изолированном симуляционном профиле motion_manager:=true включает
+    диспетчер движения и помещает контроллер привода в отдельный ROS_DOMAIN_ID.
+    """
+    raw = _context_value(context, "motion_manager").strip().lower()
+    enabled = raw in ("true", "1", "yes", "да", "on")
+    if not enabled:
+        return False, 0, ""
+    if not simulate:
+        raise ValueError(
+            "Motion Manager этапа 08 включается только в симуляционном профиле; "
+            "физический профиль FRI не затрагивается"
+        )
+    public_domain_raw = os.environ.get("ROS_DOMAIN_ID", "0").strip() or "0"
+    try:
+        public_domain = int(public_domain_raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Некорректный ROS_DOMAIN_ID публичного графа: {public_domain_raw!r}"
+        ) from exc
+    drive_raw = _context_value(context, "motion_drive_domain").strip()
+    if drive_raw:
+        try:
+            drive_domain = int(drive_raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Некорректный домен привода motion_drive_domain: {drive_raw!r}"
+            ) from exc
+    else:
+        drive_domain = (public_domain + 116) % 232
+        if drive_domain == public_domain:
+            drive_domain = (public_domain + 1) % 232
+    if drive_domain < 0 or drive_domain > 232:
+        raise ValueError(
+            f"Домен привода motion_drive_domain вне диапазона ROS 2 [0; 232]: {drive_domain}"
+        )
+    if drive_domain == public_domain:
+        raise ValueError(
+            "Домен привода motion_drive_domain должен отличаться от ROS_DOMAIN_ID публичного графа"
+        )
+    return True, int(drive_domain), str(drive_domain)
+
+
 def _runtime_setup(context, *args, **kwargs):
     """Формирует действия запуска в зависимости от эффективного профиля runtime."""
     setup = []
 
     settings = resolve_launch_settings(context)
     simulate = settings.runtime.mode == "simulation"
+    motion_manager_enabled, drive_domain, drive_domain_text = _motion_manager_settings(
+        context, simulate
+    )
 
     joint_limits_ros2 = converter.wrap_for_ros2_params(
         settings.controller.moveit.joint_limits,
@@ -162,6 +212,8 @@ def _runtime_setup(context, *args, **kwargs):
             "simulate": "true",
             "simulation_timeout": str(simulation_timeout),
         }
+        if motion_manager_enabled:
+            controller_args["controller_domain"] = drive_domain_text
     else:
         controller_args = {
             "robot_name": settings.robot.name,
@@ -184,7 +236,14 @@ def _runtime_setup(context, *args, **kwargs):
     )
 
     # Узлы MoveIt
-    moveit_configs, moveit_nodes = make_moveit_nodes(settings, robot_description, use_sim_time)
+    moveit_configs, moveit_nodes = make_moveit_nodes(
+        settings, robot_description, use_sim_time,
+        motion_manager_enabled=motion_manager_enabled,
+    )
+    if motion_manager_enabled:
+        moveit_nodes += make_motion_nodes(
+            settings, moveit_configs, robot_description, use_sim_time, drive_domain
+        )
 
     # Узел визуализации RViz
     rviz_nodes = make_rviz_nodes(
@@ -211,6 +270,10 @@ def _runtime_setup(context, *args, **kwargs):
         # Ленивый импорт: физический профиль не загружает модули Gazebo.
         from supported.simulation_nodes import make_simulation_nodes
 
+        if motion_manager_enabled:
+            # Мост запускается до готовности: controller_manager в домене
+            # привода получает robot_description, а публичный граф — /joint_states.
+            setup.append(make_motion_bridge_node(drive_domain))
         setup.append(controllers_include)
         setup += make_simulation_nodes(
             settings,
@@ -219,6 +282,8 @@ def _runtime_setup(context, *args, **kwargs):
             on_ready_actions=[*moveit_nodes, *rviz_nodes, *optional_nodes],
             cameras=active_cameras,
             camera_link_map=camera_link_map,
+            server_env={"ROS_DOMAIN_ID": drive_domain_text} if motion_manager_enabled else None,
+            watchdog_controller_domain=drive_domain_text if motion_manager_enabled else "",
         )
     else:
         setup.append(controllers_include)
@@ -275,6 +340,18 @@ def generate_launch_description():
         description="Таймаут готовности симуляции Gazebo (секунды, системные часы)",
     )
 
+    declare_motion_manager = DeclareLaunchArgument(
+        name="motion_manager",
+        default_value="false",
+        description="Явно включить Motion Manager и изоляцию привода (только симуляция)",
+    )
+
+    declare_motion_drive_domain = DeclareLaunchArgument(
+        name="motion_drive_domain",
+        default_value="",
+        description="ROS_DOMAIN_ID внутреннего домена привода (пусто — вычисляется автоматически)",
+    )
+
     return LaunchDescription([
         declare_simulate,
         declare_rviz,
@@ -283,5 +360,7 @@ def generate_launch_description():
         declare_runtime_backend,
         declare_runtime_viewer,
         declare_simulation_timeout,
+        declare_motion_manager,
+        declare_motion_drive_domain,
         OpaqueFunction(function=_runtime_setup),
     ])

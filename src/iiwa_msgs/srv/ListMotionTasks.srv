@@ -1,0 +1,8 @@
+# Запрос таблицы задач диспетчера движения
+# Ограничение числа задач; 0 — без ограничения
+uint32 limit
+---
+bool success
+string code
+string message
+iiwa_msgs/MotionTask[] tasks

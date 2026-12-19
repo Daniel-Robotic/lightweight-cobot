@@ -1,0 +1,12 @@
+# Унифицированный запрос планирования и/или исполнения движения
+iiwa_msgs/MotionRequest request
+---
+bool success
+string code
+string message
+string state
+string task_id
+string plan_id
+iiwa_msgs/PlanCandidate candidate
+iiwa_msgs/PlanRecord plan
+iiwa_msgs/MotionStatus status

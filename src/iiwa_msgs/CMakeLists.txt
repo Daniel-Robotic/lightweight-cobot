@@ -5,11 +5,20 @@ find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+find_package(control_msgs REQUIRED)
 find_package(action_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/SimulationStatus.msg"
+  "msg/MotionStatus.msg"
+  "msg/MotionTask.msg"
+  "msg/PlanRecord.msg"
+  "msg/MotionGoal.msg"
+  "msg/MotionRequest.msg"
+  "msg/ServoCommand.msg"
+  "msg/StopFeedback.msg"
   "msg/SceneObject.msg"
   "msg/SceneSnapshot.msg"
   "msg/PlannerInfo.msg"
@@ -41,10 +50,18 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GetScene.srv"
   "srv/MoveToPose.srv"
   "srv/MoveToNamedPose.srv"
+  "srv/GetMotionStatus.srv"
+  "srv/ControlMotion.srv"
+  "srv/SubmitMotion.srv"
+  "srv/ManagePlan.srv"
+  "srv/ListMotionTasks.srv"
+  "srv/StartServo.srv"
+  "srv/GetSceneSnapshot.srv"
   "action/MoveToPose.action"
   "action/MoveToJoints.action"
   "action/PlanMotion.action"
-  DEPENDENCIES geometry_msgs std_msgs action_msgs moveit_msgs
+  "action/ExecuteMotion.action"
+  DEPENDENCIES geometry_msgs std_msgs action_msgs moveit_msgs builtin_interfaces control_msgs
 )
 
 ament_export_dependencies(rosidl_default_runtime)

@@ -20,6 +20,11 @@
   <depend>moveit_planners_chomp</depend>
   <depend>moveit_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>action_msgs</depend>
+  <depend>tf2_msgs</depend>
+  <depend>trajectory_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>control_msgs</depend>
   <depend>std_srvs</depend>
   <depend>moveit_py</depend>
   <depend>pluginlib</depend>

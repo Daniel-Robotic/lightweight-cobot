@@ -25,6 +25,7 @@ def _setup_controllers(context, *args, **kwargs):
     description = LaunchConfiguration("description").perform(context)
     initial_positions_file = LaunchConfiguration("initial_positions_file").perform(context)
     simulate = LaunchConfiguration("simulate").perform(context).lower() in ("true", "1", "yes")
+    controller_domain = str(context.launch_configurations.get("controller_domain", "") or "").strip()
 
     # Профиль симуляции Gazebo: controller_manager уже создан системным плагином
     # gz_ros2_control внутри сервера Gazebo; здесь только загружаем контроллеры.
@@ -44,6 +45,11 @@ def _setup_controllers(context, *args, **kwargs):
         manager_timeout = max(int(math.ceil(timeout)) + 10, 15)
         switch_timeout = max(int(math.ceil(timeout)) + 5, 10)
 
+        spawner_kwargs = {}
+        if controller_domain:
+            # Изолированный домен привода: спавнер общается только с
+            # controller_manager внутри этого домена.
+            spawner_kwargs["additional_env"] = {"ROS_DOMAIN_ID": controller_domain}
         spawner = Node(
             package="controller_manager",
             executable="spawner",
@@ -60,6 +66,7 @@ def _setup_controllers(context, *args, **kwargs):
                 str(switch_timeout),
             ],
             parameters=[{"use_sim_time": True}],
+            **spawner_kwargs,
         )
 
         def _on_spawner_exit(event, _context):
@@ -171,5 +178,6 @@ def generate_launch_description():
         DeclareLaunchArgument("joint_position_tau", default_value="0.04"),
         DeclareLaunchArgument("controller", default_value="jtc"),
         DeclareLaunchArgument("simulation_timeout", default_value="60"),
+        DeclareLaunchArgument("controller_domain", default_value=""),
         OpaqueFunction(function=_setup_controllers),
     ])

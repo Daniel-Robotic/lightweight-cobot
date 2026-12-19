@@ -145,6 +145,8 @@ def make_simulation_nodes(
     on_ready_actions: list | None = None,
     cameras: list | None = None,
     camera_link_map: dict | None = None,
+    server_env: dict | None = None,
+    watchdog_controller_domain: str = "",
 ) -> list:
     """Возвращает действия сервера Gazebo, моста /clock, спавна модели и сторожа."""
     ready_actions = list(on_ready_actions or [])
@@ -195,6 +197,11 @@ def make_simulation_nodes(
 
     x, y, z, roll, pitch, yaw = _pose_xyz_rpy(settings.digital_twin.gazebo.pose)
 
+    server_kwargs = {}
+    if server_env:
+        # Сервер Gazebo вместе с плагином gz_ros2_control и JTC работает в
+        # изолированном домене привода, отдельном от публичного графа.
+        server_kwargs["additional_env"] = dict(server_env)
     server = Node(
         package="ros_gz_sim",
         executable="gzserver",
@@ -206,6 +213,7 @@ def make_simulation_nodes(
             "initial_sim_time": 0.0,
             "verbosity_level": 3,
         }],
+        **server_kwargs,
     )
 
     clock_bridge = Node(
@@ -304,17 +312,23 @@ def make_simulation_nodes(
             }],
         )
 
+    watchdog_arguments = [
+        "--timeout",
+        f"{float(timeout):.3f}",
+        "--reason-file",
+        str(reason_file),
+    ]
+    if watchdog_controller_domain:
+        watchdog_arguments += [
+            "--controller-domain",
+            str(watchdog_controller_domain),
+        ]
     watchdog = Node(
         package="iiwa_bringup",
         executable="simulation_watchdog",
         name="simulation_watchdog",
         output="screen",
-        arguments=[
-            "--timeout",
-            f"{float(timeout):.3f}",
-            "--reason-file",
-            str(reason_file),
-        ],
+        arguments=watchdog_arguments,
         parameters=[{"use_sim_time": False}],
     )
 

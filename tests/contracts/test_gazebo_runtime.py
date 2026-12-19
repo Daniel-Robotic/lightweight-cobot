@@ -530,8 +530,13 @@ try:
     result["controllers"] = controllers
 
     # Один источник /clock и его продвижение в системе координат ROS.
+    # Дожидаемся обновления графа обнаружения после старта probe-узла, не
+    # ослабляя проверку единственности публикатора.
     topic_types = dict(node.get_topic_names_and_types())
     result["clock_topic_types"] = topic_types.get("/clock", [])
+    clock_pub_deadline = time.monotonic() + 5.0
+    while node.count_publishers("/clock") == 0 and time.monotonic() < clock_pub_deadline:
+        rclpy.spin_once(node, timeout_sec=0.05)
     result["clock_publishers"] = node.count_publishers("/clock")
 
     clock_samples = []

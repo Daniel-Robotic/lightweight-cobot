@@ -12,10 +12,13 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import threading
 import time
 from pathlib import Path
 
 import rclpy
+from rclpy.context import Context
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
@@ -43,9 +46,14 @@ REQUIRED_TF_FRAMES = (
 class ReadinessWatchdog(Node):
     """Проверяет условия готовности Gazebo и контроллера и следит за таймаутом."""
 
-    def __init__(self, timeout: float) -> None:
+    def __init__(self, timeout: float, controller_domain: int | None = None) -> None:
         super().__init__("simulation_watchdog")
         self.timeout = float(timeout)
+        self._controller_domain = controller_domain
+        self._drive_context = None
+        self._drive_node = None
+        self._drive_executor = None
+        self._drive_thread = None
         self.started_at = time.monotonic()
         self.ready = False
         self.failure_reason: str | None = None
@@ -79,9 +87,40 @@ class ReadinessWatchdog(Node):
         self.create_subscription(JointState, "/joint_states", self._on_joints, qos_joints)
         self.create_subscription(TFMessage, "/tf", self._on_tf, qos_tf)
         self.create_subscription(TFMessage, "/tf_static", self._on_tf_static, qos_tf_static)
-        self._manager = self.create_client(
-            ListControllers, "/controller_manager/list_controllers"
-        )
+        if controller_domain is None:
+            self._manager = self.create_client(
+                ListControllers, "/controller_manager/list_controllers"
+            )
+        else:
+            # В изолированном профиле этапа 08 controller_manager находится в
+            # отдельном домене привода; опрашиваем его из второго контекста.
+            self._drive_context = Context()
+            try:
+                from rclpy.signals import SignalHandlerOptions
+
+                rclpy.init(
+                    context=self._drive_context,
+                    domain_id=int(controller_domain),
+                    signal_handler_options=SignalHandlerOptions.NO,
+                )
+            except Exception:
+                rclpy.init(context=self._drive_context, domain_id=int(controller_domain))
+            self._drive_node = Node(
+                "simulation_watchdog_drive",
+                context=self._drive_context,
+                use_global_arguments=False,
+            )
+            self._manager = self._drive_node.create_client(
+                ListControllers, "/controller_manager/list_controllers"
+            )
+            self._drive_executor = SingleThreadedExecutor(context=self._drive_context)
+            self._drive_executor.add_node(self._drive_node)
+            self._drive_thread = threading.Thread(
+                target=self._drive_executor.spin,
+                daemon=True,
+                name="watchdog_drive_executor",
+            )
+            self._drive_thread.start()
         self.create_timer(0.25, self._poll)
 
     def _on_clock(self, msg: Clock) -> None:
@@ -113,6 +152,24 @@ class ReadinessWatchdog(Node):
         """Собирает кадры статических преобразований TF."""
         for transform in msg.transforms:
             self._tf_frames.add(transform.child_frame_id)
+
+    def shutdown_drive(self) -> None:
+        """Останавливает вспомогательный контекст опроса домена привода."""
+        if self._drive_executor is not None:
+            try:
+                self._drive_executor.shutdown()
+            except Exception:
+                pass
+        if self._drive_node is not None:
+            try:
+                self._drive_node.destroy_node()
+            except Exception:
+                pass
+        if self._drive_context is not None:
+            try:
+                rclpy.shutdown(context=self._drive_context)
+            except Exception:
+                pass
 
     def _controllers_response(self, future) -> None:
         """Разбирает ответ сервиса controller_manager."""
@@ -217,7 +274,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Сторож готовности симуляции Gazebo")
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--reason-file", default="")
+    parser.add_argument(
+        "--controller-domain",
+        default="",
+        help="ROS_DOMAIN_ID контроллера привода (пусто — текущий домен)",
+    )
     args, _unknown = parser.parse_known_args(argv)
+    controller_domain = None
+    if str(args.controller_domain or "").strip():
+        try:
+            controller_domain = int(str(args.controller_domain).strip())
+        except ValueError:
+            print(
+                f"Некорректный домен контроллера: {args.controller_domain!r}",
+                flush=True,
+            )
+            return 2
 
     if not math.isfinite(args.timeout) or args.timeout <= 0.0:
         message = f"Некорректный таймаут готовности симуляции Gazebo: {args.timeout}"
@@ -225,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     rclpy.init(args=[])
-    node = ReadinessWatchdog(args.timeout)
+    node = ReadinessWatchdog(args.timeout, controller_domain=controller_domain)
     code = 0
     try:
         while rclpy.ok():
@@ -239,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             break
     finally:
         reason = node.failure_reason
+        node.shutdown_drive()
         node.destroy_node()
         rclpy.shutdown()
 

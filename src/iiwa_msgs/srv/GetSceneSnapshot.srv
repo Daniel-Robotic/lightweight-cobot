@@ -1,0 +1,8 @@
+# Запрос снимка планирующей сцены и её ревизии
+---
+bool success
+string code
+string message
+uint32 revision
+uint32 epoch
+moveit_msgs/PlanningScene scene
