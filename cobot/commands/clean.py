@@ -38,14 +38,14 @@ def _clean(dirs: List[str]) -> None:
 def register(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "clean",
-        help="Remove colcon build artifacts (build/ install/ log/)",
+        help="удалить артефакты сборки colcon (build/, install/, log/)",
     )
     p.add_argument(
         "target",
         nargs="?",
         metavar="all",
         default=None,
-        help="'all' to skip the prompt and delete all three directories at once",
+        help="'all' — удалить все три каталога без запроса",
     )
     p.set_defaults(func=run)
 

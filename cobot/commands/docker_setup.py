@@ -16,28 +16,24 @@ from cobot.process import StepProgress
 _PROJECT_DIR = Path(__file__).parent.parent.parent
 _DOCKER_DIR = _PROJECT_DIR / "docker"
 
-# Default Docker Hub repository and local image prefix used when building locally.
 # Репозиторий Docker Hub по умолчанию и локальный префикс образов при локальной сборке.
 _DEFAULT_HUB_REPO = "evilfisru/lwc"
 _DEFAULT_PREFIX = "lwc-local"
 
-# The images must be built in this order because each one is based on the previous.
 # Образы должны собираться в этом порядке, потому что каждый основан на предыдущем.
 _CONTROLLER_CHAIN = ["ros-core", "ros-base", "ros-iiwa7"]
-_WEBOTS_CHAIN = ["ros-core", "ros-base", "ros-iiwa7-webots"]
+# Симуляция Gazebo собирается на том же образе контроллера и ROS 2 Jazzy.
+_GAZEBO_CHAIN = ["ros-core", "ros-base", "ros-iiwa7"]
 
-# Maps each image to the image it is built FROM. None means it starts from base Ubuntu.
-# Сопоставляет каждый образ с тем, на основе которого он собирается. None - базовый Ubuntu.
+# Сопоставляет каждый образ с образом-родителем; None — базовый Ubuntu.
 _IMAGE_PARENT: dict[str, str | None] = {
     "ros-core": None,
     "ros-base": "ros-core",
     "ros-iiwa7": "ros-base",
-    "ros-iiwa7-webots": "ros-base",
 }
 
-# These images need the full project source as Docker build context.
 # Эти образы требуют полный исходный код проекта как контекст сборки.
-_NEEDS_PROJECT_CTX = {"ros-iiwa7", "ros-iiwa7-webots"}
+_NEEDS_PROJECT_CTX = {"ros-iiwa7"}
 
 
 @dataclass
@@ -118,7 +114,7 @@ def _execute(cfg: _Config) -> None:
     """Build or pull all images in the chain selected by the user's choices.
     Собирает или скачивает все образы из цепочки, выбранной пользователем.
     """
-    chain = _WEBOTS_CHAIN if cfg.variant == "webots" else _CONTROLLER_CHAIN
+    chain = _GAZEBO_CHAIN if cfg.variant == "gazebo" else _CONTROLLER_CHAIN
     n = len(chain)
     ok = True
     fail_msg = ""
@@ -147,7 +143,7 @@ def _execute(cfg: _Config) -> None:
         done(ok, f"Образы готовы: {cfg.image_prefix}:<name>-{cfg.ros_version}"
              if ok else fail_msg)
     else:
-        short = "webots" if cfg.variant == "webots" else "iiwa"
+        short = "iiwa"
         suffix = "-dev" if cfg.build_type == "dev" else ""
         full_ref = f"{cfg.hub_repo}:{short}-{cfg.ros_version}{suffix}"
         with StepProgress(f"Скачивание из {cfg.hub_repo} — ROS {cfg.ros_version}") as p:
@@ -171,7 +167,7 @@ def _discover_versions() -> List[str]:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    p = subparsers.add_parser("docker-setup", help="Build or pull Docker images for KUKA iiwa7")
+    p = subparsers.add_parser("docker-setup", help="собрать или скачать Docker-образы KUKA iiwa7")
     p.set_defaults(func=run)
 
 
@@ -198,12 +194,12 @@ def run(args: argparse.Namespace) -> None:
     variant_v = ui.select(
         "Что установить:",
         ["Только контроллер — ros-core, ros-base, ros-iiwa7",
-         "Контроллер с Webots — ros-core, ros-base, ros-iiwa7-webots"],
+         "Контроллер и симуляция Gazebo — ros-core, ros-base, ros-iiwa7"],
         "Только контроллер — ros-core, ros-base, ros-iiwa7",
     )
     if variant_v is None:
         return
-    variant = "webots" if variant_v.startswith("Контроллер с Webots") else "controller"
+    variant = "gazebo" if variant_v.startswith("Контроллер и симуляция") else "controller"
 
     build_type = ui.select("Тип сборки:", ["release", "dev"], "release")
     if build_type is None:

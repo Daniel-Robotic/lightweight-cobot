@@ -14,8 +14,6 @@ from cobot.process import StepProgress
 
 _PROJECT_DIR = Path(__file__).parent.parent.parent
 
-# The documentation source lives inside the project; it is mounted into the container
-# so MkDocs picks up live edits without rebuilding the image.
 # Исходники документации находятся внутри проекта; директория монтируется в контейнер,
 # чтобы MkDocs подхватывал изменения вживую без пересборки образа.
 _DOC_DIR = _PROJECT_DIR / "doc" / "lwc-doc"
@@ -211,13 +209,13 @@ def _normalize_port(value: str) -> str:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    p = subparsers.add_parser("doc-setup", help="Deploy or stop the documentation server")
+    p = subparsers.add_parser("doc-setup", help="запустить или остановить сервер документации")
     p.add_argument(
         "action",
         nargs="?",
         choices=["up", "down", "rebuild", "build"],
         default="up",
-        help="up — start (default), down — stop, rebuild — rebuild image and restart, build — generate static site + PDF",
+        help="up — запуск (по умолчанию), down — остановка, rebuild — пересборка образа и перезапуск, build — статический сайт и PDF",
     )
     p.set_defaults(func=run)
 

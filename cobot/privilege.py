@@ -8,14 +8,11 @@ from typing import List, Optional, Sequence
 from cobot import ui
 from cobot.ui import console
 
-# How often the keep-alive thread refreshes the sudo timestamp (seconds).
-# Sudo's default timeout is 15 min; 60 s gives a huge safety margin.
-# Как часто поток keep-alive обновляет токен sudo (секунды).
+# Как часто поток поддержки обновляет токен sudo (секунды).
 # Таймаут sudo по умолчанию 15 мин; 60 с даёт большой запас.
 _KEEPALIVE_INTERVAL = 60
 
-# Module-level state: whether sudo has been primed and the keep-alive thread.
-# Состояние уровня модуля: прогрет ли sudo и поток keep-alive.
+# Состояние уровня модуля: прогрет ли sudo и поток поддержки.
 _primed = False
 _keepalive_thread: Optional[threading.Thread] = None
 _keepalive_stop = threading.Event()
@@ -64,12 +61,10 @@ def _read_masked_password(prompt: str) -> Optional[str]:
         if kind == "backspace":
             if chars:
                 chars.pop()
-                # Erase one mask glyph: move back, overwrite with space, move back.
                 # Стираем один символ маски: назад, пробел, снова назад.
                 sys.stdout.write("\b \b")
                 sys.stdout.flush()
             continue
-        # Space and any printable char are part of the password.
         # Пробел и любой печатный символ — часть пароля.
         if kind == "space":
             chars.append(" ")

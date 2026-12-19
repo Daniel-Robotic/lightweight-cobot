@@ -1,24 +1,25 @@
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import signal
+import socket
 import subprocess
 import threading
-from typing import Callable, Dict, List, Optional, Sequence
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 
 from cobot.ui import console, done, header
 
-# Type of an optional callback invoked for every streamed output line.
 # Тип опционального колбэка, вызываемого для каждой строки потокового вывода.
 LineHook = Callable[[str], None]
 
-# Registry of all live subprocesses, so the signal handler can kill them on exit.
-# Maps pid -> Popen. Guarded by a lock because procs start/finish in helper calls.
-# Реестр всех живых подпроцессов, чтобы обработчик сигнала мог убить их при выходе.
-# Сопоставляет pid -> Popen. Защищён блокировкой, т.к. процессы создаются/завершаются в хелперах.
+# Реестр всех живых подпроцессов, чтобы обработчик сигнала мог завершить их при выходе.
+# Сопоставляет pid -> Popen. Защищён блокировкой, так как процессы создаются и завершаются в разных вызовах.
 _procs: Dict[int, subprocess.Popen] = {}
 _procs_lock = threading.Lock()
 _handlers_installed = False
@@ -35,18 +36,12 @@ def _unregister(proc: subprocess.Popen) -> None:
 
 
 def _kill_proc(proc: subprocess.Popen) -> None:
-    """Terminate a process and everything it spawned.
+    """Завершает процесс и всё, что он породил.
 
-    Three strategies, in order of how the process was started:
-      * a custom kill_fn (e.g. ``docker kill <container>``) registered on the proc;
-      * a new-session process (e.g. ros2 launch) — every node shares the session, so
-        ``pkill -s <sid>`` reaches all of them (killpg would only hit the launcher);
-      * otherwise the process group (SIGTERM then SIGKILL), or the bare process.
-
-    Завершает процесс и всё, что он породил. Три стратегии по способу запуска:
-    пользовательский kill_fn (например ``docker kill``); процесс в новой сессии
-    (ros2 launch — все узлы делят сессию, поэтому ``pkill -s`` достаёт каждый);
-    иначе группа процессов (SIGTERM→SIGKILL) или сам процесс.
+    Три стратегии по способу запуска: пользовательский kill_fn (например,
+    ``docker kill``); процесс в новой сессии (ros2 launch — все узлы делят
+    сессию, поэтому ``pkill -s`` достаёт каждый); иначе группа процессов
+    (SIGTERM, затем SIGKILL) или сам процесс.
     """
     if proc.poll() is not None:
         return
@@ -93,8 +88,9 @@ def _kill_proc(proc: subprocess.Popen) -> None:
 
 
 def kill_all() -> None:
-    """Kill every registered subprocess. Used by the signal handler and atexit.
-    Убивает каждый зарегистрированный подпроцесс. Используется обработчиком сигнала и atexit.
+    """Завершает каждый зарегистрированный подпроцесс.
+
+    Используется обработчиком сигнала и очисткой при выходе.
     """
     with _procs_lock:
         procs = list(_procs.values())
@@ -103,23 +99,27 @@ def kill_all() -> None:
 
 
 def _on_sigint(signum, frame):  # noqa: ANN001
-    """SIGINT handler: stop all children, print a cancel note, and exit non-zero.
-    Обработчик SIGINT: останавливает всех потомков, печатает заметку об отмене и выходит с ненулём.
-    """
+    """Обработчик SIGINT: останавливает потомков, печатает отмену и выходит с кодом 130."""
     kill_all()
     console.print("\n[yellow]Прервано пользователем (Ctrl-C).[/yellow]")
     raise SystemExit(130)
 
 
+def _on_sigterm(signum, frame):  # noqa: ANN001
+    """Обработчик SIGTERM: останавливает только собственные дочерние процессы."""
+    kill_all()
+    console.print("\n[yellow]Запущенные процессы остановлены по сигналу завершения.[/yellow]")
+    raise SystemExit(143)
+
+
 def install_signal_handlers() -> None:
-    """Install the SIGINT handler and atexit cleanup exactly once.
-    Устанавливает обработчик SIGINT и очистку atexit ровно один раз.
-    """
+    """Устанавливает обработчики SIGINT и SIGTERM и очистку atexit ровно один раз."""
     global _handlers_installed
     if _handlers_installed:
         return
     _handlers_installed = True
     signal.signal(signal.SIGINT, _on_sigint)
+    signal.signal(signal.SIGTERM, _on_sigterm)
     atexit.register(kill_all)
 
 
@@ -199,8 +199,7 @@ def _escape(s: str) -> str:
     return s.replace("[", "\\[")
 
 
-# A progress bar that sticks to the bottom while log lines scroll above it.
-# Прогресс-бар, "прилипающий" к низу, пока строки лога прокручиваются над ним.
+# Прогресс-бар, прилипающий к низу, пока строки журнала прокручиваются выше.
 def make_progress() -> Progress:
     """Create a Progress with a spinner, bar, percentage, and description column.
     Создаёт Progress со спиннером, баром, процентами и колонкой описания.
@@ -278,10 +277,8 @@ def run_step(
     return rc
 
 
-# A live progress context for tasks that run several commands or Python work and
-# need to drive the bar manually. Yields a small controller with .log()/.set().
-# Живой контекст прогресса для задач, выполняющих несколько команд или Python-работу
-# и управляющих баром вручную. Отдаёт небольшой контроллер с .log()/.set().
+# Живой контекст прогресса для задач, выполняющих несколько команд или работу
+# на Python и управляющих прогрессом вручную. Отдаёт контроллер с .log()/.set().
 class StepProgress:
     """Manual progress controller used as a context manager.
 
@@ -330,3 +327,231 @@ class StepProgress:
         if self._progress is not None:
             self._progress.__exit__(exc_type, exc, tb)
             self._progress = None
+
+
+# ---------------------------------------------------------------------------
+# Учёт ресурсов экземпляра: состояние, процессы, сигналы, порты, журнал
+# ---------------------------------------------------------------------------
+
+
+def state_root() -> Path:
+    """Возвращает каталог состояния экземпляров проекта.
+
+    Приоритет: переменная COBOT_STATE_DIR (изоляция тестов), затем
+    XDG_STATE_HOME, затем ~/.local/state.
+    """
+    explicit = os.environ.get("COBOT_STATE_DIR", "").strip()
+    if explicit:
+        root = Path(explicit)
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+        base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+        root = base / "lightweight-cobot"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def instance_state_path() -> Path:
+    """Возвращает путь к файлу состояния текущего экземпляра проекта."""
+    return state_root() / "instance.json"
+
+
+def instance_dir(instance_id: str) -> Path:
+    """Возвращает каталог временных файлов конкретного экземпляра."""
+    path = state_root() / "instances" / str(instance_id)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def log_dir() -> Path:
+    """Возвращает каталог журналов экземпляров."""
+    path = state_root() / "logs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def read_instance_state() -> Optional[Dict[str, Any]]:
+    """Читает сохранённое состояние экземпляра или возвращает None."""
+    path = instance_state_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_instance_state(state: Dict[str, Any]) -> None:
+    """Атомарно записывает состояние экземпляра в файл."""
+    path = instance_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def remove_instance_state(instance_id: Optional[str] = None) -> None:
+    """Удаляет файл состояния, только если он относится к указанному экземпляру."""
+    path = instance_state_path()
+    if not path.is_file():
+        return
+    if instance_id is not None:
+        current = read_instance_state()
+        if current is not None and current.get("instance_id") != instance_id:
+            return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def proc_start_time(pid: int) -> Optional[int]:
+    """Возвращает время запуска процесса из /proc/<pid>/stat (поле 22)."""
+    try:
+        text = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+        rest = text.rsplit(")", 1)[1].split()
+        return int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _proc_marker_matches(pid: int, instance_id: str) -> bool:
+    """Проверяет маркер COBOT_INSTANCE_ID в окружении процесса."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except OSError:
+        return False
+    marker = f"COBOT_INSTANCE_ID={instance_id}".encode("utf-8")
+    return marker in raw.split(b"\0")
+
+
+def process_is_owned(
+    pid: int,
+    starttime: Optional[int],
+    instance_id: Optional[str],
+    *,
+    require_marker: bool = True,
+) -> bool:
+    """Проверяет, что процесс жив и принадлежит записанному экземпляру.
+
+    Сверяются время запуска из /proc и маркер окружения, чтобы повторный stop
+    не затронул чужой процесс с тем же PID.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+    if starttime is not None and proc_start_time(pid) != int(starttime):
+        return False
+    if instance_id and require_marker:
+        if not _proc_marker_matches(pid, str(instance_id)):
+            return False
+    return True
+
+
+def _pid_running(pid: int) -> bool:
+    """Возвращает True, если процесс существует и ещё не стал зомби."""
+    if proc_start_time(pid) is None:
+        return False
+    try:
+        state = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != "Z"
+
+
+def terminate_owned_process(state: Dict[str, Any], grace: float = 5.0) -> bool:
+    """Завершает только принадлежащий экземпляру процесс и его группу.
+
+    Возвращает True, если процесс был опознан и ему отправлен сигнал; False,
+    если запись устарела или PID уже занят чужим процессом.
+    """
+    pid = state.get("pid")
+    if not isinstance(pid, int):
+        return False
+    instance_id = str(state.get("instance_id", ""))
+    starttime = state.get("starttime")
+    if not process_is_owned(pid, starttime, instance_id):
+        return False
+
+    pgid = state.get("pgid")
+    use_group = isinstance(pgid, int) and pgid > 0 and pgid == pid
+    try:
+        if use_group:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+    deadline = time.monotonic() + max(0.0, float(grace))
+    while time.monotonic() < deadline:
+        if not _pid_running(pid):
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            if use_group:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline and _pid_running(pid):
+            time.sleep(0.05)
+
+    # Добиваем оставшихся потомков собственной группы процессов.
+    if use_group:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return True
+
+
+def port_is_free(host: str, port: int) -> bool:
+    """Проверяет возможность занять TCP-порт по указанному адресу."""
+    bind_host = host.strip() if host and host.strip() else "0.0.0.0"
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        # SO_REUSEADDR позволяет отличить активного слушателя от TIME_WAIT
+        # после остановки собственного экземпляра.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((bind_host, int(port)))
+        except OSError:
+            return False
+    return True
+
+
+def wait_port_free(host: str, port: int, timeout: float = 5.0) -> bool:
+    """Ждёт освобождения порта после остановки собственного процесса."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while time.monotonic() < deadline:
+        if port_is_free(host, port):
+            return True
+        time.sleep(0.05)
+    return port_is_free(host, port)
+
+
+def port_accepts_connections(host: str, port: int, timeout: float = 0.2) -> bool:
+    """Проверяет, принимает ли кто-либо соединения на порту."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False

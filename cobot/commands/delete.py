@@ -52,18 +52,6 @@ def _remove_docker_images(log: Log) -> None:
         log(f"[green]✓[/green] Удалён образ: {img}")
 
 
-def _remove_webots_volume(log: Log) -> None:
-    """Remove the lwc-webots-cache Docker volume if it exists.
-    Удаляет Docker volume lwc-webots-cache если он существует.
-    """
-    result = subprocess.run(["docker", "volume", "inspect", "lwc-webots-cache"], capture_output=True)
-    if result.returncode != 0:
-        log("[dim]Volume кэша Webots не найден, пропускаем.[/dim]")
-        return
-    subprocess.run(["docker", "volume", "rm", "lwc-webots-cache"], capture_output=True)
-    log("[green]✓[/green] Удалён Docker volume: lwc-webots-cache")
-
-
 def _remove_ros2(log: Log) -> None:
     """Remove all ros-jazzy-* packages, the ros2-apt-source, and the ROS2 source line.
     Удаляет все пакеты ros-jazzy-*, ros2-apt-source и строку source ROS2 из конфигов.
@@ -94,33 +82,6 @@ def _remove_ros2(log: Log) -> None:
         log(f"[green]✓[/green] Очищен ~/{rc_name}")
 
 
-def _remove_webots(log: Log) -> None:
-    """Remove the webots package and clean WEBOTS_HOME from shell configs.
-    Удаляет пакет webots и очищает WEBOTS_HOME из конфигов оболочки.
-    """
-    log("[cyan]▸[/cyan] Удаление Webots...")
-    if not shutil.which("webots"):
-        log("[dim]Webots не найден, пропускаем.[/dim]")
-        return
-    subprocess.run(privilege.sudo(["apt", "remove", "-y", "webots"]), capture_output=True)
-    subprocess.run(privilege.sudo(["apt", "autoremove", "-y"]), capture_output=True)
-    log("[green]✓[/green] Webots удалён")
-
-    for rc_name in [".bashrc", ".zshrc"]:
-        rc = Path.home() / rc_name
-        if not rc.exists():
-            continue
-        content = rc.read_text()
-        if "WEBOTS_HOME" not in content:
-            continue
-        new_content = content.replace("\n# Webots\nexport WEBOTS_HOME=/usr/local/webots\n", "\n")
-        new_content = new_content.replace("export WEBOTS_HOME=/usr/local/webots\n", "")
-        new_content = new_content.replace("# Webots\n", "")
-        if new_content != content:
-            rc.write_text(new_content)
-            log(f"[green]✓[/green] Очищен WEBOTS_HOME из ~/{rc_name}")
-
-
 def _uninstall_cobot(log: Log) -> None:
     """Uninstall the lightweight-cobot package from the uv tool store.
     Удаляет пакет lightweight-cobot из хранилища инструментов uv.
@@ -143,16 +104,13 @@ def _remove_project_dir(log: Log) -> None:
     log(f"[green]✓[/green] Удалено {_PROJECT_DIR}")
 
 
-def _delete(remove_ros: bool, remove_webots: bool) -> None:
-    """Run all deletion steps in order, with progress split across the active steps.
-    Выполняет все шаги удаления по порядку, распределяя прогресс между активными шагами.
-    """
+def _delete(remove_ros: bool) -> None:
+    """Выполняет шаги удаления по порядку, распределяя прогресс между активными шагами."""
     ok, fail_msg = True, ""
     with StepProgress("Удаление проекта") as p:
         try:
             p.set(0, "Остановка контейнеров...")
             _stop_docker_containers(p.raw)
-            _remove_webots_volume(p.raw)
 
             p.set(20, "Удаление Docker-образов...")
             _remove_docker_images(p.raw)
@@ -161,10 +119,6 @@ def _delete(remove_ros: bool, remove_webots: bool) -> None:
             if remove_ros:
                 p.set(pct, "Удаление ROS2 Jazzy...")
                 _remove_ros2(p.raw)
-                pct = 65
-            if remove_webots:
-                p.set(pct, "Удаление Webots...")
-                _remove_webots(p.raw)
                 pct = 75
 
             p.set(pct, "Удаление cobot CLI...")
@@ -180,15 +134,17 @@ def _delete(remove_ros: bool, remove_webots: bool) -> None:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
+    """Регистрирует подкоманду delete."""
     p = subparsers.add_parser(
         "delete",
-        help="Remove the project, Docker images, containers, and optionally ROS2",
+        help="удалить проект, Docker-образы, контейнеры и при желании ROS 2",
     )
     p.set_defaults(func=run)
 
 
 def run(args: argparse.Namespace) -> None:
-    ui.header("Удаление проекта", "контейнеры, образы, опционально ROS2/Webots")
+    """Точка входа команды delete."""
+    ui.header("Удаление проекта", "контейнеры, образы, опционально ROS 2")
 
     if not ui.confirm(
         "Это безвозвратно удалит проект, Docker-образы и контейнеры. Продолжить?",
@@ -198,13 +154,8 @@ def run(args: argparse.Namespace) -> None:
 
     remove_ros = ui.confirm("Также удалить ROS2 Jazzy из системы?", default=False)
 
-    remove_webots = False
-    if shutil.which("webots"):
-        remove_webots = ui.confirm("Также удалить Webots из системы?", default=False)
-
-    # apt removals need root — acquire sudo once before starting.
     # Удаление через apt требует root — получаем sudo один раз перед началом.
-    if (remove_ros or remove_webots) and not privilege.ensure_sudo():
+    if remove_ros and not privilege.ensure_sudo():
         return
 
-    _delete(remove_ros, remove_webots)
+    _delete(remove_ros)

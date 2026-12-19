@@ -6,8 +6,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional
 
-from ruamel.yaml import YAML
-
 from cobot import ui
 
 _PROJECT_DIR = Path(__file__).parent.parent.parent
@@ -19,19 +17,42 @@ _TOOL_ACTIVE_XACRO = (
 )
 _SRDF_PATH = _PROJECT_DIR / "src" / "iiwa_config" / "config" / "moveit" / "iiwa7.srdf"
 
-# Use ruamel.yaml instead of PyYAML so comments and formatting in the config are preserved.
-# Используем ruamel.yaml вместо PyYAML, чтобы комментарии и форматирование в конфиге сохранялись.
-_yaml = YAML()
-_yaml.preserve_quotes = True
+try:
+    from ruamel.yaml import YAML as _RuamelYAML
+except ImportError:  # Резервный режим без ruamel: настройки всё равно можно менять.
+    _RuamelYAML = None
+
+
+def _load_yaml_stream(stream):
+    """Читает YAML через ruamel.yaml с сохранением комментариев, иначе через PyYAML."""
+    if _RuamelYAML is not None:
+        loader = _RuamelYAML()
+        loader.preserve_quotes = True
+        return loader.load(stream)
+    import yaml
+
+    return yaml.safe_load(stream)
+
+
+def _dump_yaml_stream(data, stream) -> None:
+    """Записывает YAML через ruamel.yaml с сохранением комментариев, иначе через PyYAML."""
+    if _RuamelYAML is not None:
+        dumper = _RuamelYAML()
+        dumper.preserve_quotes = True
+        dumper.dump(data, stream)
+        return
+    import yaml
+
+    yaml.safe_dump(data, stream, allow_unicode=True, sort_keys=False)
 
 
 @dataclass
 class _Field:
-    key: str               # dot-separated path within the block, e.g. "webots.world"
+    key: str               # путь через точку внутри блока, например "gazebo.pose.position"
     question: str
     default: Any
     note: str = ""
-    options: Optional[List[str]] = None  # if set - select(), else - text()
+    options: Optional[List[str]] = None  # если задано — select(), иначе text()
 
     def label(self) -> str:
         return self.key.split(".")[-1]
@@ -39,7 +60,7 @@ class _Field:
 
 @dataclass
 class _Block:
-    yaml_key: str          # top-level key in cobot-setting.yaml
+    yaml_key: str          # ключ верхнего уровня в cobot-setting.yaml
     title: str             # shown in "Настроить <title>?" prompt
     fields: List[_Field]
 
@@ -48,10 +69,9 @@ def _load_tools_registry() -> dict:
     """Читает tools.yaml и возвращает словарь инструментов."""
     if not _TOOLS_YAML.exists():
         return {}
-    _y = YAML()
     with open(_TOOLS_YAML, encoding="utf-8") as f:
-        data = _y.load(f)
-    return dict(data.get("tools", {}))
+        data = _load_yaml_stream(f)
+    return dict((data or {}).get("tools", {}))
 
 
 def _build_tool_block() -> Optional[_Block]:
@@ -74,7 +94,6 @@ def _build_tool_block() -> Optional[_Block]:
     )
 
 
-# All configuration blocks. Each block maps to a top-level key in cobot-setting.yaml.
 # Все блоки конфигурации. Каждый блок соответствует ключу верхнего уровня в cobot-setting.yaml.
 _BLOCKS: List[_Block] = [
     _Block(
@@ -244,19 +263,15 @@ def _set_nested(mapping: Any, path: str, value: Any) -> None:
 
 
 def _load_config() -> Any:
-    """Load cobot-setting.yaml preserving comments and key order.
-    Загружает cobot-setting.yaml, сохраняя комментарии и порядок ключей.
-    """
+    """Загружает cobot-setting.yaml, сохраняя комментарии и порядок ключей."""
     with open(_CONFIG_PATH, "r", encoding="utf-8") as fh:
-        return _yaml.load(fh)
+        return _load_yaml_stream(fh)
 
 
 def _save_config(data: Any) -> None:
-    """Write the modified YAML back to cobot-setting.yaml, preserving comments.
-    Записывает изменённый YAML обратно в cobot-setting.yaml, сохраняя комментарии.
-    """
+    """Записывает изменённый YAML обратно в cobot-setting.yaml с комментариями."""
     with open(_CONFIG_PATH, "w", encoding="utf-8") as fh:
-        _yaml.dump(data, fh)
+        _dump_yaml_stream(data, fh)
 
 
 def _run_wizard(data: Any, blocks: List[_Block]) -> bool:
@@ -293,7 +308,7 @@ def _run_wizard(data: Any, blocks: List[_Block]) -> bool:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    p = subparsers.add_parser("robot-setup", help="Configure cobot-setting.yaml interactively")
+    p = subparsers.add_parser("robot-setup", help="интерактивно настроить cobot-setting.yaml")
     p.set_defaults(func=run)
 
 

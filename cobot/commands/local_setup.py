@@ -11,31 +11,22 @@ from cobot import privilege
 from cobot.ui import done, header
 from cobot.commands.docker_setup import run as _docker_setup
 
-# Root directory of the project, used as the working directory for colcon builds.
 # Корневая директория проекта, используется как рабочая директория для сборки colcon.
 _PROJECT_DIR = Path(__file__).parent.parent.parent
 
-# ROS2 distribution name targeted by this installer.
-# Название дистрибутива ROS2, который устанавливает этот скрипт.
+# Название дистрибутива ROS 2, который устанавливает этот скрипт.
 _DISTRO = "jazzy"
 
-# Webots simulator version targeted by this installer.
-# Версия симулятора Webots, устанавливаемая этим скриптом.
-_WEBOTS_VERSION = "2025a"
+# Пакеты ROS 2 для Gazebo Harmonic и связки с ROS 2 (актуальная симуляция).
+_GAZEBO_APT = ["ros-jazzy-ros-gz"]
 
-# Directory that contains the shell scripts used by this command.
 # Директория с shell-скриптами, используемыми этой командой.
 _SCRIPTS_DIR = _PROJECT_DIR / "scripts"
 
-# apt packages that must exist before rosdep can install the pip-based keys
-# (python3-pip / dev / venv). Their absence is what produced the "pip is not
-# installed" failure in the screenshots.
 # apt-пакеты, необходимые до того как rosdep сможет установить pip-зависимости.
-# Именно их отсутствие давало ошибку "pip is not installed" на скриншотах.
 _APT_PREREQS = ["python3-pip", "python3-dev", "python3-venv"]
 
 
-# OS and tool detection helpers
 # Вспомогательные функции для определения ОС и наличия инструментов
 def _detect_ubuntu_2404() -> bool:
     """Return True if the current OS is Ubuntu 24.04 (Noble).
@@ -60,11 +51,31 @@ def _detect_ros2() -> bool:
     return Path(f"/opt/ros/{_DISTRO}").is_dir()
 
 
-def webots_installed() -> bool:
-    """Return True if the Webots binary is available on PATH.
-    Возвращает True, если бинарный файл Webots доступен в PATH.
-    """
-    return shutil.which("webots") is not None
+def gazebo_installed() -> bool:
+    """Возвращает True, если доступен исполняемый файл Gazebo Harmonic (gz)."""
+    if shutil.which("gz"):
+        return True
+    candidates = [
+        Path(f"/opt/ros/{_DISTRO}/opt/gz_tools_vendor/bin/gz"),
+        Path("/usr/bin/gz"),
+    ]
+    return any(path.is_file() for path in candidates)
+
+
+def scene_installed() -> bool:
+    """Возвращает True, если собран пакет интерактивной сцены этапа 13."""
+    share_index = (
+        _PROJECT_DIR
+        / "install"
+        / "iiwa_visualization"
+        / "share"
+        / "iiwa_visualization"
+        / "web"
+        / "index.html"
+    )
+    if share_index.is_file():
+        return True
+    return (_PROJECT_DIR / "src" / "iiwa_visualization" / "iiwa_visualization" / "web" / "index.html").is_file()
 
 
 def _ros2_env() -> dict:
@@ -90,15 +101,12 @@ def _ros2_env() -> dict:
             k, _, v = line.partition("=")
             env[k] = v
 
-    # CMake's find_package(Python3) ignores PATH and uses its own search logic,
-    # so we must pin it explicitly to the system Python where catkin_pkg is installed.
     # CMake игнорирует PATH при поиске Python через find_package(Python3),
     # поэтому явно указываем системный Python, где установлен catkin_pkg.
     env["Python3_EXECUTABLE"] = "/usr/bin/python3"
     env["PYTHON_EXECUTABLE"] = "/usr/bin/python3"
 
-    # Keep PATH clean so other tools (rosdep, colcon itself) use system Python.
-    # Чистим PATH чтобы другие инструменты тоже использовали системный Python.
+    # Чистим PATH, чтобы rosdep и colcon использовали системный Python.
     _SYSTEM_PATHS = ["/usr/bin", "/usr/local/bin"]
     existing = env.get("PATH", "").split(":")
     env["PATH"] = ":".join(
@@ -107,7 +115,6 @@ def _ros2_env() -> dict:
     return env
 
 
-# Bash-script runner that understands PROGRESS:<pct>:<label> markers
 # Запуск bash-скриптов с поддержкой маркеров PROGRESS:<pct>:<метка>
 def _run_script(script: Path, title: str) -> int:
     """Run a shell script, streaming its output to a live log and advancing the
@@ -150,16 +157,20 @@ def install_ros2(pkg: str) -> bool:
     return rc in (0, -9, -15)
 
 
-def install_webots() -> bool:
-    """Run the Webots installation shell script.
-    Запускает shell-скрипт установки Webots.
-    """
-    script = _SCRIPTS_DIR / "install_webots.sh"
-    rc = _run_script(script, f"Установка Webots {_WEBOTS_VERSION}")
-    return rc in (0, -9, -15)
+def install_gazebo() -> bool:
+    """Устанавливает пакеты Gazebo Harmonic (ros-jazzy-ros-gz) через apt."""
+    header("Установка Gazebo Harmonic", "ros_gz для ROS 2 Jazzy")
+    if not gazebo_installed():
+        rc = process.stream(
+            privilege.sudo(["apt-get", "install", "-y", *_GAZEBO_APT]),
+        )
+        if rc not in (0, -9, -15):
+            done(False, "Не удалось установить пакеты Gazebo Harmonic")
+            return False
+    done(True, "Gazebo Harmonic готов")
+    return True
 
 
-# Build prerequisites
 # Предусловия сборки
 def _missing_apt_prereqs() -> list[str]:
     """Return the subset of _APT_PREREQS that is not currently installed via dpkg.
@@ -196,10 +207,9 @@ def _ensure_root_pip_break(p: process.StepProgress) -> None:
         ">> /root/.config/pip/pip.conf )"
     )
     process.stream(privilege.sudo(["bash", "-c", snippet]), on_line=p.log)
-    # rosdep calls `pip install -U <pkg>` which upgrades every transitive dependency,
-    # including packages installed by apt that have no pip RECORD file, causing an
-    # uninstall failure. Pre-installing with --ignore-installed creates pip RECORD
-    # files for all transitive deps so the subsequent rosdep upgrade succeeds.
+    # rosdep вызывает `pip install -U <pkg>` и обновляет транзитивные зависимости,
+    # включая установленные через apt без pip RECORD, что ломает удаление.
+    # Предварительная установка с --ignore-installed создаёт RECORD, чтобы обновление прошло.
     process.stream(
         privilege.sudo(["pip3", "install", "--break-system-packages",
                         "--ignore-installed", "fastmcp"]),
@@ -329,7 +339,6 @@ def build_workspace() -> bool:
     return ok
 
 
-# Interactive flow
 # Интерактивный сценарий
 def run(args: argparse.Namespace) -> None:
     """Guide the user through installing ROS2 Jazzy and building the workspace.
@@ -342,8 +351,7 @@ def run(args: argparse.Namespace) -> None:
     if not choice or choice.startswith("Нет"):
         return
 
-    # Acquire sudo once, up front, with the masked prompt + keep-alive thread.
-    # Получаем sudo один раз, заранее, с маскированным вводом + keep-alive потоком.
+    # Получаем sudo один раз заранее, с маскированным вводом и потоком поддержки.
     if not privilege.ensure_sudo():
         return
 
@@ -371,9 +379,17 @@ def run(args: argparse.Namespace) -> None:
     if ui.confirm("Собрать workspace сейчас? (rosdep install + colcon build)", default=True):
         build_workspace()
 
-    if not webots_installed():
-        if ui.confirm(f"Установить симулятор Webots {_WEBOTS_VERSION}?", default=False):
-            install_webots()
+    if not gazebo_installed():
+        if ui.confirm(
+            "Компоненты Gazebo Harmonic (ros_gz) не найдены. Установить сейчас?",
+            default=True,
+        ):
+            install_gazebo()
+    if not scene_installed():
+        ui.note(
+            "Сцена браузера этапа 13 (iiwa_visualization) собирается в составе "
+            "рабочей области; при необходимости выполните cobot rebuild."
+        )
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -382,6 +398,6 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     """
     p = subparsers.add_parser(
         "local-setup",
-        help="Install ROS2 Jazzy natively and build the project with colcon",
+        help="установить ROS 2 Jazzy нативно и собрать проект через colcon",
     )
     p.set_defaults(func=run)

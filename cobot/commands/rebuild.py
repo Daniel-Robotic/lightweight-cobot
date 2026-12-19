@@ -67,26 +67,26 @@ def _rebuild(packages: List[str], symlink: bool) -> None:
 def register(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "rebuild",
-        help="Rebuild ROS2 packages in src/ with colcon",
+        help="пересобрать пакеты ROS 2 в src/ через colcon",
     )
     p.add_argument(
         "packages",
         nargs="*",
         metavar="PACKAGE",
-        help="Packages to rebuild (omit to be asked, or leave empty for all)",
+        help="пакеты для пересборки (пусто — спросить или собрать все)",
     )
     p.set_defaults(symlink=None)
     p.add_argument(
         "--symlink-install",
         dest="symlink",
         action="store_true",
-        help="Pass --symlink-install to colcon build",
+        help="передать --symlink-install в colcon build",
     )
     p.add_argument(
         "--no-symlink-install",
         dest="symlink",
         action="store_false",
-        help="Do not pass --symlink-install to colcon build",
+        help="не передавать --symlink-install в colcon build",
     )
     p.set_defaults(func=run)
 

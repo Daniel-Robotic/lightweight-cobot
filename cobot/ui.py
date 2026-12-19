@@ -10,8 +10,7 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
-# Raw terminal control is POSIX-only; the project targets Linux/ROS so this is fine.
-# Сырой режим терминала только для POSIX; проект под Linux/ROS, так что всё в порядке.
+# Сырой режим терминала доступен только в POSIX; проект ориентирован на Linux/ROS.
 try:
     import termios
     import tty
@@ -19,12 +18,10 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     _HAS_TERMIOS = False
 
-# Single shared console used everywhere so styling and width stay consistent.
-# Единый общий console, используемый везде, чтобы стиль и ширина были согласованы.
+# Единый общий консольный вывод, чтобы стиль и ширина были согласованы.
 console = Console(highlight=False)
 
-# Glyphs used across the UI. Kept here so the whole look can be retuned in one place.
-# Глифы, используемые в интерфейсе. Собраны здесь, чтобы весь вид настраивался в одном месте.
+# Глифы интерфейса собраны здесь, чтобы весь вид настраивался в одном месте.
 _CURSOR = "❯"
 _OK = "✓"
 _FAIL = "✗"
@@ -48,12 +45,9 @@ def is_interactive() -> bool:
         return False
 
 
-# Low-level key reader
-# Низкоуровневое чтение клавиш
-# How long to wait (seconds) after a lone ESC byte before deciding it is really the
-# Escape key and not the start of an arrow escape sequence (\x1b[A etc.).
+# Низкоуровневое чтение клавиш.
 # Сколько ждать (секунд) после одиночного байта ESC, прежде чем решить, что это
-# именно клавиша Escape, а не начало escape-последовательности стрелок (\x1b[A и т.п.).
+# именно Escape, а не начало escape-последовательности стрелок (\x1b[A и т.п.).
 _ESC_TIMEOUT = 0.05
 
 
@@ -85,7 +79,7 @@ def _read_key() -> Tuple[str, str]:
             return ("other", "")
         c = b[0]
 
-        if c == 0x1B:  # ESC — could be a lone Escape or an arrow/escape sequence
+        if c == 0x1B:  # ESC — одиночный Escape или начало последовательности стрелок
             ready, _, _ = _select.select([fd], [], [], _ESC_TIMEOUT)
             if not ready:
                 return ("esc", "")
@@ -98,19 +92,18 @@ def _read_key() -> Tuple[str, str]:
             if last in (b"C", b"D"):
                 return ("other", "")
             return ("esc", "")
-        if c in (0x0D, 0x0A):       # Enter
+        if c in (0x0D, 0x0A):       # Ввод
             return ("enter", "")
-        if c == 0x03:               # Ctrl-C (raw mode swallows SIGINT)
+        if c == 0x03:               # Ctrl-C: в сыром режиме SIGINT не приходит
             return ("interrupt", "")
-        if c == 0x20:               # Space
+        if c == 0x20:               # Пробел
             return ("space", " ")
-        if c in (0x7F, 0x08):       # Backspace / Delete
+        if c in (0x7F, 0x08):       # Забой / удаление
             return ("backspace", "")
-        if c < 0x20:                # other control char — ignore
+        if c < 0x20:                # прочие управляющие символы игнорируем
             return ("other", "")
 
-        # Printable byte — read any UTF-8 continuation bytes so multibyte chars decode.
-        # Печатный байт — дочитываем продолжения UTF-8, чтобы многобайтовые символы декодировались.
+        # Печатный байт — дочитываем продолжения UTF-8 для многобайтовых символов.
         extra = 0
         if c >= 0xF0:
             extra = 3
@@ -125,7 +118,6 @@ def _read_key() -> Tuple[str, str]:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
-# Block headers and footers
 # Заголовки и завершения блоков
 def header(title: str, subtitle: str = "") -> None:
     """Print a styled header block that marks the start of a task or wizard step.
@@ -167,14 +159,11 @@ def info(message: str) -> None:
 
 
 def error(message: str) -> None:
-    """Print an error line.
-    Печатает строку ошибки.
-    """
-    console.print(f"[bold red]Error:[/bold red] {message}")
+    """Печатает строку ошибки на русском."""
+    console.print(f"[bold red]Ошибка:[/bold red] {message}")
 
 
-# A collapsed answer line, printed after an interactive block is resolved.
-# Свёрнутая строка-ответ, печатается после разрешения интерактивного блока.
+# Свёрнутая строка-ответ печатается после разрешения интерактивного блока.
 def _print_answer(question: str, answer: str) -> None:
     line = Text(f"{_OK} ", style="bold green")
     line.append(f"{question} ", style="dim")

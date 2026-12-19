@@ -71,7 +71,7 @@ def _update() -> None:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    p = subparsers.add_parser("update", help="Pull latest changes from the remote git branch")
+    p = subparsers.add_parser("update", help="получить изменения из удалённой ветки git")
     p.set_defaults(func=run)
 
 
