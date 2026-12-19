@@ -1,0 +1,11 @@
+# Преобразование между фреймами при заданной конфигурации
+float64[7] joint_positions
+string from_frame
+string to_frame
+---
+bool success
+string code
+string message
+geometry_msgs/Transform transform
+string parent_frame
+string child_frame

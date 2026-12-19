@@ -22,6 +22,8 @@
   <depend>geometry_msgs</depend>
   <depend>std_srvs</depend>
   <depend>moveit_py</depend>
+  <depend>pluginlib</depend>
+  <depend>ament_index_cpp</depend>
   <depend>tf_transformations</depend>
   <depend>python3-scipy</depend>
   <depend>iiwa_msgs</depend>

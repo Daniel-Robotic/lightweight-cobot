@@ -4,6 +4,17 @@ string name
 float32 speed
 # Масштаб ускорения 0.0–1.0 (0.0 = как speed)
 float32 accel_scale
+# Явно выбранный конвейер планирования MoveIt
+string pipeline
+# Явно выбранный планировщик внутри конвейера
+string planner_id
+# Только построить план, не отправляя траекторию контроллеру
+bool plan_only
+# Разрешённое время планирования [с]; 0 — значение профиля
+float64 planning_time
 ---
 bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
 string message

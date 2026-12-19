@@ -1,0 +1,32 @@
+# Профиль планирования и кинематики iiwa_arm.
+# Допуски используются для проверки IK/FK, сингулярности, Ruckig и Cartesian Path.
+planning:
+  planning_group: iiwa_arm
+  pose_link: tcp
+  planning_frame: world
+  default_frame: base_link
+  planning_time: 2.0
+  min_timeout: 0.01
+  max_timeout: 60.0
+  planning_attempts: 1
+  velocity_scaling: 0.3
+  acceleration_scaling: 0.3
+  max_velocity_scaling: 1.0
+  max_acceleration_scaling: 1.0
+  min_cartesian_fraction: 0.999
+  cartesian_max_step: 0.01
+  singularity_min_singular_value: 0.05
+kinematics:
+  group: iiwa_arm
+  pose_link: tcp
+  max_position_error: 0.001
+  max_orientation_error: 0.01
+  singularity_min_singular_value: 0.05
+  ik_timeout: 0.2
+  ik_attempts: 3
+ruckig:
+  velocity_scaling: 0.3
+  acceleration_scaling: 0.3
+  mitigate_overshoot: true
+  overshoot_threshold: 0.01
+  limit_tolerance: 0.001

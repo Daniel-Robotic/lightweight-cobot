@@ -1,0 +1,11 @@
+# Явный запрос планирования движения
+iiwa_msgs/PlanRequest request
+---
+# План построен
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Результат выбранного планировщика
+iiwa_msgs/PlanCandidate candidate

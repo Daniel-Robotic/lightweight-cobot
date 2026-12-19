@@ -8,14 +8,23 @@ float64 b
 float64 c
 # Масштаб скорости 0.0–1.0
 float32 speed
-# Планировщик: ompl | ptp | lin | circ | chomp (по умолчанию: ompl)
-string planner
+# Явно выбранный конвейер планирования MoveIt (например, ompl или pilz_industrial_motion_planner)
+string pipeline
+# Явно выбранный планировщик внутри конвейера (например, RRTConnect или LIN)
+string planner_id
+# Только построить план, не отправляя траекторию контроллеру
+bool plan_only
+# Разрешённое время планирования [с]; 0 — значение профиля
+float64 planning_time
 # Система отсчёта (по умолчанию: base_link)
 string frame_id
 ---
 # Результат
 bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
 string message
 ---
 # Обратная связь
-string state  # Состояние: "planning" | "executing"
+string state  # Состояние: "planning" | "executing" | "done"

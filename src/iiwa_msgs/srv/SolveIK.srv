@@ -1,0 +1,27 @@
+# Обратная кинематика
+geometry_msgs/PoseStamped target_pose
+# Использовать начальное приближение
+bool use_seed
+# Начальное приближение суставов
+float64[7] seed_positions
+# Ссылка инструмента; пусто — pose_link профиля
+string link_name
+# Таймаут решения ИК [с]; 0 — профиль
+float64 timeout
+# Проверить коллизии решения
+bool check_collisions
+---
+bool success
+bool reachable
+string code
+string message
+float64[7] joint_positions
+geometry_msgs/PoseStamped fk_pose
+float64 position_error
+float64 orientation_error
+float64 min_singular_value
+float64 condition_number
+bool singular
+bool collision_free
+uint32 revision
+uint32 epoch

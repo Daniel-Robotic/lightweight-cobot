@@ -15,6 +15,9 @@ find_package(moveit_core REQUIRED)
 find_package(moveit_ros_planning REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+find_package(pilz_industrial_motion_planner REQUIRED)
 find_package(iiwa_msgs REQUIRED)
 
 add_executable(motion_planning_cpp src/motion_planning_cpp.cpp)
@@ -29,11 +32,29 @@ ament_target_dependencies(motion_planning_cpp
   geometry_msgs
 )
 
+add_executable(planning_native src/planning_native.cpp)
+target_include_directories(planning_native PUBLIC include)
+ament_target_dependencies(planning_native
+  rclcpp
+  moveit_ros_planning_interface
+  moveit_core
+  moveit_ros_planning
+  moveit_msgs
+  geometry_msgs
+  pluginlib
+  ament_index_cpp
+  pilz_industrial_motion_planner
+  iiwa_msgs
+)
+target_link_libraries(planning_native
+  pilz_industrial_motion_planner::command_list_manager
+)
 
 ament_python_install_package(${PROJECT_NAME})
 
 install(TARGETS
   motion_planning_cpp
+  planning_native
   DESTINATION lib/${PROJECT_NAME}
 )
 

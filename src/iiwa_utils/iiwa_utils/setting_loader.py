@@ -1189,7 +1189,7 @@ def build_settings(
             "planning.default_frame",
         ),
         default_planner=_as_str(
-            planning_raw.get("default_planner", "ompl"),
+            planning_raw.get("default_planner", ""),
             "planning.default_planner",
         ),
         planning_attempts=planning_attempts,

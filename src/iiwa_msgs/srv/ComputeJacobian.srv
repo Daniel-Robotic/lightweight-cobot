@@ -1,0 +1,22 @@
+# Матрица Якоби 6×7 для конфигурации
+float64[7] joint_positions
+# Ссылка инструмента; пусто — pose_link профиля
+string link_name
+# Система отсчёта точки
+string reference_frame
+# Использовать точку reference_point вместо начала ссылки
+bool use_reference_point
+# Точка приложения в reference_frame
+float64[3] reference_point
+---
+bool success
+string code
+string message
+string[] joint_names
+uint32 rows
+uint32 cols
+float64[] matrix
+float64 min_singular_value
+float64 condition_number
+bool singular
+geometry_msgs/PoseStamped end_effector_pose

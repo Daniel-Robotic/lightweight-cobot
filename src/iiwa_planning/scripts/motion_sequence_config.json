@@ -1,7 +1,17 @@
 {
   "home": {
-    "joints": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
-    "speed": 0.1
+    "joints": [
+      0.0,
+      0.0,
+      0.0,
+      -1.57,
+      0.0,
+      1.57,
+      0.0
+    ],
+    "speed": 0.1,
+    "pipeline": "ompl",
+    "planner_id": "RRTConnect"
   },
   "waypoints": [
     {
@@ -12,7 +22,8 @@
       "b": 0.3142,
       "c": 2.7916,
       "speed": 0.4,
-      "planner": "ptp"
+      "pipeline": "pilz_industrial_motion_planner",
+      "planner_id": "PTP"
     },
     {
       "x": 0.6,
@@ -22,11 +33,22 @@
       "b": 0.3142,
       "c": 2.7916,
       "speed": 0.3,
-      "planner": "lin"
+      "pipeline": "pilz_industrial_motion_planner",
+      "planner_id": "LIN"
     },
     {
-      "joints": [0.5, 0.3, 0.0, -1.2, 0.0, 1.4, 0.0],
-      "speed": 0.2
+      "joints": [
+        0.5,
+        0.3,
+        0.0,
+        -1.2,
+        0.0,
+        1.4,
+        0.0
+      ],
+      "speed": 0.2,
+      "pipeline": "ompl",
+      "planner_id": "RRTConnect"
     },
     {
       "x": 0.58,
@@ -36,7 +58,8 @@
       "b": 0.3665,
       "c": 2.8791,
       "speed": 0.3,
-      "planner": "lin"
+      "pipeline": "pilz_industrial_motion_planner",
+      "planner_id": "LIN"
     }
   ]
 }

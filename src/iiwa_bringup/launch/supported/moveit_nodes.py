@@ -1,9 +1,39 @@
+from pathlib import Path
+
+import yaml
 from launch_ros.actions import Node
 from moveit_configs_utils import MoveItConfigsBuilder
 
 
+def _load_yaml(path: Path) -> dict:
+    """Загружает профиль MoveIt и проверяет его наличие."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Не найден профиль MoveIt: {path}")
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Профиль MoveIt должен быть словарём: {path}")
+    return data
+
+
+def _load_planning_profiles(settings):
+    """Загружает профили OMPL, Pilz, CHOMP, STOMP и планирования из config/moveit."""
+    config_dir = Path(settings.controller.moveit.moveit_cpp).resolve().parent
+    pipelines = ["ompl", "pilz_industrial_motion_planner", "chomp", "stomp"]
+    profiles = {
+        "ompl": _load_yaml(config_dir / "ompl_planning.yaml"),
+        "pilz_industrial_motion_planner": _load_yaml(
+            config_dir / "pilz_industrial_motion_planner_planning.yaml"
+        ),
+        "chomp": _load_yaml(config_dir / "chomp_planning.yaml"),
+        "stomp": _load_yaml(config_dir / "stomp_planning.yaml"),
+    }
+    profile_path = config_dir / "planning_profile.yaml"
+    _load_yaml(profile_path)
+    return pipelines, profiles, str(profile_path)
+
+
 def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool):
-    """Возвращает (moveit_configs, [move_group, move_to_pose_server])."""
+    """Возвращает (moveit_configs, [move_group, planning_native, move_to_pose_server])."""
     # Сопоставления XACRO должны соответствовать профилю оборудования:
     # симуляция не должна получать FRI-плагин в описании робота.
     mappings = {
@@ -32,6 +62,15 @@ def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool):
         .to_moveit_configs()
     )
 
+    pipelines, profiles, profile_path = _load_planning_profiles(settings)
+    moveit_configs.planning_pipelines = {
+        "planning_pipelines": pipelines,
+        "default_planning_pipeline": "ompl",
+        **profiles,
+    }
+    # MoveItCpp/MoveItPy читает список конвейеров из planning_pipelines.pipeline_names.
+    moveit_configs.moveit_cpp["planning_pipelines"] = {"pipeline_names": pipelines}
+
     common_params = [
         moveit_configs.to_dict(),
         {"robot_description": robot_description},
@@ -42,7 +81,28 @@ def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool):
         package="moveit_ros_move_group",
         executable="move_group",
         output="screen",
-        parameters=common_params,
+        parameters=[
+            *common_params,
+            {
+                "capabilities": (
+                    "pilz_industrial_motion_planner/MoveGroupSequenceAction "
+                    "pilz_industrial_motion_planner/MoveGroupSequenceService"
+                ),
+            },
+        ],
+    )
+
+    planning_native = Node(
+        package="iiwa_planning",
+        executable="planning_native",
+        output="screen",
+        parameters=[
+            *common_params,
+            {
+                "planning_group": settings.planning.planning_group,
+                "pose_link": settings.planning.pose_link,
+            },
+        ],
     )
 
     move_to_pose_server = Node(
@@ -55,10 +115,10 @@ def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool):
                 "pose_link": settings.planning.pose_link,
                 "planning_group": settings.planning.planning_group,
                 "default_frame": settings.planning.default_frame,
-                "default_planner": settings.planning.default_planner,
                 "planning_attempts": settings.planning.planning_attempts,
+                "planning_profile_path": profile_path,
             },
         ],
     )
 
-    return moveit_configs, [move_group, move_to_pose_server]
+    return moveit_configs, [move_group, planning_native, move_to_pose_server]

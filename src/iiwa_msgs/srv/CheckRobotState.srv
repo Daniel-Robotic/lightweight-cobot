@@ -1,0 +1,19 @@
+# Проверка состояния робота без движения
+float64[7] joint_positions
+# Проверять коллизии в текущей сцене
+bool check_collisions
+# Порог минимального сингулярного числа; 0 — профиль
+float64 singularity_threshold
+---
+bool success
+bool valid
+bool within_limits
+bool collision_free
+bool singular
+string code
+string message
+string[] collision_links
+float64 min_singular_value
+float64 condition_number
+uint32 revision
+uint32 epoch

@@ -1,0 +1,19 @@
+# Прямая кинематика
+float64[7] joint_positions
+# Ссылка инструмента; пусто — pose_link профиля
+string link_name
+# Система отсчёта; пусто — кадр планирования
+string frame_id
+# Проверить коллизии состояния
+bool check_collisions
+---
+bool success
+string code
+string message
+geometry_msgs/PoseStamped pose
+bool collision_free
+float64 min_singular_value
+float64 condition_number
+bool singular
+uint32 revision
+uint32 epoch

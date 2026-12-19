@@ -164,6 +164,10 @@ class MotionSequenceRunner(Node):
         goal = MoveToJoints.Goal()
         goal.joints = wp['joints']
         goal.speed = float(wp.get('speed', 0.1))
+        goal.pipeline = str(wp.get('pipeline', ''))
+        goal.planner_id = str(wp.get('planner_id', ''))
+        goal.plan_only = bool(wp.get('plan_only', False))
+        goal.planning_time = float(wp.get('planning_time', 0.0))
 
         self.get_logger().info(f'[JOINTS] → {goal.joints}')
         if not self._joints_client.wait_for_server(timeout_sec=10.0):
@@ -195,11 +199,14 @@ class MotionSequenceRunner(Node):
         goal.x, goal.y, goal.z = wp['x'], wp['y'], wp['z']
         goal.a, goal.b, goal.c = wp['a'], wp['b'], wp['c']
         goal.speed = float(wp.get('speed', 0.1))
-        goal.planner = wp.get('planner', 'lin')
+        goal.pipeline = str(wp.get('pipeline', 'pilz_industrial_motion_planner'))
+        goal.planner_id = str(wp.get('planner_id', 'LIN'))
+        goal.plan_only = bool(wp.get('plan_only', False))
+        goal.planning_time = float(wp.get('planning_time', 0.0))
 
         label = f'#{idx} ' if idx is not None else ''
         self.get_logger().info(
-            f'[POSE] {label}→ x={goal.x} y={goal.y} z={goal.z} planner={goal.planner}'
+            f'[POSE] {label}→ x={goal.x} y={goal.y} z={goal.z} planner={goal.pipeline}/{goal.planner_id}'
         )
         if not self._pose_client.wait_for_server(timeout_sec=10.0):
             self.get_logger().error('MoveToPose server unavailable')

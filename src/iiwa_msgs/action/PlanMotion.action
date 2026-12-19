@@ -1,0 +1,14 @@
+# Цель: явный запрос планирования движения
+iiwa_msgs/PlanRequest request
+---
+# Результат
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Результат выбранного планировщика
+iiwa_msgs/PlanCandidate candidate
+---
+# Обратная связь
+string state  # Состояние: "validating" | "planning" | "smoothing" | "done"

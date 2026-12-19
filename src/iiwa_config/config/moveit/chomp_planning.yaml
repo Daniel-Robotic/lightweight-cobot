@@ -1,0 +1,25 @@
+# Профиль CHOMP (MoveIt 2.12.4) для группы iiwa_arm.
+# Параметры задают реальное планирование CHOMP с ограниченным временем и числом итераций.
+planning_plugins:
+- chomp_interface/CHOMPPlanner
+enable_failure_recovery: true
+request_adapters:
+- default_planning_request_adapters/ResolveConstraintFrames
+- default_planning_request_adapters/ValidateWorkspaceBounds
+- default_planning_request_adapters/CheckStartStateBounds
+- default_planning_request_adapters/CheckStartStateCollision
+response_adapters:
+- default_planning_response_adapters/AddTimeOptimalParameterization
+- default_planning_response_adapters/ValidateSolution
+- default_planning_response_adapters/DisplayMotionPath
+ridge_factor: 0.01
+iiwa_arm:
+  max_iterations: 200
+  max_iterations_after_collision_free: 5
+  smoothness_cost_weight: 0.1
+  obstacle_cost_weight: 1.0
+  learning_rate: 0.01
+  ridge_factor: 0.01
+  collision_threshold: 0.0
+  planning_time_limit: 2.0
+  trajectory_initialization_method: quintic-spline

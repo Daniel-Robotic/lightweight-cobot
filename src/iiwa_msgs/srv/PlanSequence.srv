@@ -1,0 +1,11 @@
+# Нативное планирование последовательности Pilz через CommandListManager
+moveit_msgs/PlanningScene planning_scene
+moveit_msgs/MotionSequenceRequest request
+string group_name
+---
+bool success
+string code
+string message
+moveit_msgs/RobotTrajectory trajectory
+float64 planning_time
+int32 error_code

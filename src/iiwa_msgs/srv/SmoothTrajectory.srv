@@ -1,0 +1,22 @@
+# Сглаживание траектории Ruckig с проверкой лимитов и коллизий
+moveit_msgs/RobotTrajectory trajectory
+moveit_msgs/PlanningScene planning_scene
+string group_name
+float64 velocity_scaling_factor
+float64 acceleration_scaling_factor
+bool mitigate_overshoot
+float64 overshoot_threshold
+---
+bool success
+string code
+string message
+bool ruckig_applied
+moveit_msgs/RobotTrajectory trajectory
+float64 duration
+uint32 waypoint_count
+float64 max_velocity_excess
+float64 max_acceleration_excess
+float64 max_jerk_excess
+string[] violations
+uint32 revision
+uint32 epoch

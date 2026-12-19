@@ -1,0 +1,10 @@
+# Запрос реестра планировщиков
+---
+# Реестр успешно получен
+bool success
+# Стабильный машинный код
+string code
+# Русское сообщение
+string message
+# Текущий реестр планировщиков
+iiwa_msgs/PlannerRegistry registry

@@ -55,7 +55,7 @@ planning:
   pose_link: "tcp"            # TCP-линк для декартовых целей
   planning_group: "iiwa_arm"  # Группа планирования из SRDF
   default_frame: "base_link"  # Система отсчёта по умолчанию
-  default_planner: "ompl"     # Планировщик по умолчанию
+  default_planner: ""         # Скрытый планировщик по умолчанию запрещён: выбор обязателен в запросе
   planning_attempts: 3        # Число попыток планирования
 
 web:
