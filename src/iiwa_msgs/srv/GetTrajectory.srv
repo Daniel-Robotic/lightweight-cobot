@@ -1,0 +1,8 @@
+# Чтение одной версии траектории по идентификатору
+# Идентификатор версии траектории
+string trajectory_id
+---
+bool success
+string code
+string message
+iiwa_msgs/TrajectoryRecord trajectory

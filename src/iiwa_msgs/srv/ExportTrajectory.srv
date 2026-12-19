@@ -1,0 +1,11 @@
+# Экспорт сохранённой версии траектории в CSV или JSON
+# Идентификатор версии траектории
+string trajectory_id
+# Формат экспорта: csv | json
+string format
+---
+bool success
+string code
+string message
+# Содержимое экспорта с точным представлением времени и положений
+string content

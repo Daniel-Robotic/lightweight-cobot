@@ -1,0 +1,7 @@
+# Удаление версии траектории из хранилища
+# Идентификатор версии траектории
+string trajectory_id
+---
+bool success
+string code
+string message

@@ -1,0 +1,31 @@
+# Временная параметризация траектории библиотекой Ruckig с проверкой лимитов и коллизий
+# Исходная траектория
+moveit_msgs/RobotTrajectory trajectory
+# Снимок планирующей сцены для проверки коллизий
+moveit_msgs/PlanningScene planning_scene
+# Группа планирования
+string group_name
+# Масштаб скорости в диапазоне (0, 1]
+float64 velocity_scaling_factor
+# Масштаб ускорения в диапазоне (0, 1]
+float64 acceleration_scaling_factor
+---
+bool success
+string code
+string message
+# Перепараметризованная траектория Ruckig
+moveit_msgs/RobotTrajectory trajectory
+# Длительность перепараметризованной траектории [с]
+float64 duration
+# Число точек результата
+uint32 waypoint_count
+# Превышения пределов скорости, ускорения и рывка
+float64 max_velocity_excess
+float64 max_acceleration_excess
+float64 max_jerk_excess
+# Список нарушений с русскими причинами
+string[] violations
+# Ревизия сцены из снимка
+uint32 revision
+# Эпоха мира из снимка
+uint32 epoch

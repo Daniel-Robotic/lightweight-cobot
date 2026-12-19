@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,7 @@ from control_msgs.msg import JointJog
 from geometry_msgs.msg import Pose, PoseStamped, TwistStamped
 from moveit_msgs.msg import PlanningScene, RobotTrajectory
 from moveit_msgs.srv import ServoCommandType
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.context import Context
@@ -63,28 +65,45 @@ from iiwa_msgs.msg import (
     MotionStatus,
     MotionTask,
     MotionTraceInfo,
+    NamedPoseRecord,
     PlanCandidate,
     PlanRecord,
     PlanningGoal,
     PlanRequest,
     ServoCommand,
     StopFeedback,
+    TrajectoryRecord,
+    TrajectoryWaypoint,
 )
 from iiwa_msgs.srv import (
+    AuthorizeTrajectory,
     ControlMotion,
+    DeleteTrajectory,
+    ExecuteTrajectory,
+    ExportTrajectory,
     GetMotionStatus,
     GetMotionTrace,
     GetSceneSnapshot,
+    GetTrajectory,
+    ImportTrajectory,
     ListMotionTasks,
+    ListTrajectories,
+    ManageNamedPose,
     ManagePlan,
     MoveToNamedPose,
     PlanBraking,
     PlanMotion,
     RequestSafetyStop,
+    RetimeTrajectory,
+    SmoothTrajectory,
     StartServo,
     SubmitMotion,
+    TransformTrajectory,
+    ValidateTrajectory,
 )
 from controller_manager_msgs.srv import ListControllers
+
+from iiwa_planning import trajectory_store
 
 
 class MotionState:
@@ -1868,6 +1887,7 @@ class MotionManager(Node):
         self.declare_parameter("plan_start_tolerance", 0.02)
         self.declare_parameter("controlled_stop_profile_path", "")
         self.declare_parameter("stop_trace_dir", "")
+        self.declare_parameter("kinematics_path", "")
 
         self._planning_group = str(self.get_parameter("planning_group").value)
         self._pose_link = str(self.get_parameter("pose_link").value)
@@ -1876,6 +1896,7 @@ class MotionManager(Node):
         self._joint_limits_path = str(self.get_parameter("joint_limits_path").value)
         self._tools_path = str(self.get_parameter("tools_path").value)
         self._srdf_path = str(self.get_parameter("srdf_path").value)
+        self._kinematics_path = str(self.get_parameter("kinematics_path").value)
         self._tool_active_xacro_path = str(
             self.get_parameter("tool_active_xacro_path").value
         )
@@ -1925,6 +1946,11 @@ class MotionManager(Node):
         self._task_order: list[str] = []
         self._plans: dict[str, PlanRecord] = {}
         self._plan_order: list[str] = []
+        self._trajectories: dict[str, TrajectoryRecord] = {}
+        self._trajectory_order: list[str] = []
+        self._trajectory_limits = trajectory_store.load_joint_limits(self._joint_limits_path)
+        self._builtin_poses: dict[str, NamedPoseRecord] = self._load_builtin_named_poses()
+        self._user_poses: dict[str, NamedPoseRecord] = {}
         self._active_servo_stream = ""
         self._servo_sequence = 0
         self._servo_deadline = 0.0
@@ -2008,6 +2034,16 @@ class MotionManager(Node):
         self._braking_client = self.create_client(
             PlanBraking, "/planning/plan_braking", callback_group=self._cb_group
         )
+        self._trajectory_validate_client = self.create_client(
+            ValidateTrajectory, "/planning/trajectory_validate", callback_group=self._cb_group
+        )
+        self._smooth_client = self.create_client(
+            SmoothTrajectory, "/planning/smooth_ruckig", callback_group=self._cb_group
+        )
+        self._retime_client = self.create_client(
+            RetimeTrajectory, "/planning/retime_ruckig", callback_group=self._cb_group
+        )
+        self.add_on_set_parameters_callback(self._on_parameters_changed)
 
         SimulationStatus = __import__(
             "iiwa_msgs.msg", fromlist=["SimulationStatus"]
@@ -2061,6 +2097,42 @@ class MotionManager(Node):
         )
         self.create_service(
             GetMotionTrace, "/motion/trace", self._handle_motion_trace, callback_group=cb
+        )
+        self.create_service(
+            ListTrajectories, "/motion/trajectories/list",
+            self._handle_list_trajectories, callback_group=cb,
+        )
+        self.create_service(
+            GetTrajectory, "/motion/trajectories/get",
+            self._handle_get_trajectory, callback_group=cb,
+        )
+        self.create_service(
+            ImportTrajectory, "/motion/trajectories/import",
+            self._handle_import_trajectory, callback_group=cb,
+        )
+        self.create_service(
+            ExportTrajectory, "/motion/trajectories/export",
+            self._handle_export_trajectory, callback_group=cb,
+        )
+        self.create_service(
+            DeleteTrajectory, "/motion/trajectories/delete",
+            self._handle_delete_trajectory, callback_group=cb,
+        )
+        self.create_service(
+            TransformTrajectory, "/motion/trajectories/transform",
+            self._handle_transform_trajectory, callback_group=cb,
+        )
+        self.create_service(
+            AuthorizeTrajectory, "/motion/trajectories/authorize",
+            self._handle_authorize_trajectory, callback_group=cb,
+        )
+        self.create_service(
+            ExecuteTrajectory, "/motion/trajectories/execute",
+            self._handle_execute_trajectory, callback_group=cb,
+        )
+        self.create_service(
+            ManageNamedPose, "/motion/named_poses",
+            self._handle_manage_named_pose, callback_group=cb,
         )
         self.create_service(
             StartServo, "/motion/servo/start", self._handle_start_servo, callback_group=cb
@@ -2122,6 +2194,52 @@ class MotionManager(Node):
                 pass
         return limits
 
+    def _load_builtin_named_poses(self) -> dict[str, NamedPoseRecord]:
+        """Загружает штатные именованные позиции из SRDF без их изменения."""
+        result: dict[str, NamedPoseRecord] = {}
+        candidates: list[Path] = []
+        if self._srdf_path:
+            candidates.append(Path(self._srdf_path))
+        try:
+            candidates.append(
+                Path(get_package_share_directory("iiwa_config"))
+                / "config"
+                / "moveit"
+                / "iiwa7.srdf"
+            )
+        except Exception:
+            pass
+        srdf_file = next((path for path in candidates if path.is_file()), None)
+        if srdf_file is None:
+            return result
+        try:
+            root = ET.parse(srdf_file).getroot()
+        except Exception as exc:
+            self.get_logger().error(f"Не удалось прочитать SRDF для штатных позиций: {exc}")
+            return result
+        for group_state in root.findall("group_state"):
+            name = str(group_state.get("name", "")).strip()
+            if not name:
+                continue
+            joint_values = {
+                str(joint.get("name")): float(joint.get("value", 0.0))
+                for joint in group_state.findall("joint")
+                if joint.get("name")
+            }
+            if not all(joint_name in joint_values for joint_name in _JOINT_NAMES):
+                continue
+            record = NamedPoseRecord()
+            record.name = name
+            record.builtin = True
+            record.group = str(group_state.get("group") or self._planning_group)
+            record.positions = [float(joint_values[joint_name]) for joint_name in _JOINT_NAMES]
+            record.joint_order = list(_JOINT_NAMES)
+            record.description = "Штатная позиция из SRDF"
+            record.created_at = self._now_msg()
+            record.modified_at = record.created_at
+            result[name] = record
+        return result
+
     def attach_gateway(self, gateway: DriveGatewayNode) -> None:
         """Подключает внутренний шлюз домена привода."""
         self._gateway = gateway
@@ -2140,6 +2258,9 @@ class MotionManager(Node):
     def _on_simulation_status(self, msg) -> None:
         """Запоминает ревизию, эпоху и согласованность сцены."""
         with self._lock:
+            previous_available = self._sim_available
+            previous_revision = self._sim_revision
+            previous_epoch = self._sim_epoch
             self._sim_available = True
             self._sim_revision = int(msg.revision)
             self._sim_epoch = int(msg.epoch)
@@ -2147,6 +2268,42 @@ class MotionManager(Node):
             self._sim_stale = bool(msg.stale)
             self._sim_code = str(msg.code or "")
             self._sim_message = str(msg.message or "")
+            scene_changed = previous_available and (
+                self._sim_revision != previous_revision
+                or self._sim_epoch != previous_epoch
+            )
+            if scene_changed:
+                self._revoke_all_trajectory_authorizations_locked(
+                    "Сцена изменилась: прежние разрешения на исполнение траекторий отменены"
+                )
+
+    def _on_parameters_changed(self, parameters) -> SetParametersResult:
+        """Отменяет разрешения траекторий при смене параметров отпечатка робота."""
+        robot_parameters = {
+            "tool_name",
+            "tools_path",
+            "srdf_path",
+            "tool_active_xacro_path",
+            "kinematics_path",
+            "joint_limits_path",
+            "planning_group",
+            "pose_link",
+            "default_frame",
+            "planning_frame",
+        }
+        changed = {str(parameter.name) for parameter in parameters}
+        if changed & robot_parameters:
+            with self._lock:
+                for parameter in parameters:
+                    if str(parameter.name) == "joint_limits_path":
+                        self._trajectory_limits = trajectory_store.load_joint_limits(
+                            str(parameter.value or "")
+                        )
+                self._revoke_all_trajectory_authorizations_locked(
+                    "Параметры робота или инструмента изменились: "
+                    "прежние разрешения на исполнение траекторий отменены"
+                )
+        return SetParametersResult(successful=True, reason="")
 
     # ------------------------------------------------------------------
     # Вспомогательные функции состояния
@@ -2361,6 +2518,45 @@ class MotionManager(Node):
         return {
             "fingerprint": hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32],
             "tool_name": tool_name,
+        }
+
+    def _compute_robot_fingerprint(self) -> dict:
+        """Вычисляет отпечаток робота: инструмент, кинематику и конфигурацию."""
+        tool = self._compute_tool_fingerprint()
+        payload = {
+            "tool": tool,
+            "planning_group": str(self.get_parameter("planning_group").value or ""),
+            "pose_link": str(self.get_parameter("pose_link").value or ""),
+            "default_frame": str(self.get_parameter("default_frame").value or ""),
+            "planning_frame": str(self.get_parameter("planning_frame").value or ""),
+            "kinematics_path": str(self.get_parameter("kinematics_path").value or ""),
+            "joint_limits_path": str(self.get_parameter("joint_limits_path").value or ""),
+            "srdf_path": str(self.get_parameter("srdf_path").value or ""),
+            "tools_path": str(self.get_parameter("tools_path").value or ""),
+            "tool_active_xacro_path": str(
+                self.get_parameter("tool_active_xacro_path").value or ""
+            ),
+        }
+        for key in (
+            "kinematics_path",
+            "joint_limits_path",
+            "srdf_path",
+            "tools_path",
+            "tool_active_xacro_path",
+        ):
+            path_text = str(self.get_parameter(key).value or "").strip()
+            if path_text and Path(path_text).is_file():
+                try:
+                    payload[f"{key}_sha256"] = hashlib.sha256(
+                        Path(path_text).read_bytes()
+                    ).hexdigest()
+                except Exception as exc:
+                    payload[f"{key}_error"] = str(exc)
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+        return {
+            "fingerprint": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            "tool_name": tool["tool_name"],
+            "tool_fingerprint": tool["fingerprint"],
         }
 
     def _validate_trajectory(
@@ -4037,6 +4233,30 @@ class MotionManager(Node):
             )
         revision = int(snapshot.revision)
         epoch = int(snapshot.epoch)
+        expected_revision = int(getattr(request, "expected_revision", 0) or 0)
+        expected_epoch = int(getattr(request, "expected_epoch", 0) or 0)
+        if expected_revision and expected_revision != revision:
+            return (
+                None,
+                MotionCode.STALE_PLAN_SCENE,
+                f"Ожидаемая ревизия сцены {expected_revision} не совпадает с текущей {revision}: "
+                "сцена изменилась, план не сохранён",
+                candidate,
+                None,
+                None,
+                None,
+            )
+        if expected_epoch and expected_epoch != epoch:
+            return (
+                None,
+                MotionCode.STALE_PLAN_EPOCH,
+                f"Ожидаемая эпоха мира {expected_epoch} не совпадает с текущей {epoch}: "
+                "мир изменился, план не сохранён",
+                candidate,
+                None,
+                None,
+                None,
+            )
         if int(getattr(candidate, "revision", 0) or 0) not in (0, revision):
             return (
                 None,
@@ -4866,6 +5086,1051 @@ class MotionManager(Node):
         response.success = False
         response.code = MotionCode.INVALID_REQUEST
         response.message = f"Неизвестная операция управления планами: '{operation}'"
+        return response
+
+    # ------------------------------------------------------------------
+    # Хранилище траекторий и именованных поз
+    # ------------------------------------------------------------------
+
+    _STALE_TRAJECTORY_CODES = {
+        "STALE_TRAJECTORY_START_STATE",
+        "STALE_TRAJECTORY_SCENE",
+        "STALE_TRAJECTORY_EPOCH",
+        "STALE_TRAJECTORY_TOOL",
+        "STALE_PLAN_SCENE",
+        "STALE_PLAN_EPOCH",
+        "STALE_PLAN_TOOL",
+        "SCENE_STALE",
+        "STALE_PLAN_START_STATE",
+    }
+
+    def _new_trajectory_id(self) -> str:
+        """Создаёт уникальный идентификатор неизменяемой версии траектории."""
+        return f"traj-{uuid.uuid4().hex[:16]}"
+
+    def _revoke_all_trajectory_authorizations_locked(self, reason: str) -> None:
+        """Отменяет разрешения на исполнение всех сохранённых версий под блокировкой."""
+        for record in self._trajectories.values():
+            if record.execution_authorized:
+                record.execution_authorized = False
+                record.message = str(reason)
+
+    def _build_trajectory_record(
+        self,
+        data: trajectory_store.TrajectoryData,
+        *,
+        format_name: str,
+        snapshot,
+        execution_authorized: bool = False,
+        message: str = "",
+    ) -> TrajectoryRecord:
+        """Формирует неизменяемую запись версии траектории из проверенных точек."""
+        data.ensure_shapes()
+        record = TrajectoryRecord()
+        record.id = self._new_trajectory_id()
+        now = self._now_msg()
+        record.created_at = now
+        record.modified_at = now
+        record.joint_order = list(_JOINT_NAMES)
+        record.position_unit = trajectory_store.UNITS["position"]
+        record.velocity_unit = trajectory_store.UNITS["velocity"]
+        record.acceleration_unit = trajectory_store.UNITS["acceleration"]
+        record.time_unit = trajectory_store.UNITS["time"]
+        robot = self._compute_robot_fingerprint()
+        record.robot_fingerprint = robot["fingerprint"]
+        record.tool_name = robot["tool_name"]
+        record.start_joints = [float(v) for v in data.positions[0]]
+        record.revision = int(snapshot.revision)
+        record.epoch = int(snapshot.epoch)
+        record.valid = True
+        record.execution_authorized = bool(execution_authorized)
+        record.code = "OK"
+        record.message = message or "Траектория проверена и сохранена"
+        waypoints: list[TrajectoryWaypoint] = []
+        for index, time_value in enumerate(data.times):
+            waypoint = TrajectoryWaypoint()
+            waypoint.time_from_start = float(time_value)
+            waypoint.positions = [float(v) for v in data.positions[index]]
+            waypoint.velocities = [float(v) for v in data.velocities[index]]
+            waypoint.accelerations = [float(v) for v in data.accelerations[index]]
+            waypoints.append(waypoint)
+        record.waypoints = waypoints
+        record.trajectory = trajectory_store.to_robot_trajectory(data)
+        record.scene_snapshot = copy.deepcopy(snapshot.scene)
+        record.source_format = str(format_name or "")
+        record.has_velocities = bool(data.has_velocities)
+        record.has_accelerations = bool(data.has_accelerations)
+        return record
+
+    def _trajectory_validate_spatial(
+        self,
+        data: trajectory_store.TrajectoryData,
+        snapshot,
+    ) -> tuple[bool, str, str, int]:
+        """Проверяет структуру, лимиты и коллизии траектории в planning_native."""
+        request = ValidateTrajectory.Request()
+        request.trajectory = trajectory_store.to_robot_trajectory(data)
+        request.planning_scene = copy.deepcopy(snapshot.scene)
+        request.group_name = self._planning_group
+        response, error = self._call_service_sync(
+            self._trajectory_validate_client,
+            request,
+            timeout=10.0,
+            service_name="/planning/trajectory_validate",
+        )
+        if error or response is None:
+            return (
+                False,
+                "VALIDATION_UNAVAILABLE",
+                "Сервис проверки траектории недоступен: " + (error or "нет ответа"),
+                0,
+            )
+        if not response.success:
+            code = str(response.code or "INVALID_TRAJECTORY")
+            message = str(response.message or "Траектория не прошла проверку")
+            index = int(response.collision_index) if bool(response.collision) else 0
+            if code == "COLLISION":
+                index = int(response.collision_index)
+            return False, code, message, index
+        return True, MotionCode.OK, str(response.message or "Траектория проверена"), 0
+
+    def _trajectory_recheck(self, record: TrajectoryRecord) -> tuple[bool, str, str, object]:
+        """Повторно проверяет старт, структуру, лимиты, сцену, коллизии и отпечаток."""
+        if not record.valid:
+            return (
+                False,
+                "INVALID_TRAJECTORY",
+                f"Траектория {record.id} помечена недействительной: {record.message}",
+                None,
+            )
+        current_q = self.current_joints()
+        if current_q is None:
+            return (
+                False,
+                MotionCode.ROBOT_STATE_UNAVAILABLE,
+                "Состояние суставов робота недоступно: невозможно проверить старт траектории",
+                None,
+            )
+        start = [float(v) for v in record.start_joints]
+        if len(start) != 7:
+            return (
+                False,
+                "INVALID_TRAJECTORY",
+                f"Траектория {record.id} не содержит корректного стартового состояния суставов",
+                None,
+            )
+        deviation = max(abs(a - b) for a, b in zip(current_q, start))
+        if deviation > self._start_tolerance:
+            return (
+                False,
+                "STALE_TRAJECTORY_START_STATE",
+                f"Траектория {record.id} устарела: стартовое состояние робота изменилось "
+                f"(отклонение {deviation:.4f} рад > допуска {self._start_tolerance:.4f} рад); "
+                "выполните импорт или новую проверку",
+                None,
+            )
+        try:
+            data = trajectory_store.record_to_data(record)
+            trajectory_store.validate_trajectory_data(data, self._trajectory_limits)
+        except trajectory_store.TrajectoryValidationError as exc:
+            return (
+                False,
+                exc.code or "INVALID_TRAJECTORY",
+                f"Траектория {record.id} не прошла проверку структуры и лимитов: {exc.message}",
+                None,
+            )
+        if data.positions:
+            first_deviation = max(
+                abs(a - b) for a, b in zip(data.positions[0], start)
+            )
+            if first_deviation > max(self._start_tolerance, 0.05):
+                return (
+                    False,
+                    "INVALID_TRAJECTORY",
+                    f"Первая точка траектории {record.id} не соответствует сохранённому "
+                    f"стартовому состоянию (отклонение {first_deviation:.4f} рад)",
+                    None,
+                )
+        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        if snapshot is None:
+            return (
+                False,
+                MotionCode.SCENE_STATE_UNAVAILABLE,
+                "Не удалось проверить сцену перед исполнением траектории: "
+                + (snapshot_error or "снимок сцены недоступен"),
+                None,
+            )
+        with self._lock:
+            sim_available = self._sim_available
+            sim_stale = self._sim_stale
+            sim_consistent = self._sim_consistent
+            sim_code = self._sim_code
+            sim_message = self._sim_message
+        if sim_available and (sim_stale or not sim_consistent):
+            return (
+                False,
+                MotionCode.SCENE_STALE,
+                "Сцена устарела или не согласована перед проверкой траектории: "
+                + (sim_message or sim_code or "требуется согласование сцены"),
+                None,
+            )
+        if int(snapshot.revision) != int(record.revision):
+            return (
+                False,
+                "STALE_TRAJECTORY_SCENE",
+                f"Траектория {record.id} устарела: ревизия сцены изменилась с {record.revision} "
+                f"на {snapshot.revision}; прежние разрешения отменены, выполните новый импорт",
+                snapshot,
+            )
+        if int(snapshot.epoch) != int(record.epoch):
+            return (
+                False,
+                "STALE_TRAJECTORY_EPOCH",
+                f"Траектория {record.id} устарела: эпоха мира изменилась с {record.epoch} "
+                f"на {snapshot.epoch}; прежние разрешения отменены, выполните новый импорт",
+                snapshot,
+            )
+        robot = self._compute_robot_fingerprint()
+        if str(record.robot_fingerprint) != str(robot["fingerprint"]):
+            return (
+                False,
+                "STALE_TRAJECTORY_TOOL",
+                f"Траектория {record.id} устарела: инструмент, кинематика или конфигурация "
+                f"робота изменились (было '{record.tool_name}', стало '{robot['tool_name']}'); "
+                "прежние разрешения отменены",
+                snapshot,
+            )
+        ok, code, message, index = self._trajectory_validate_spatial(data, snapshot)
+        if not ok:
+            if index or code == "COLLISION":
+                line = (
+                    data.source_lines[index]
+                    if 0 <= index < len(data.source_lines)
+                    else index + 1
+                )
+                if line > 0:
+                    message = f"Строка {line}: {message}"
+            return False, code, message, snapshot
+        return (
+            True,
+            MotionCode.OK,
+            "Траектория актуальна: структура, лимиты, коллизии, сцена, старт и робот проверены",
+            snapshot,
+        )
+
+    def _note_trajectory_failure(self, trajectory_id: str, code: str, message: str) -> None:
+        """Фиксирует отказ проверки и отменяет старые разрешения при устаревании."""
+        with self._lock:
+            if code in self._STALE_TRAJECTORY_CODES:
+                self._revoke_all_trajectory_authorizations_locked(message)
+            record = self._trajectories.get(trajectory_id)
+            if record is not None:
+                record.execution_authorized = False
+                record.code = str(code)
+                record.message = str(message)
+
+    def _handle_list_trajectories(self, request, response):
+        """Обработчик /motion/trajectories/list."""
+        limit = int(request.limit or 0)
+        with self._lock:
+            records = [
+                copy.deepcopy(self._trajectories[trajectory_id])
+                for trajectory_id in self._trajectory_order
+                if trajectory_id in self._trajectories
+            ]
+        if limit > 0:
+            records = records[-limit:]
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Получено версий траекторий: {len(records)}"
+        response.trajectories = records
+        return response
+
+    def _handle_get_trajectory(self, request, response):
+        """Обработчик /motion/trajectories/get."""
+        trajectory_id = str(request.trajectory_id or "").strip()
+        with self._lock:
+            record = self._trajectories.get(trajectory_id)
+            record_copy = copy.deepcopy(record) if record is not None else TrajectoryRecord()
+        if record is None:
+            response.success = False
+            response.code = "TRAJECTORY_NOT_FOUND"
+            response.message = (
+                f"Версия траектории '{trajectory_id}' не найдена в хранилище Motion Manager"
+            )
+            return response
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Версия траектории '{trajectory_id}' прочитана"
+        response.trajectory = record_copy
+        return response
+
+    def _handle_import_trajectory(self, request, response):
+        """Обработчик /motion/trajectories/import: проверка и сохранение без движения."""
+        source = str(request.source or "ros").strip() or "ros"
+        format_name = str(request.format or "").strip().lower()
+        response.success = False
+        response.code = "INVALID_INPUT"
+        response.message = "Импорт траектории не выполнен"
+        response.line = 0
+        response.trajectory = TrajectoryRecord()
+        if format_name not in ("csv", "json"):
+            response.code = "INVALID_FORMAT"
+            response.message = (
+                f"Неподдерживаемый формат импорта '{request.format}': допустимы csv и json"
+            )
+            return response
+        try:
+            if format_name == "csv":
+                data = trajectory_store.parse_csv(request.content)
+            else:
+                data = trajectory_store.parse_json(request.content)
+            trajectory_store.validate_trajectory_data(data, self._trajectory_limits)
+        except trajectory_store.TrajectoryValidationError as exc:
+            response.code = exc.code
+            response.message = exc.message
+            response.line = int(exc.line)
+            self.get_logger().warn(
+                f"[trajectory:import] отказ {exc.code} (строка {exc.line}): {exc.message}"
+            )
+            return response
+        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        if snapshot is None:
+            response.code = MotionCode.SCENE_STATE_UNAVAILABLE
+            response.message = (
+                "Не удалось получить снимок сцены для проверки траектории: "
+                + (snapshot_error or "нет ответа")
+            )
+            return response
+        ok, code, message, index = self._trajectory_validate_spatial(data, snapshot)
+        if not ok:
+            line = 0
+            if code == "COLLISION" or index:
+                line = (
+                    int(data.source_lines[index])
+                    if 0 <= index < len(data.source_lines)
+                    else int(index) + 1
+                )
+            if line > 0:
+                message = f"Строка {line}: {message}"
+            response.code = code
+            response.message = message
+            response.line = line
+            self.get_logger().warn(
+                f"[trajectory:import] отказ {code} (строка {line}): {message}"
+            )
+            return response
+        record = self._build_trajectory_record(
+            data,
+            format_name=format_name,
+            snapshot=snapshot,
+            execution_authorized=False,
+            message=(
+                "Траектория импортирована и проверена; команды приводу не отправлялись, "
+                "требуется разрешение на исполнение"
+            ),
+        )
+        with self._lock:
+            self._trajectories[record.id] = copy.deepcopy(record)
+            self._trajectory_order.append(record.id)
+        self._trace_event(
+            "trajectory_imported",
+            trajectory_id=record.id,
+            source=source,
+            format=format_name,
+            points=len(data.times),
+            revision=int(snapshot.revision),
+            epoch=int(snapshot.epoch),
+        )
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = record.message
+        response.line = 0
+        response.trajectory = copy.deepcopy(record)
+        return response
+
+    def _handle_export_trajectory(self, request, response):
+        """Обработчик /motion/trajectories/export."""
+        trajectory_id = str(request.trajectory_id or "").strip()
+        format_name = str(request.format or "").strip().lower()
+        response.success = False
+        response.code = "TRAJECTORY_NOT_FOUND"
+        response.message = (
+            f"Версия траектории '{trajectory_id}' не найдена в хранилище Motion Manager"
+        )
+        response.content = ""
+        if format_name not in ("csv", "json"):
+            response.code = "INVALID_FORMAT"
+            response.message = (
+                f"Неподдерживаемый формат экспорта '{request.format}': допустимы csv и json"
+            )
+            return response
+        with self._lock:
+            record = self._trajectories.get(trajectory_id)
+            record_copy = copy.deepcopy(record) if record is not None else None
+        if record_copy is None:
+            return response
+        try:
+            data = trajectory_store.record_to_data(record_copy)
+            if format_name == "csv":
+                content = trajectory_store.export_csv(data)
+            else:
+                content = trajectory_store.export_json(data, record_copy.id)
+        except Exception as exc:
+            response.code = "EXPORT_FAILED"
+            response.message = f"Не удалось экспортировать траекторию '{trajectory_id}': {exc}"
+            return response
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Версия траектории '{trajectory_id}' экспортирована в {format_name}"
+        response.content = content
+        return response
+
+    def _handle_delete_trajectory(self, request, response):
+        """Обработчик /motion/trajectories/delete."""
+        trajectory_id = str(request.trajectory_id or "").strip()
+        with self._lock:
+            if trajectory_id not in self._trajectories:
+                response.success = False
+                response.code = "TRAJECTORY_NOT_FOUND"
+                response.message = (
+                    f"Версия траектории '{trajectory_id}' не найдена в хранилище Motion Manager"
+                )
+                return response
+            self._trajectories.pop(trajectory_id, None)
+            self._trajectory_order = [
+                item for item in self._trajectory_order if item != trajectory_id
+            ]
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Версия траектории '{trajectory_id}' удалена"
+        return response
+
+    def _handle_transform_trajectory(self, request, response):
+        """Обработчик /motion/trajectories/transform: retime или smooth с новым ID."""
+        operation = str(request.operation or "").strip().lower()
+        trajectory_id = str(request.trajectory_id or "").strip()
+        source = str(request.source or "ros").strip() or "ros"
+        response.success = False
+        response.code = "INVALID_REQUEST"
+        response.message = "Преобразование траектории не выполнено"
+        response.trajectory = TrajectoryRecord()
+        if operation not in ("retime", "smooth"):
+            response.message = (
+                f"Неизвестная операция преобразования '{request.operation}': "
+                "допустимы retime и smooth"
+            )
+            return response
+        with self._lock:
+            stored = self._trajectories.get(trajectory_id)
+            stored_copy = copy.deepcopy(stored) if stored is not None else None
+        if stored_copy is None:
+            response.code = "TRAJECTORY_NOT_FOUND"
+            response.message = (
+                f"Версия траектории '{trajectory_id}' не найдена в хранилище Motion Manager"
+            )
+            return response
+        vel_scale = float(request.velocity_scaling_factor)
+        acc_scale = float(request.acceleration_scaling_factor)
+        if (
+            not math.isfinite(vel_scale)
+            or not math.isfinite(acc_scale)
+            or vel_scale <= 0.0
+            or vel_scale > 1.0
+            or acc_scale <= 0.0
+            or acc_scale > 1.0
+        ):
+            response.code = "INVALID_SCALING"
+            response.message = "Масштабы скорости и ускорения должны быть в диапазоне (0, 1]"
+            return response
+        try:
+            original_data = trajectory_store.record_to_data(stored_copy)
+            trajectory_store.validate_trajectory_data(original_data, self._trajectory_limits)
+        except trajectory_store.TrajectoryValidationError as exc:
+            response.code = exc.code
+            response.message = f"Исходная траектория не прошла проверку: {exc.message}"
+            return response
+        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        if snapshot is None:
+            response.code = MotionCode.SCENE_STATE_UNAVAILABLE
+            response.message = (
+                "Не удалось получить снимок сцены для преобразования траектории: "
+                + (snapshot_error or "нет ответа")
+            )
+            return response
+        robot_before = self._compute_robot_fingerprint()
+        input_trajectory = trajectory_store.to_robot_trajectory(original_data)
+        if operation == "retime":
+            service_request = RetimeTrajectory.Request()
+            service_request.trajectory = input_trajectory
+            service_request.planning_scene = copy.deepcopy(snapshot.scene)
+            service_request.group_name = self._planning_group
+            service_request.velocity_scaling_factor = vel_scale
+            service_request.acceleration_scaling_factor = acc_scale
+            client = self._retime_client
+            service_name = "/planning/retime_ruckig"
+        else:
+            service_request = SmoothTrajectory.Request()
+            service_request.trajectory = input_trajectory
+            service_request.planning_scene = copy.deepcopy(snapshot.scene)
+            service_request.group_name = self._planning_group
+            service_request.velocity_scaling_factor = vel_scale
+            service_request.acceleration_scaling_factor = acc_scale
+            service_request.mitigate_overshoot = True
+            service_request.overshoot_threshold = 0.01
+            client = self._smooth_client
+            service_name = "/planning/smooth_ruckig"
+        service_response, service_error = self._call_service_sync(
+            client, service_request, timeout=30.0, service_name=service_name
+        )
+        if service_error or service_response is None:
+            response.code = "PLANNING_UNAVAILABLE"
+            response.message = (
+                f"Сервис {service_name} недоступен: " + (service_error or "нет ответа")
+            )
+            return response
+        if not bool(service_response.success):
+            response.code = str(service_response.code or f"{operation.upper()}_FAILED")
+            response.message = str(
+                service_response.message
+                or f"Преобразование {operation} отклонено планировщиком"
+            )
+            return response
+        try:
+            transformed_data = trajectory_store.from_robot_trajectory(
+                service_response.trajectory
+            )
+            # Планировщик этапа 07 может вернуть только времена и положения
+            # без заполненных производных; нулевые производные не выдаём за
+            # согласованные скорости и ускорения при экспорте JSON.
+            velocities_all_zero = all(
+                abs(float(value)) <= 1e-12
+                for row in transformed_data.velocities
+                for value in row
+            )
+            accelerations_all_zero = all(
+                abs(float(value)) <= 1e-12
+                for row in transformed_data.accelerations
+                for value in row
+            )
+            if velocities_all_zero:
+                transformed_data.has_velocities = False
+                transformed_data.velocities = [[0.0] * 7 for _ in transformed_data.times]
+            if accelerations_all_zero or not transformed_data.has_velocities:
+                transformed_data.has_accelerations = False
+                transformed_data.accelerations = [[0.0] * 7 for _ in transformed_data.times]
+            trajectory_store.validate_trajectory_data(
+                transformed_data, self._trajectory_limits
+            )
+        except trajectory_store.TrajectoryValidationError as exc:
+            response.code = exc.code or "INVALID_TRANSFORM"
+            response.message = (
+                f"Траектория после {operation} не прошла повторную проверку: {exc.message}"
+            )
+            return response
+        first_error = max(
+            abs(a - b)
+            for a, b in zip(transformed_data.positions[0], original_data.positions[0])
+        )
+        last_error = max(
+            abs(a - b)
+            for a, b in zip(transformed_data.positions[-1], original_data.positions[-1])
+        )
+        if first_error > 0.05 or last_error > 0.05:
+            response.code = "INVALID_TRANSFORM"
+            response.message = (
+                f"Преобразование {operation} изменило начальную или конечную точку "
+                f"траектории (отклонение {max(first_error, last_error):.4f} рад)"
+            )
+            return response
+        snapshot_after, snapshot_after_error = self._get_scene_snapshot(timeout=5.0)
+        if snapshot_after is None:
+            response.code = MotionCode.SCENE_STATE_UNAVAILABLE
+            response.message = (
+                "Не удалось повторно проверить сцену после преобразования траектории: "
+                + (snapshot_after_error or "нет ответа")
+            )
+            return response
+        if (
+            int(snapshot_after.revision) != int(snapshot.revision)
+            or int(snapshot_after.epoch) != int(snapshot.epoch)
+        ):
+            response.code = "STALE_TRAJECTORY_SCENE"
+            response.message = (
+                "Сцена изменилась во время преобразования траектории: новая версия не сохранена"
+            )
+            self._note_trajectory_failure(trajectory_id, response.code, response.message)
+            return response
+        robot_after = self._compute_robot_fingerprint()
+        if str(robot_after["fingerprint"]) != str(robot_before["fingerprint"]):
+            response.code = "STALE_TRAJECTORY_TOOL"
+            response.message = (
+                "Инструмент, кинематика или конфигурация робота изменились во время "
+                "преобразования траектории: новая версия не сохранена"
+            )
+            self._note_trajectory_failure(trajectory_id, response.code, response.message)
+            return response
+        ok, code, message, index = self._trajectory_validate_spatial(
+            transformed_data, snapshot_after
+        )
+        if not ok:
+            response.code = code
+            response.message = (
+                f"Траектория после {operation} не прошла повторную проверку: {message}"
+            )
+            if index or code == "COLLISION":
+                line = (
+                    transformed_data.source_lines[index]
+                    if 0 <= index < len(transformed_data.source_lines)
+                    else index + 1
+                )
+                if line > 0:
+                    response.message = f"Строка {line}: {response.message}"
+            return response
+        record = self._build_trajectory_record(
+            transformed_data,
+            format_name=operation,
+            snapshot=snapshot_after,
+            execution_authorized=False,
+            message=(
+                f"Версия создана операцией {operation} с новым идентификатором; "
+                "разрешение на исполнение не наследуется от исходной версии"
+            ),
+        )
+        with self._lock:
+            self._trajectories[record.id] = copy.deepcopy(record)
+            self._trajectory_order.append(record.id)
+        self._trace_event(
+            f"trajectory_{operation}",
+            trajectory_id=record.id,
+            source_trajectory_id=trajectory_id,
+            source=source,
+            points=len(transformed_data.times),
+            revision=int(snapshot_after.revision),
+            epoch=int(snapshot_after.epoch),
+        )
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = record.message
+        response.trajectory = copy.deepcopy(record)
+        return response
+
+    def _handle_authorize_trajectory(self, request, response):
+        """Обработчик /motion/trajectories/authorize: выдача разрешения на исполнение."""
+        trajectory_id = str(request.trajectory_id or "").strip()
+        response.success = False
+        response.code = "TRAJECTORY_NOT_FOUND"
+        response.message = (
+            f"Версия траектории '{trajectory_id}' не найдена в хранилище Motion Manager"
+        )
+        response.trajectory = TrajectoryRecord()
+        with self._lock:
+            stored = self._trajectories.get(trajectory_id)
+            record_copy = copy.deepcopy(stored) if stored is not None else None
+        if record_copy is None:
+            return response
+        ok, code, message, _snapshot = self._trajectory_recheck(record_copy)
+        if not ok:
+            self._note_trajectory_failure(trajectory_id, code, message)
+            response.code = code
+            response.message = message
+            with self._lock:
+                current = self._trajectories.get(trajectory_id)
+                if current is not None:
+                    response.trajectory = copy.deepcopy(current)
+            return response
+        with self._lock:
+            current = self._trajectories.get(trajectory_id)
+            if current is None:
+                response.code = "TRAJECTORY_NOT_FOUND"
+                response.message = (
+                    f"Версия траектории '{trajectory_id}' удалена во время проверки"
+                )
+                return response
+            current.execution_authorized = True
+            current.code = MotionCode.OK
+            current.message = (
+                f"Траектория '{trajectory_id}' проверена и разрешена к исполнению"
+            )
+            response.trajectory = copy.deepcopy(current)
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = (
+            f"Траектория '{trajectory_id}' проверена и разрешена к исполнению; "
+            "команды приводу не отправлялись"
+        )
+        self._trace_event(
+            "trajectory_authorized",
+            trajectory_id=trajectory_id,
+            source=str(request.source or ""),
+        )
+        return response
+
+    def _handle_execute_trajectory(self, request, response):
+        """Обработчик /motion/trajectories/execute: исполнение только через Motion Manager."""
+        trajectory_id = str(request.trajectory_id or "").strip()
+        mode = str(request.mode or "plan_and_execute").strip().lower()
+        source = str(request.source or "trajectory_store").strip() or "trajectory_store"
+        response.success = False
+        response.code = "TRAJECTORY_NOT_FOUND"
+        response.message = (
+            f"Версия траектории '{trajectory_id}' не найдена в хранилище Motion Manager"
+        )
+        response.task_id = ""
+        response.plan_id = ""
+        response.state = self._state
+        response.trajectory = TrajectoryRecord()
+        if mode not in ("plan_only", "plan_and_execute", "execute"):
+            response.code = MotionCode.INVALID_MODE
+            response.message = (
+                f"Неизвестный режим исполнения '{request.mode}': "
+                "допустимы plan_only, plan_and_execute и execute"
+            )
+            return response
+        with self._lock:
+            stored = self._trajectories.get(trajectory_id)
+            record_copy = copy.deepcopy(stored) if stored is not None else None
+        if record_copy is None:
+            return response
+        response.trajectory = copy.deepcopy(record_copy)
+        if not record_copy.execution_authorized:
+            # Отличаем отсутствие разрешения у актуальной версии от устаревания
+            # сцены, старта или инструмента после ранее выданного разрешения.
+            recheck_ok, recheck_code, recheck_message, _recheck_snapshot = (
+                self._trajectory_recheck(record_copy)
+            )
+            if not recheck_ok and recheck_code in self._STALE_TRAJECTORY_CODES:
+                self._note_trajectory_failure(
+                    trajectory_id, recheck_code, recheck_message
+                )
+                response.code = recheck_code
+                response.message = recheck_message
+                with self._lock:
+                    current = self._trajectories.get(trajectory_id)
+                    if current is not None:
+                        response.trajectory = copy.deepcopy(current)
+                    response.state = self._state
+                self._trace_event(
+                    "trajectory_execute_rejected",
+                    trajectory_id=trajectory_id,
+                    source=source,
+                    code=response.code,
+                    message=response.message,
+                )
+                return response
+            response.code = "EXECUTION_NOT_AUTHORIZED"
+            response.message = (
+                f"Версия траектории '{trajectory_id}' не имеет разрешения на исполнение: "
+                "сначала выполните выдачу разрешения для этого идентификатора"
+            )
+            self._trace_event(
+                "trajectory_execute_rejected",
+                trajectory_id=trajectory_id,
+                source=source,
+                code=response.code,
+                message=response.message,
+            )
+            return response
+        ok, code, message, snapshot = self._trajectory_recheck(record_copy)
+        if not ok:
+            self._note_trajectory_failure(trajectory_id, code, message)
+            response.code = code
+            response.message = message
+            with self._lock:
+                current = self._trajectories.get(trajectory_id)
+                if current is not None:
+                    response.trajectory = copy.deepcopy(current)
+                response.state = self._state
+            self._trace_event(
+                "trajectory_execute_rejected",
+                trajectory_id=trajectory_id,
+                source=source,
+                code=code,
+                message=message,
+            )
+            return response
+        motion = MotionRequest()
+        motion.mode = "plan_only" if mode == "plan_only" else "plan_and_execute"
+        motion.source = source
+        motion.expected_revision = int(snapshot.revision)
+        motion.expected_epoch = int(snapshot.epoch)
+        goal = MotionGoal()
+        goal.type = "trajectory"
+        try:
+            goal.trajectory = trajectory_store.to_robot_trajectory(
+                trajectory_store.record_to_data(record_copy)
+            )
+        except Exception as exc:
+            response.code = "INVALID_TRAJECTORY"
+            response.message = f"Не удалось подготовить траекторию к исполнению: {exc}"
+            return response
+        motion.goal = goal
+        outcome = self._submit_request(motion)
+        response.success = bool(outcome.get("success"))
+        response.code = str(outcome.get("code") or "")
+        response.message = str(outcome.get("message") or "")
+        response.task_id = str(outcome.get("task_id") or "")
+        response.plan_id = str(outcome.get("plan_id") or "")
+        response.state = str(outcome.get("state") or self._state)
+        if not response.success and response.code in self._STALE_TRAJECTORY_CODES:
+            self._note_trajectory_failure(trajectory_id, response.code, response.message)
+        with self._lock:
+            current = self._trajectories.get(trajectory_id)
+            if current is not None:
+                response.trajectory = copy.deepcopy(current)
+            response.state = str(response.state or self._state)
+        return response
+
+    @staticmethod
+    def _validate_named_pose_positions(positions) -> tuple[bool, str, list[float]]:
+        """Проверяет семь конечных положений пользовательской позиции."""
+        values = [float(value) for value in positions]
+        if len(values) != 7:
+            return False, f"Ожидалось семь положений суставов, получено {len(values)}", []
+        if not all(math.isfinite(value) for value in values):
+            return False, "Положения суставов содержат нечисловое значение", []
+        return True, "", values
+
+    def _handle_manage_named_pose(self, request, response):
+        """Обработчик /motion/named_poses: операции с штатными и пользовательскими позами."""
+        operation = str(request.operation or "").strip().lower()
+        name = str(request.name or "").strip()
+        response.success = False
+        response.code = "INVALID_REQUEST"
+        response.message = "Операция с именованной позицией не выполнена"
+        response.pose = NamedPoseRecord()
+        response.poses = []
+        if operation == "list":
+            with self._lock:
+                poses = [
+                    copy.deepcopy(pose) for pose in self._builtin_poses.values()
+                ] + [copy.deepcopy(pose) for pose in self._user_poses.values()]
+            response.success = True
+            response.code = MotionCode.OK
+            response.message = f"Получено именованных позиций: {len(poses)}"
+            response.poses = poses
+            return response
+        if operation == "get":
+            with self._lock:
+                pose = self._builtin_poses.get(name) or self._user_poses.get(name)
+                pose_copy = copy.deepcopy(pose) if pose is not None else None
+            if pose_copy is None:
+                response.code = "NAMED_POSE_NOT_FOUND"
+                response.message = f"Именованная позиция '{name}' не найдена"
+                return response
+            response.success = True
+            response.code = MotionCode.OK
+            response.message = f"Именованная позиция '{name}' прочитана"
+            response.pose = pose_copy
+            return response
+        if operation in ("create", "update", "capture"):
+            if not name:
+                response.code = "INVALID_NAME"
+                response.message = "Не указано имя именованной позиции"
+                return response
+            if name in self._builtin_poses:
+                response.code = "NAMED_POSE_BUILTIN"
+                response.message = (
+                    f"Нельзя изменить или перезаписать штатную позицию '{name}': "
+                    "она задана в SRDF и защищена"
+                )
+                return response
+            if operation == "update":
+                with self._lock:
+                    existing = self._user_poses.get(name)
+                    if existing is None:
+                        response.code = "NAMED_POSE_NOT_FOUND"
+                        response.message = f"Пользовательская позиция '{name}' не найдена"
+                        return response
+            response_payload = NamedPoseRecord()
+            response_payload.name = name
+            response_payload.builtin = False
+            response_payload.joint_order = list(_JOINT_NAMES)
+            now = self._now_msg()
+            if operation == "capture":
+                profile = None
+                try:
+                    profile = self._load_stop_profile()
+                except Exception as exc:
+                    response.code = MotionCode.PROFILE_INVALID
+                    response.message = f"Профиль свежести обратной связи недействителен: {exc}"
+                    return response
+                gateway = self._gateway
+                if gateway is None:
+                    response.code = MotionCode.FEEDBACK_STALE
+                    response.message = (
+                        "Нет внутреннего шлюза привода: захват позы по свежим измерениям невозможен"
+                    )
+                    return response
+                request_wall = time.monotonic()
+                measurement = gateway.measurement_state(profile)
+                if not measurement or not measurement.get("valid"):
+                    response.code = MotionCode.FEEDBACK_STALE
+                    response.message = (
+                        "Нет корректных измерений всех семи суставов для захвата позиции"
+                    )
+                    return response
+                if not measurement.get("fresh"):
+                    stale = list(measurement.get("stale_joints") or [])
+                    response.code = MotionCode.FEEDBACK_STALE
+                    response.message = (
+                        "Обратная связь устарела для захвата позиции по суставам: "
+                        + ", ".join(stale)
+                        + f" (порог {profile['stale_timeout']:.3f} с)"
+                    )
+                    return response
+                measured_positions = [float(value) for value in measurement["q"]]
+                if not all(math.isfinite(value) for value in measured_positions):
+                    response.code = MotionCode.FEEDBACK_STALE
+                    response.message = "Измеренные положения содержат нечисловое значение"
+                    return response
+                # Повторная проверка свежести непосредственно перед сохранением:
+                # если данные истекли между запросом и захватом, поза не меняется.
+                measurement_after = gateway.measurement_state(profile)
+                elapsed_wall = time.monotonic() - request_wall
+                if (
+                    not measurement_after
+                    or not measurement_after.get("valid")
+                    or not measurement_after.get("fresh")
+                    or elapsed_wall > max(float(profile["stale_timeout"]), 0.05)
+                ):
+                    stale = list((measurement_after or {}).get("stale_joints") or [])
+                    response.code = MotionCode.FEEDBACK_STALE
+                    response.message = (
+                        "Свежесть обратной связи истекла между запросом и захватом позиции"
+                        + (": " + ", ".join(stale) if stale else "")
+                        + f" (порог {profile['stale_timeout']:.3f} с)"
+                    )
+                    return response
+                measured_positions = [float(value) for value in measurement_after["q"]]
+                ok, error_message, positions = self._validate_named_pose_positions(
+                    measured_positions
+                )
+                if not ok:
+                    response.code = MotionCode.FEEDBACK_STALE
+                    response.message = f"Захват позиции отклонён: {error_message}"
+                    return response
+                for index, joint_name in enumerate(_JOINT_NAMES):
+                    low = self._trajectory_limits["min_position"][index]
+                    high = self._trajectory_limits["max_position"][index]
+                    if positions[index] < low - 1e-6 or positions[index] > high + 1e-6:
+                        response.code = "LIMIT_VIOLATION"
+                        response.message = (
+                            f"Измеренное положение {joint_name} вне допустимого диапазона"
+                        )
+                        return response
+                with self._lock:
+                    existing = self._user_poses.get(name)
+                    record = copy.deepcopy(existing) if existing is not None else NamedPoseRecord()
+                    record.name = name
+                    record.builtin = False
+                    record.group = (
+                        str(request.group or "").strip()
+                        or (str(existing.group) if existing is not None else "")
+                        or self._planning_group
+                    )
+                    record.description = (
+                        str(request.description or "").strip()
+                        or (str(existing.description) if existing is not None else "")
+                        or "Пользовательская позиция, захваченная по измерениям"
+                    )
+                    record.positions = [float(value) for value in positions]
+                    record.joint_order = list(_JOINT_NAMES)
+                    record.created_at = (
+                        copy.deepcopy(existing.created_at) if existing is not None else now
+                    )
+                    record.modified_at = now
+                    self._user_poses[name] = copy.deepcopy(record)
+                response.success = True
+                response.code = MotionCode.OK
+                response.message = (
+                    f"Пользовательская позиция '{name}' захвачена по свежим измеренным положениям"
+                )
+                response.pose = copy.deepcopy(record)
+                return response
+            if operation == "create":
+                with self._lock:
+                    if name in self._user_poses:
+                        response.code = "NAMED_POSE_EXISTS"
+                        response.message = f"Пользовательская позиция '{name}' уже существует"
+                        return response
+            ok, error_message, positions = self._validate_named_pose_positions(
+                list(request.positions)
+            )
+            if not ok:
+                response.code = "INVALID_POSE"
+                response.message = error_message
+                return response
+            for index, joint_name in enumerate(_JOINT_NAMES):
+                low = self._trajectory_limits["min_position"][index]
+                high = self._trajectory_limits["max_position"][index]
+                if positions[index] < low - 1e-6 or positions[index] > high + 1e-6:
+                    response.code = "LIMIT_VIOLATION"
+                    response.message = (
+                        f"Положение {joint_name}={positions[index]:.6f} рад вне диапазона "
+                        f"[{low:.6f}; {high:.6f}]"
+                    )
+                    return response
+            with self._lock:
+                existing = self._user_poses.get(name) if operation == "update" else None
+                if operation == "update" and existing is None:
+                    response.code = "NAMED_POSE_NOT_FOUND"
+                    response.message = f"Пользовательская позиция '{name}' не найдена"
+                    return response
+                record = copy.deepcopy(existing) if existing is not None else NamedPoseRecord()
+                record.name = name
+                record.builtin = False
+                record.group = (
+                    str(request.group or "").strip()
+                    or (str(existing.group) if existing is not None else "")
+                    or self._planning_group
+                )
+                record.description = (
+                    str(request.description or "").strip()
+                    or (str(existing.description) if existing is not None else "")
+                )
+                record.positions = [float(value) for value in positions]
+                record.joint_order = list(_JOINT_NAMES)
+                record.created_at = (
+                    copy.deepcopy(existing.created_at) if existing is not None else now
+                )
+                record.modified_at = now
+                self._user_poses[name] = copy.deepcopy(record)
+            response.success = True
+            response.code = MotionCode.OK
+            response.message = (
+                f"Пользовательская позиция '{name}' создана"
+                if operation == "create"
+                else f"Пользовательская позиция '{name}' изменена"
+            )
+            response.pose = copy.deepcopy(record)
+            return response
+        if operation == "delete":
+            if not name:
+                response.code = "INVALID_NAME"
+                response.message = "Не указано имя именованной позиции"
+                return response
+            if name in self._builtin_poses:
+                response.code = "NAMED_POSE_BUILTIN"
+                response.message = (
+                    f"Нельзя удалить штатную позицию '{name}': она задана в SRDF и защищена"
+                )
+                return response
+            with self._lock:
+                record = self._user_poses.get(name)
+                if record is None:
+                    response.code = "NAMED_POSE_NOT_FOUND"
+                    response.message = f"Пользовательская позиция '{name}' не найдена"
+                    return response
+                removed = copy.deepcopy(record)
+                self._user_poses.pop(name, None)
+            response.success = True
+            response.code = MotionCode.OK
+            response.message = f"Пользовательская позиция '{name}' удалена"
+            response.pose = removed
+            return response
+        response.code = "INVALID_OPERATION"
+        response.message = f"Неизвестная операция с именованной позицией: '{operation}'"
         return response
 
     # ------------------------------------------------------------------

@@ -1,0 +1,15 @@
+# Импорт CSV или JSON в хранилище траекторий без отправки команд приводу
+# Формат входных данных: csv | json
+string format
+# Содержимое CSV или JSON
+string content
+# Источник запроса для журнала
+string source
+---
+bool success
+string code
+string message
+# Номер строки или точки с ошибкой входных данных; 0 — ошибки нет
+uint32 line
+# Созданная неизменяемая версия траектории
+iiwa_msgs/TrajectoryRecord trajectory

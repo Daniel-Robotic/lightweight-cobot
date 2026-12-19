@@ -1,0 +1,9 @@
+# Список неизменяемых версий траекторий из хранилища Motion Manager
+# Максимальное число последних записей; 0 — все
+uint32 limit
+---
+bool success
+string code
+string message
+# Сохранённые версии в порядке создания
+iiwa_msgs/TrajectoryRecord[] trajectories

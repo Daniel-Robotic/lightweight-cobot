@@ -1,21 +1,27 @@
-"""Веб-адаптер траекторий к единому Motion Manager.
+"""Веб-адаптер траекторий к хранилищу и Motion Manager.
 
-Модуль не публикует команды напрямую в контроллер привода: каждая траектория
-передаётся через сервис /motion/submit, поэтому блокировка, режимы, проверка
-сцены/лимитов и арбитраж Servo выполняются единым диспетчером движения.
+Модуль не публикует команды напрямую в контроллер привода: CSV или JSON
+сначала импортируется и проверяется в ROS-хранилище Motion Manager, затем
+получает разрешение на исполнение и исполняется только через единый
+диспетчер движения. Единый путь исполнения Motion Manager использует
+сервис /motion/submit; прямой публикации в низкоуровневый топик контроллера
+здесь нет. Останов также проходит через /motion/control Motion Manager.
 """
 
 import csv
 import io
+import json
 from collections import deque
 from datetime import datetime
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from trajectory_msgs.msg import JointTrajectoryPoint
 
-from iiwa_msgs.msg import MotionGoal, MotionRequest
-from iiwa_msgs.srv import ControlMotion, SubmitMotion
-from moveit_msgs.msg import RobotTrajectory
+from iiwa_msgs.srv import (
+    AuthorizeTrajectory,
+    ControlMotion,
+    ExecuteTrajectory,
+    ImportTrajectory,
+)
 
 from .config_loader import load_joint_limits, load_joint_names
 from .ros_node import get_bridge
@@ -29,18 +35,12 @@ _log_lines: deque[str] = deque(maxlen=300)
 
 
 def _log(msg: str) -> None:
+    """Добавляет строку в буфер журнала траекторного модуля."""
     _log_lines.append(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {msg}")
 
 
-def _to_duration(seconds: float):
-    from builtin_interfaces.msg import Duration
-
-    sec = int(seconds)
-    nanosec = int(round((seconds - sec) * 1e9))
-    return Duration(sec=sec, nanosec=nanosec)
-
-
 def _validate_limits(points: list[list[float]]) -> None:
+    """Ранняя проверка положений суставов для совместимости веб-маршрута."""
     limits = load_joint_limits()
     for row_idx, positions in enumerate(points):
         for j, (pos, (lo, hi)) in enumerate(zip(positions, limits)):
@@ -52,54 +52,136 @@ def _validate_limits(points: list[list[float]]) -> None:
                 )
 
 
-def _build_trajectory(rows: list[tuple[list[float], float]]) -> RobotTrajectory:
-    """Строит moveit_msgs/RobotTrajectory для единого Motion Manager."""
-    trajectory = RobotTrajectory()
-    joint_trajectory = trajectory.joint_trajectory
-    joint_trajectory.joint_names = list(JOINT_NAMES)
-    for positions, t in rows:
-        point = JointTrajectoryPoint()
-        point.positions = [float(v) for v in positions]
-        point.velocities = [0.0] * N_JOINTS
-        point.accelerations = [0.0] * N_JOINTS
-        point.time_from_start = _to_duration(float(t))
-        joint_trajectory.points.append(point)
-    return trajectory
+def _normalize_csv_separator(content: str, separator: str) -> str:
+    """Приводит пользовательский разделитель CSV к запятой без изменения строк."""
+    sep = str(separator or ",").replace("\\t", "\t")
+    if sep == ",":
+        return content
+    if not sep or len(sep) != 1:
+        raise HTTPException(422, "Разделитель CSV должен состоять из одного символа")
+    try:
+        rows = list(csv.reader(io.StringIO(content), delimiter=sep))
+    except csv.Error as exc:
+        raise HTTPException(422, f"Не удалось разобрать CSV с разделителем {sep!r}: {exc}")
+    output = io.StringIO()
+    writer = csv.writer(output, delimiter=",", lineterminator="\n")
+    for row in rows:
+        writer.writerow(row)
+    return output.getvalue()
 
 
-def _submit_trajectory(rows: list[tuple[list[float], float]]) -> dict:
-    """Передаёт траекторию в Motion Manager; прямой публикации в привод нет."""
-    request = SubmitMotion.Request()
-    request.request.mode = "plan_and_execute"
-    request.request.source = "web:trajectory"
-    request.request.goal.type = "trajectory"
-    request.request.goal.trajectory = _build_trajectory(rows)
+def _call_trajectory_service(
+    service_type,
+    service_name: str,
+    request,
+    timeout: float = 30.0,
+):
+    """Вызывает ROS-сервис Motion Manager с понятной русской ошибкой недоступности."""
+    try:
+        return get_bridge().call_service(service_type, service_name, request, timeout=timeout)
+    except (RuntimeError, TimeoutError) as exc:
+        message = f"Motion Manager недоступен для сервиса {service_name}: {exc}"
+        _log(f"[store] отказ: {message}")
+        raise HTTPException(503, message) from exc
+
+
+def _pipeline_status(prefix: str) -> str:
+    """Возвращает состояние диспетчера движения для журнала."""
+    request = ControlMotion.Request()
+    request.operation = "status"
+    request.reason = "состояние после запроса траектории"
     try:
         response = get_bridge().call_service(
-            SubmitMotion, "/motion/submit", request, timeout=30.0
+            ControlMotion, "/motion/control", request, timeout=5.0
         )
-    except (RuntimeError, TimeoutError) as exc:
-        message = f"Motion Manager недоступен для траектории: {exc}"
-        _log(f"[submit] отказ: {message}")
-        raise HTTPException(503, message) from exc
-    if not response.success:
-        message = response.message or "Motion Manager отклонил траекторию"
-        _log(f"[submit] отказ {response.code}: {message}")
-        raise HTTPException(409, message)
+        return str(response.status.state)
+    except (RuntimeError, TimeoutError):
+        return ""
+    except Exception:
+        return ""
+
+
+def _check_response(response, *, status_code: int, stage: str) -> None:
+    """Преобразует отказ сервиса Motion Manager в HTTP-ошибку с русской причиной."""
+    if response is None:
+        message = f"Motion Manager не вернул ответ на этапе {stage}"
+        _log(f"[{stage}] отказ: {message}")
+        raise HTTPException(503, message)
+    if not bool(response.success):
+        message = str(response.message or f"Motion Manager отклонил этап {stage}")
+        code = str(getattr(response, "code", "") or "")
+        line = int(getattr(response, "line", 0) or 0)
+        _log(f"[{stage}] отказ {code} (строка {line}): {message}")
+        raise HTTPException(status_code, message)
+    return
+
+
+def _import_and_execute(
+    *,
+    format_name: str,
+    content: str,
+    source: str,
+    mode: str = "plan_and_execute",
+    filename: str = "",
+) -> dict:
+    """Импортирует траекторию в ROS-хранилище, проверяет, разрешает и исполняет."""
+    import_request = ImportTrajectory.Request()
+    import_request.format = str(format_name)
+    import_request.content = str(content)
+    import_request.source = source
+    import_response = _call_trajectory_service(
+        ImportTrajectory, "/motion/trajectories/import", import_request, timeout=30.0
+    )
+    _check_response(import_response, status_code=422, stage="import")
+    record = import_response.trajectory
+    trajectory_id = str(record.id)
+    points = len(record.waypoints)
     _log(
-        f"[submit] принято Motion Manager: plan_id={response.plan_id}, "
-        f"task_id={response.task_id}, mode={response.status.mode}"
+        f"[import] {filename or source} → {trajectory_id}, точек={points}, "
+        f"ревизия={int(record.revision)}, отпечаток={str(record.robot_fingerprint)[:8]}"
+    )
+
+    authorize_request = AuthorizeTrajectory.Request()
+    authorize_request.trajectory_id = trajectory_id
+    authorize_request.source = source
+    authorize_response = _call_trajectory_service(
+        AuthorizeTrajectory,
+        "/motion/trajectories/authorize",
+        authorize_request,
+        timeout=30.0,
+    )
+    _check_response(authorize_response, status_code=409, stage="authorize")
+
+    execute_request = ExecuteTrajectory.Request()
+    execute_request.trajectory_id = trajectory_id
+    execute_request.mode = str(mode or "plan_and_execute")
+    execute_request.source = source
+    execute_response = _call_trajectory_service(
+        ExecuteTrajectory,
+        "/motion/trajectories/execute",
+        execute_request,
+        timeout=60.0,
+    )
+    _check_response(execute_response, status_code=409, stage="execute")
+    _log(
+        f"[execute] {trajectory_id}: plan_id={execute_response.plan_id}, "
+        f"task_id={execute_response.task_id}, state={execute_response.state}"
     )
     return {
         "status": "sent",
-        "plan_id": response.plan_id,
-        "task_id": response.task_id,
-        "code": response.code,
-        "message": response.message,
+        "trajectory_id": trajectory_id,
+        "plan_id": str(execute_response.plan_id),
+        "task_id": str(execute_response.task_id),
+        "state": str(execute_response.state),
+        "points": points,
+        "code": str(execute_response.code),
+        "message": str(execute_response.message),
     }
 
 
 class Waypoint(BaseModel):
+    """Точка ручной траектории: семь положений суставов и время от начала."""
+
     positions: list[float] = Field(
         ..., min_length=N_JOINTS, max_length=N_JOINTS,
         description="Позиции суставов [j1..j7] в радианах",
@@ -108,32 +190,57 @@ class Waypoint(BaseModel):
 
 
 class SendRequest(BaseModel):
+    """Запрос ручной отправки траектории через хранилище Motion Manager."""
+
     points: list[Waypoint] = Field(..., min_length=1, description="Точки траектории")
     validate_limits: bool = Field(True, description="Проверять лимиты суставов")
 
 
-@router.post("/send", summary="Отправить траекторию вручную через Motion Manager")
+@router.post("/send", summary="Импортировать траекторию в хранилище и исполнить через Motion Manager")
 def send_trajectory(req: SendRequest):
     """
     Принимает список точек с позициями суставов и временем от начала.
-    Передаёт траекторию в `/motion/submit` Motion Manager; прямой публикации
-    в низкоуровневый контроллер привода нет.
+    Траектория импортируется в ROS-хранилище Motion Manager, проверяется,
+    получает разрешение на исполнение и исполняется только единым
+    диспетчером движения; прямой публикации в контроллер привода нет.
     """
     rows = [(wp.positions, wp.time_from_start) for wp in req.points]
-
     if req.validate_limits:
         _validate_limits([r[0] for r in rows])
-
-    result = _submit_trajectory(rows)
+    payload = {
+        "schema": "iiwa-trajectory-v1",
+        "joint_order": list(JOINT_NAMES),
+        "units": {
+            "position": "рад",
+            "velocity": "рад/с",
+            "acceleration": "рад/с^2",
+            "time": "с",
+        },
+        "points": [
+            {
+                "time_from_start": float(t),
+                "positions": [float(v) for v in positions],
+            }
+            for positions, t in rows
+        ],
+    }
+    result = _import_and_execute(
+        format_name="json",
+        content=json.dumps(payload, ensure_ascii=False),
+        source="web:trajectory",
+    )
     _log(f"[send] {len(rows)} точек, t_end={rows[-1][1]:.2f}с")
-    return {"status": "sent", "points": len(rows), **result}
+    return result
 
 
-@router.post("/send_csv", summary="Загрузить CSV и отправить траекторию через Motion Manager")
+@router.post("/send_csv", summary="Импортировать CSV в хранилище и исполнить через Motion Manager")
 async def send_csv_trajectory(
     file: UploadFile = File(
         ...,
-        description="CSV с заголовком. Колонки суставов: joint_1..joint_7 (или joint1..joint7). Колонка времени: t.",
+        description=(
+            "CSV с заголовком. Обязательная колонка time_from_start в секундах "
+            "и именованные столбцы joint1…joint7 (допускаются joint_1..joint_7)."
+        ),
     ),
     separator: str = Query(",", description="Разделитель колонок (например: ',' ';' '\\t')"),
     validate_limits: bool = Query(True, description="Проверять лимиты суставов"),
@@ -141,86 +248,31 @@ async def send_csv_trajectory(
     """
     Ожидаемый формат (первая строка — обязательный заголовок):
 
-        joint1,joint2,joint3,joint4,joint5,joint6,joint7,t
-        -2.55,-0.71,-0.77,0.028,0.0,-2.09,-0.10,0.0
-        -2.54,-0.71,-0.77,0.029,0.0,-2.09,-0.10,0.01
+        time_from_start,joint1,joint2,joint3,joint4,joint5,joint6,joint7
+        0.0,-2.55,-0.71,-0.77,0.028,0.0,-2.09,-0.10
+        0.01,-2.54,-0.71,-0.77,0.029,0.0,-2.09,-0.10
 
-    Порядок и имена колонок произвольны — сопоставление идёт по заголовку.
+    Порядок и имена колонок суставов сопоставляются по заголовку.
     Имена суставов нормализуются: `joint_1` = `joint1` = `JOINT1`.
-    Колонка времени определяется по заголовку `t`, `time` или `time_from_start`.
+    Ошибки входных данных возвращаются с номером строки и русской причиной;
+    при отказе импорта или проверки команды на привод не отправляются.
     Траектория передаётся только через единый Motion Manager.
     """
-    sep = separator.replace("\\t", "\t")
     content = (await file.read()).decode("utf-8")
-    reader = csv.reader(io.StringIO(content), delimiter=sep)
-
-    try:
-        raw_headers = next(reader)
-    except StopIteration:
-        raise HTTPException(422, "Файл пуст")
-
-    headers = [h.strip() for h in raw_headers]
-
-    def _norm(s: str) -> str:
-        return s.lower().replace("_", "").replace(" ", "")
-
-    TIME_ALIASES = {"t", "time", "timefromstart"}
-    norm_joint_to_idx = {_norm(j): i for i, j in enumerate(JOINT_NAMES)}
-
-    col_joint: dict[int, int] = {}
-    col_time: int | None = None
-
-    for col_idx, h in enumerate(headers):
-        n = _norm(h)
-        if n in TIME_ALIASES:
-            col_time = col_idx
-        elif n in norm_joint_to_idx:
-            col_joint[col_idx] = norm_joint_to_idx[n]
-
-    if col_time is None:
-        raise HTTPException(
-            422,
-            "Колонка времени не найдена. Ожидалось одно из: t, time, time_from_start. "
-            f"Заголовки: {headers}",
-        )
-
-    missing = sorted(set(range(N_JOINTS)) - set(col_joint.values()))
-    if missing:
-        raise HTTPException(
-            422,
-            f"Не найдены колонки для суставов: {[JOINT_NAMES[i] for i in missing]}",
-        )
-
-    joint_to_col = {j_idx: c_idx for c_idx, j_idx in col_joint.items()}
-
-    rows: list[tuple[list[float], float]] = []
-    for line_no, row in enumerate(reader, start=2):
-        row = [c.strip() for c in row]
-        if not any(row):
-            continue
-        if len(row) != len(headers):
-            raise HTTPException(
-                422,
-                f"Строка {line_no}: ожидалось {len(headers)} столбцов, получено {len(row)}",
-            )
-        try:
-            positions = [float(row[joint_to_col[i]]) for i in range(N_JOINTS)]
-            t = float(row[col_time])
-        except ValueError as e:
-            raise HTTPException(422, f"Строка {line_no}: не удалось распарсить число — {e}")
-        if t < 0:
-            raise HTTPException(422, f"Строка {line_no}: t не может быть отрицательным")
-        rows.append((positions, t))
-
-    if not rows:
-        raise HTTPException(422, "CSV не содержит точек траектории")
-
-    if validate_limits:
-        _validate_limits([r[0] for r in rows])
-
-    result = _submit_trajectory(rows)
-    _log(f"[csv] {file.filename} → {len(rows)} точек, t_end={rows[-1][1]:.2f}с")
-    return {"status": "sent", "points": len(rows), "filename": file.filename, **result}
+    content = _normalize_csv_separator(content, separator)
+    # Параметр validate_limits сохранён для совместимости маршрута; хранилище
+    # всегда проверяет пределы суставов, структуру и коллизии перед импортом.
+    result = _import_and_execute(
+        format_name="csv",
+        content=content,
+        source="web:trajectory",
+        filename=file.filename or "",
+    )
+    _log(
+        f"[csv] {file.filename} → траектория {result['trajectory_id']}, "
+        f"точек={result['points']}"
+    )
+    return {"filename": file.filename, **result}
 
 
 def request_motion_stop(

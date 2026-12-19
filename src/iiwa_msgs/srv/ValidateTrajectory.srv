@@ -1,0 +1,27 @@
+# Проверка структуры, лимитов и коллизий траектории в planning_native
+# Проверяемая траектория
+moveit_msgs/RobotTrajectory trajectory
+# Снимок планирующей сцены для проверки коллизий
+moveit_msgs/PlanningScene planning_scene
+# Группа планирования
+string group_name
+---
+bool success
+string code
+string message
+# Обнаружена коллизия на пути
+bool collision
+# Индекс точки траектории с коллизией; 0 — первая точка
+uint32 collision_index
+# Превышения пределов скорости, ускорения и рывка
+float64 max_velocity_excess
+float64 max_acceleration_excess
+float64 max_jerk_excess
+# Список нарушений с русскими причинами
+string[] violations
+# Число точек траектории
+uint32 waypoint_count
+# Ревизия сцены из снимка
+uint32 revision
+# Эпоха мира из снимка
+uint32 epoch

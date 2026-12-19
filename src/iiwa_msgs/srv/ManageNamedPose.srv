@@ -1,0 +1,19 @@
+# Создание, чтение, список, capture, изменение и удаление именованных поз
+# Операция: list | get | create | capture | update | delete
+string operation
+# Имя позиции
+string name
+# Семь положений суставов для create и update [рад]
+float64[7] positions
+# Группа планирования для create, capture и update
+string group
+# Описание для create, capture и update
+string description
+---
+bool success
+string code
+string message
+# Позиция для get, create, capture, update и delete
+iiwa_msgs/NamedPoseRecord pose
+# Список штатных и пользовательских позиций для list
+iiwa_msgs/NamedPoseRecord[] poses

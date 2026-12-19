@@ -1,0 +1,19 @@
+# Исполнение разрешённой версии траектории только через Motion Manager
+# Идентификатор версии траектории
+string trajectory_id
+# Режим: plan_only | plan_and_execute | execute
+string mode
+# Источник запроса для журнала
+string source
+---
+bool success
+string code
+string message
+# Идентификатор задачи Motion Manager
+string task_id
+# Идентификатор сохранённого плана Motion Manager
+string plan_id
+# Состояние Motion Manager после запроса
+string state
+# Версия траектории на момент запроса
+iiwa_msgs/TrajectoryRecord trajectory

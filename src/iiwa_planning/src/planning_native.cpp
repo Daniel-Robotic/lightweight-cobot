@@ -3,6 +3,7 @@
 // с повторной проверкой лимитов и коллизий.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -39,7 +40,9 @@
 #include <iiwa_msgs/srv/get_planner_registry.hpp>
 #include <iiwa_msgs/srv/plan_braking.hpp>
 #include <iiwa_msgs/srv/plan_sequence.hpp>
+#include <iiwa_msgs/srv/retime_trajectory.hpp>
 #include <iiwa_msgs/srv/smooth_trajectory.hpp>
+#include <iiwa_msgs/srv/validate_trajectory.hpp>
 
 namespace
 {
@@ -168,6 +171,12 @@ public:
     smooth_service_ = create_service<iiwa_msgs::srv::SmoothTrajectory>(
         "planning/smooth_ruckig",
         std::bind(&PlanningNative::handleSmooth, this, std::placeholders::_1, std::placeholders::_2));
+    validate_trajectory_service_ = create_service<iiwa_msgs::srv::ValidateTrajectory>(
+        "planning/trajectory_validate",
+        std::bind(&PlanningNative::handleValidateTrajectory, this, std::placeholders::_1, std::placeholders::_2));
+    retime_service_ = create_service<iiwa_msgs::srv::RetimeTrajectory>(
+        "planning/retime_ruckig",
+        std::bind(&PlanningNative::handleRetime, this, std::placeholders::_1, std::placeholders::_2));
     sequence_service_ = create_service<iiwa_msgs::srv::PlanSequence>(
         "planning/plan_pilz_sequence",
         std::bind(&PlanningNative::handleSequence, this, std::placeholders::_1, std::placeholders::_2));
@@ -538,6 +547,378 @@ private:
     response->success = true;
     response->code = "OK";
     response->message = "Траектория сглажена библиотекой Ruckig и повторно проверена";
+  }
+
+  // Проверяет коллизии всех точек и участков траектории по снимку Planning Scene.
+  bool evaluateCollisions(const robot_trajectory::RobotTrajectory& trajectory,
+                          const moveit_msgs::msg::PlanningScene& scene_msg,
+                          std::string& error_code, std::string& error_message,
+                          bool& collision, std::size_t& collision_index)
+  {
+    collision = false;
+    collision_index = 0;
+    planning_scene::PlanningScene scene(robot_model_);
+    try
+    {
+      scene.setPlanningSceneMsg(scene_msg);
+    }
+    catch (const std::exception& exception)
+    {
+      error_code = "INVALID_SCENE";
+      error_message = std::string("Не удалось применить снимок Planning Scene: ") + exception.what();
+      return false;
+    }
+    std::vector<std::size_t> invalid_indices;
+    bool path_valid = true;
+    try
+    {
+      path_valid = scene.isPathValid(trajectory, group_name_, false, &invalid_indices);
+    }
+    catch (const std::exception& exception)
+    {
+      error_code = "COLLISION_CHECK_FAILED";
+      error_message = std::string("Ошибка проверки коллизий траектории: ") + exception.what();
+      return false;
+    }
+    if (!path_valid)
+    {
+      collision = true;
+      collision_index = invalid_indices.empty() ? 0 : invalid_indices.front();
+      return true;
+    }
+    for (std::size_t index = 0; index < trajectory.getWayPointCount(); ++index)
+    {
+      moveit::core::RobotState state_copy(trajectory.getWayPoint(index));
+      state_copy.update();
+      if (scene.isStateColliding(state_copy, group_name_, false))
+      {
+        collision = true;
+        collision_index = index;
+        return true;
+      }
+    }
+    return true;
+  }
+
+  void handleValidateTrajectory(const std::shared_ptr<iiwa_msgs::srv::ValidateTrajectory::Request> request,
+                                std::shared_ptr<iiwa_msgs::srv::ValidateTrajectory::Response> response)
+  {
+    response->success = false;
+    response->code = "INVALID_TRAJECTORY";
+    response->message = "Траектория не прошла проверку";
+    response->collision = false;
+    response->collision_index = 0;
+    response->max_velocity_excess = 0.0;
+    response->max_acceleration_excess = 0.0;
+    response->max_jerk_excess = 0.0;
+    response->violations.clear();
+    response->waypoint_count = 0;
+    if (!group_)
+    {
+      response->code = "INVALID_GROUP";
+      response->message = "Группа планирования '" + group_name_ + "' отсутствует в модели робота";
+      return;
+    }
+    const auto& joint_trajectory = request->trajectory.joint_trajectory;
+    if (joint_trajectory.points.size() < 2)
+    {
+      response->message = "Для проверки нужна траектория минимум из двух точек";
+      return;
+    }
+    if (joint_trajectory.joint_names.empty())
+    {
+      response->message = "В траектории не заданы имена суставов";
+      return;
+    }
+    moveit::core::RobotState reference_state(robot_model_);
+    reference_state.setToDefaultValues();
+    robot_trajectory::RobotTrajectory trajectory(robot_model_, group_name_);
+    try
+    {
+      trajectory.setRobotTrajectoryMsg(reference_state, request->trajectory);
+    }
+    catch (const std::exception& exception)
+    {
+      response->message = std::string("Не удалось разобрать траекторию: ") + exception.what();
+      return;
+    }
+    if (trajectory.getWayPointCount() < 2)
+    {
+      response->message = "После разбора в траектории меньше двух точек";
+      return;
+    }
+    response->waypoint_count = static_cast<uint32_t>(trajectory.getWayPointCount());
+    for (std::size_t index = 1; index < trajectory.getWayPointCount(); ++index)
+    {
+      if (trajectory.getWayPointDurationFromPrevious(index) <= 0.0)
+      {
+        response->code = "INVALID_STRUCTURE";
+        response->message = "Точки траектории должны иметь строго возрастающее время";
+        return;
+      }
+    }
+    LimitValidation limits = validateLimits(trajectory, 1.0, 1.0);
+    response->max_velocity_excess = limits.max_velocity_excess;
+    response->max_acceleration_excess = limits.max_acceleration_excess;
+    response->max_jerk_excess = limits.max_jerk_excess;
+    response->violations = limits.violations;
+    if (!limits.violations.empty())
+    {
+      response->code = "LIMIT_VIOLATION";
+      response->message = "Траектория нарушает лимиты: " + limits.violations.front();
+      return;
+    }
+    bool collision = false;
+    std::size_t collision_index = 0;
+    std::string error_code;
+    std::string error_message;
+    if (!evaluateCollisions(trajectory, request->planning_scene, error_code, error_message,
+                            collision, collision_index))
+    {
+      response->code = error_code;
+      response->message = error_message;
+      return;
+    }
+    if (collision)
+    {
+      response->collision = true;
+      response->collision_index = static_cast<uint32_t>(collision_index);
+      response->code = "COLLISION";
+      response->message = "Траектория пересекает препятствие или сталкивается в точке " +
+                          std::to_string(collision_index);
+      return;
+    }
+    response->success = true;
+    response->code = "OK";
+    response->message = "Траектория проверена по структуре, лимитам и коллизиям";
+  }
+
+  void handleRetime(const std::shared_ptr<iiwa_msgs::srv::RetimeTrajectory::Request> request,
+                    std::shared_ptr<iiwa_msgs::srv::RetimeTrajectory::Response> response)
+  {
+    using Vec7 = std::array<double, 7>;
+    response->success = false;
+    response->code = "RUCKIG_FAILED";
+    response->message = "Временная параметризация Ruckig не выполнена";
+    response->duration = 0.0;
+    response->waypoint_count = 0;
+    response->max_velocity_excess = 0.0;
+    response->max_acceleration_excess = 0.0;
+    response->max_jerk_excess = 0.0;
+    response->violations.clear();
+    if (!group_)
+    {
+      response->code = "INVALID_GROUP";
+      response->message = "Группа планирования '" + group_name_ + "' отсутствует в модели робота";
+      return;
+    }
+    const std::vector<std::string>& variables = group_->getVariableNames();
+    if (variables.size() != 7)
+    {
+      response->code = "INVALID_GROUP";
+      response->message = "Для временной параметризации Ruckig требуется группа из семи суставов";
+      return;
+    }
+    const double vel_scale = request->velocity_scaling_factor;
+    const double acc_scale = request->acceleration_scaling_factor;
+    if (!std::isfinite(vel_scale) || !std::isfinite(acc_scale) || vel_scale <= 0.0 || vel_scale > 1.0 ||
+        acc_scale <= 0.0 || acc_scale > 1.0)
+    {
+      response->code = "INVALID_SCALING";
+      response->message = "Масштабы скорости и ускорения Ruckig должны быть в диапазоне (0, 1]";
+      return;
+    }
+    const auto& trajectory_msg = request->trajectory;
+    if (trajectory_msg.joint_trajectory.points.size() < 2)
+    {
+      response->code = "INVALID_TRAJECTORY";
+      response->message = "Для временной параметризации нужна траектория минимум из двух точек";
+      return;
+    }
+    if (trajectory_msg.joint_trajectory.joint_names.empty())
+    {
+      response->code = "INVALID_TRAJECTORY";
+      response->message = "В траектории не заданы имена суставов";
+      return;
+    }
+    moveit::core::RobotState reference_state(robot_model_);
+    reference_state.setToDefaultValues();
+    robot_trajectory::RobotTrajectory input(robot_model_, group_name_);
+    try
+    {
+      input.setRobotTrajectoryMsg(reference_state, trajectory_msg);
+    }
+    catch (const std::exception& exception)
+    {
+      response->code = "INVALID_TRAJECTORY";
+      response->message = std::string("Не удалось разобрать траекторию для Ruckig: ") + exception.what();
+      return;
+    }
+    if (input.getWayPointCount() < 2)
+    {
+      response->code = "INVALID_TRAJECTORY";
+      response->message = "После разбора в траектории меньше двух точек";
+      return;
+    }
+
+    robot_trajectory::RobotTrajectory output(robot_model_, group_name_);
+    moveit::core::RobotState first_state(input.getWayPoint(0));
+    output.addSuffixWayPoint(first_state, 0.0);
+    for (std::size_t segment = 1; segment < input.getWayPointCount(); ++segment)
+    {
+      Vec7 p0{};
+      Vec7 p1{};
+      Vec7 max_velocity{};
+      Vec7 max_acceleration{};
+      Vec7 max_jerk{};
+      const moveit::core::RobotState& state_prev = input.getWayPoint(segment - 1);
+      const moveit::core::RobotState& state_next = input.getWayPoint(segment);
+      double max_delta = 0.0;
+      for (std::size_t joint = 0; joint < 7; ++joint)
+      {
+        const std::string& variable = variables[joint];
+        p0[joint] = state_prev.getVariablePosition(variable);
+        p1[joint] = state_next.getVariablePosition(variable);
+        max_delta = std::max(max_delta, std::abs(p1[joint] - p0[joint]));
+        const moveit::core::VariableBounds& bounds = robot_model_->getVariableBounds(variable);
+        max_velocity[joint] = bounds.velocity_bounded_
+            ? std::max(std::abs(bounds.min_velocity_), std::abs(bounds.max_velocity_)) * vel_scale
+            : 1.0;
+        max_acceleration[joint] = bounds.acceleration_bounded_
+            ? std::max(std::abs(bounds.min_acceleration_), std::abs(bounds.max_acceleration_)) * acc_scale
+            : 1.0;
+        max_jerk[joint] = bounds.jerk_bounded_
+            ? std::max(std::abs(bounds.min_jerk_), std::abs(bounds.max_jerk_))
+            : 100.0;
+        if (!std::isfinite(p0[joint]) || !std::isfinite(p1[joint]) ||
+            max_velocity[joint] <= 0.0 || max_acceleration[joint] <= 0.0 || max_jerk[joint] <= 0.0)
+        {
+          response->code = "INVALID_LIMITS";
+          response->message = "Недопустимые пределы или нечисловое положение сустава " + variable;
+          return;
+        }
+      }
+      if (max_delta < 1e-9)
+      {
+        double dt_original = input.getWayPointDurationFromPrevious(segment);
+        if (!std::isfinite(dt_original) || dt_original <= 1e-6)
+        {
+          dt_original = 0.01;
+        }
+        moveit::core::RobotState stationary(state_next);
+        output.addSuffixWayPoint(stationary, dt_original);
+        continue;
+      }
+      ruckig::InputParameter<7> ruckig_input;
+      ruckig_input.control_interface = ruckig::ControlInterface::Position;
+      ruckig_input.synchronization = ruckig::Synchronization::Time;
+      ruckig_input.duration_discretization = ruckig::DurationDiscretization::Continuous;
+      for (std::size_t joint = 0; joint < 7; ++joint)
+      {
+        ruckig_input.current_position[joint] = p0[joint];
+        ruckig_input.current_velocity[joint] = 0.0;
+        ruckig_input.current_acceleration[joint] = 0.0;
+        ruckig_input.target_position[joint] = p1[joint];
+        ruckig_input.target_velocity[joint] = 0.0;
+        ruckig_input.target_acceleration[joint] = 0.0;
+        ruckig_input.max_velocity[joint] = max_velocity[joint];
+        ruckig_input.max_acceleration[joint] = max_acceleration[joint];
+        ruckig_input.max_jerk[joint] = max_jerk[joint];
+      }
+      ruckig::Ruckig<7> solver;
+      ruckig::Trajectory<7> segment_trajectory;
+      const auto result = solver.calculate(ruckig_input, segment_trajectory);
+      if (result != ruckig::Result::Working)
+      {
+        response->code = "RUCKIG_FAILED";
+        response->message = "Ruckig не смог перепараметризовать участок " +
+                            std::to_string(segment) + ": код " +
+                            std::to_string(static_cast<int>(result));
+        return;
+      }
+      const double duration = segment_trajectory.get_duration();
+      if (!std::isfinite(duration) || duration <= 0.0)
+      {
+        response->code = "RUCKIG_FAILED";
+        response->message = "Ruckig вернул нечисловую или нулевую длительность участка";
+        return;
+      }
+      double sample_period = std::max(0.01, duration / 200.0);
+      std::size_t samples = std::max<std::size_t>(
+          1, static_cast<std::size_t>(std::ceil(duration / sample_period)));
+      sample_period = duration / static_cast<double>(samples);
+      double previous_local_time = 0.0;
+      for (std::size_t sample = 1; sample <= samples; ++sample)
+      {
+        const double time = (sample == samples) ? duration : static_cast<double>(sample) * sample_period;
+        Vec7 position{};
+        Vec7 velocity{};
+        Vec7 acceleration{};
+        segment_trajectory.at_time(time, position, velocity, acceleration);
+        if (sample == samples)
+        {
+          position = p1;
+          velocity.fill(0.0);
+          acceleration.fill(0.0);
+        }
+        moveit::core::RobotState state(input.getWayPoint(segment - 1));
+        for (std::size_t joint = 0; joint < 7; ++joint)
+        {
+          const std::string& variable = variables[joint];
+          state.setVariablePosition(variable, position[joint]);
+          state.setVariableVelocity(variable, velocity[joint]);
+          state.setVariableAcceleration(variable, acceleration[joint]);
+        }
+        state.update();
+        const double dt = time - previous_local_time;
+        previous_local_time = time;
+        if (!std::isfinite(dt) || dt <= 1e-9)
+        {
+          continue;
+        }
+        output.addSuffixWayPoint(state, dt);
+      }
+    }
+    LimitValidation limits = validateLimits(output, vel_scale, acc_scale);
+    response->max_velocity_excess = limits.max_velocity_excess;
+    response->max_acceleration_excess = limits.max_acceleration_excess;
+    response->max_jerk_excess = limits.max_jerk_excess;
+    response->violations = limits.violations;
+    if (!limits.violations.empty())
+    {
+      response->code = "LIMIT_VIOLATION";
+      response->message = "После временной параметризации Ruckig нарушены лимиты: " +
+                          limits.violations.front();
+      return;
+    }
+    bool collision = false;
+    std::size_t collision_index = 0;
+    std::string error_code;
+    std::string error_message;
+    if (!evaluateCollisions(output, request->planning_scene, error_code, error_message,
+                            collision, collision_index))
+    {
+      response->code = error_code;
+      response->message = error_message;
+      return;
+    }
+    if (collision)
+    {
+      response->code = "COLLISION_AFTER_RETIME";
+      response->message = "После временной параметризации Ruckig траектория пересекает препятствие в точке " +
+                          std::to_string(collision_index);
+      return;
+    }
+    output.getRobotTrajectoryMsg(response->trajectory);
+    if (response->trajectory.joint_trajectory.joint_names.empty())
+    {
+      response->trajectory.joint_trajectory.joint_names = variables;
+    }
+    response->duration = output.getDuration();
+    response->waypoint_count = static_cast<uint32_t>(output.getWayPointCount());
+    response->success = true;
+    response->code = "OK";
+    response->message = "Траектория перепараметризована библиотекой Ruckig и повторно проверена";
   }
 
   LimitValidation validateLimits(const robot_trajectory::RobotTrajectory& trajectory,
@@ -1022,6 +1403,8 @@ private:
   rclcpp::Publisher<iiwa_msgs::msg::PlannerRegistry>::SharedPtr registry_publisher_;
   rclcpp::Service<iiwa_msgs::srv::GetPlannerRegistry>::SharedPtr registry_service_;
   rclcpp::Service<iiwa_msgs::srv::SmoothTrajectory>::SharedPtr smooth_service_;
+  rclcpp::Service<iiwa_msgs::srv::ValidateTrajectory>::SharedPtr validate_trajectory_service_;
+  rclcpp::Service<iiwa_msgs::srv::RetimeTrajectory>::SharedPtr retime_service_;
   rclcpp::Service<iiwa_msgs::srv::PlanSequence>::SharedPtr sequence_service_;
   rclcpp::Service<iiwa_msgs::srv::PlanBraking>::SharedPtr braking_service_;
   iiwa_msgs::msg::PlannerRegistry registry_;

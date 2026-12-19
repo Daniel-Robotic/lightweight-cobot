@@ -1,0 +1,11 @@
+# Выдача разрешения на исполнение конкретной версии траектории
+# Идентификатор версии траектории
+string trajectory_id
+# Источник запроса для журнала
+string source
+---
+bool success
+string code
+string message
+# Версия траектории с обновлённым признаком разрешения
+iiwa_msgs/TrajectoryRecord trajectory

@@ -98,6 +98,7 @@ def make_motion_nodes(settings, moveit_configs, robot_description: str, use_sim_
             "default_frame": settings.planning.default_frame,
             "planning_frame": "world",
             "joint_limits_path": settings.controller.moveit.joint_limits,
+            "kinematics_path": settings.controller.moveit.kinematics,
             "controlled_stop_profile_path": settings.controller.moveit.controlled_stop,
             "stop_trace_dir": str(Path(tempfile.gettempdir()) / "iiwa_motion_traces"),
             "tools_path": str(tools_path),
