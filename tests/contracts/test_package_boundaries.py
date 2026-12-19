@@ -145,7 +145,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
         "source /opt/ros/jazzy/setup.bash\n"
         f"colcon --log-base '{log}' build "
         "--packages-select iiwa_msgs iiwa_config iiwa_description iiwa_utils "
-        "iiwa_planning iiwa_web iiwa_simulation iiwa_bringup "
+        "iiwa_planning iiwa_web iiwa_simulation iiwa_bringup iiwa_visualization "
         f"--build-base '{build}' --install-base '{install}' "
         "--mixin release --event-handlers console_direct-"
     )
@@ -298,6 +298,7 @@ from iiwa_msgs.srv import MoveToNamedPose, MoveToPose as MoveToPoseSrv
 
 packages = [
     "iiwa_bringup",
+    "iiwa_visualization",
     "iiwa_config",
     "iiwa_description",
     "iiwa_msgs",

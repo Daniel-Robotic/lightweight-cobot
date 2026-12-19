@@ -58,6 +58,7 @@ PACKAGES = [
     "iiwa_web",
     "iiwa_simulation",
     "iiwa_bringup",
+    "iiwa_visualization",
 ]
 
 

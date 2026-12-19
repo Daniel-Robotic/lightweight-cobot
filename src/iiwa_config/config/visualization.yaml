@@ -1,0 +1,52 @@
+# Конфигурация интерактивной сцены в браузере (iiwa_visualization, этап 13).
+# Клиент использует Gzweb SceneManager и WebSocket gz-launch. Мост к gz-launch
+# работает только на чтение сцены (protos, topics-types, worlds, scene, sub,
+# asset); управление миром и объектами идёт через /api/v1 этапа 12.
+server:
+  host: "0.0.0.0"
+  port: 8008
+
+api:
+  host: "127.0.0.1"
+  port: 8007
+
+gzweb:
+  # Порт плагина websocket_server из gz-launch; 0 — выбрать свободный.
+  gz_launch_port: 0
+  # Каталог установленного gz_launch_vendor; пусто — стандартный поиск.
+  gz_launch_root: ""
+  # Режим только чтения сцены: управляющие операции и сервисы запрещены.
+  read_only: true
+  allowed_operations:
+    - protos
+    - topics-types
+    - worlds
+    - scene
+    - sub
+    - unsub
+    - throttle
+    - asset
+  # Разрешённые топики чтения сцены (шаблоны fnmatch).
+  allowed_topics:
+    - "/world/*/scene/info"
+    - "/world/*/dynamic_pose/info"
+    - "/world/*/pose/info"
+  # Локальные корни ресурсов; наружу за пределы этих каталогов мост не выходит.
+  asset_roots:
+    - "pkg://iiwa_description"
+    - "pkg://iiwa_config"
+
+ui:
+  # Команд движения манипулятора из интерфейса нет.
+  motion_commands: false
+  # Период опроса состояния симуляции и камер, мс.
+  status_poll_ms: 700
+  # Период обновления списка траекторий для предпросмотра, мс.
+  trajectory_poll_ms: 2500
+  # Частота подключения к /api/v1/ws/cameras/{id}/{stream}, мс.
+  camera_reconnect_ms: 800
+
+gzweb_library:
+  name: "gzweb"
+  version: "3.0.2"
+  gz_launch_version: "7.1.2"
