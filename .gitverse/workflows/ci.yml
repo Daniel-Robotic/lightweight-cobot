@@ -170,6 +170,9 @@ jobs:
           name: gitverse-colcon-install
           path: install
 
+      - name: Восстановить права на исполняемые файлы workspace
+        run: find install -type f -path '*/lib/iiwa_*/*' -exec chmod +x {} +
+
       - name: Подготовить ROS 2 Jazzy и зависимости
         run: bash scripts/ci/setup_ros.sh
 

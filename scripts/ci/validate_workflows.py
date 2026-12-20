@@ -198,6 +198,59 @@ def _validate_checks_use_system_python(path: Path, workflow: Dict[str, Any]) -> 
             )
 
 
+def _validate_checks_restore_executables(path: Path, workflow: Dict[str, Any]) -> None:
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        return
+    checks = jobs.get("checks")
+    if not isinstance(checks, dict):
+        raise ValidationError(f"В {path} нет задания checks.")
+    steps = [
+        step for step in (checks.get("steps") or []) if isinstance(step, dict)
+    ]
+    download_index = None
+    for index, step in enumerate(steps):
+        uses = str(step.get("uses", ""))
+        config = step.get("with") if isinstance(step.get("with"), dict) else {}
+        if (
+            uses.startswith("actions/download-artifact@")
+            and str(config.get("path", "")) == "install"
+        ):
+            download_index = index
+    if download_index is None:
+        raise ValidationError(
+            f"В {path} задание checks не скачивает собранный workspace в install."
+        )
+    check_index = next(
+        (
+            index
+            for index, step in enumerate(steps)
+            if "scripts/ci/check.py" in str(step.get("run", ""))
+        ),
+        None,
+    )
+    restore_index = None
+    for index, step in enumerate(steps[download_index + 1 :], start=download_index + 1):
+        if check_index is not None and index >= check_index:
+            break
+        run = str(step.get("run", ""))
+        if (
+            "find" in run
+            and "install" in run
+            and "chmod" in run
+            and re.search(r"chmod\s+(?:[augo]*\+[a-zA-Z]*x)", run)
+            and "lib" in run
+        ):
+            restore_index = index
+            break
+    if restore_index is None:
+        raise ValidationError(
+            f"В {path} задание checks не восстанавливает executable-биты "
+            "скачанного workspace перед проверками "
+            "(download-artifact@v4 теряет права на файлы в install)."
+        )
+
+
 def _job_has_checkout(job: Dict[str, Any]) -> bool:
     for step in job.get("steps") or []:
         if not isinstance(step, dict):
@@ -259,6 +312,7 @@ def _validate_github_release(path: Path, workflow: Dict[str, Any]) -> None:
     _validate_common_jobs(path, workflow)
     _intentional_failure_installs_pytest(path, workflow)
     _validate_checks_use_system_python(path, workflow)
+    _validate_checks_restore_executables(path, workflow)
     text = path.read_text(encoding="utf-8")
     if "docker" not in text.lower():
         raise ValidationError(f"Workflow {path} не использует Docker.")
@@ -342,6 +396,7 @@ def _validate_gitverse(path: Path, workflow: Dict[str, Any]) -> None:
     _validate_common_jobs(path, workflow)
     _intentional_failure_installs_pytest(path, workflow)
     _validate_checks_use_system_python(path, workflow)
+    _validate_checks_restore_executables(path, workflow)
     if _secret_refs(workflow):
         raise ValidationError(f"Workflow GitVerse {path} не должен обращаться к секретам.")
     joined = "\n".join(_strings(workflow))

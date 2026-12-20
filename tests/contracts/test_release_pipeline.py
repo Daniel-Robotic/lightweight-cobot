@@ -952,6 +952,75 @@ def test_setup_ros_installs_project_dependencies_via_rosdep() -> None:
     ), "rosdep update должен выполняться вне ветки установки ROS"
 
 
+def test_setup_ros_creates_release_mixin_idempotently() -> None:
+    """setup_ros.sh создаёт release.mixin для colcon build --mixin release."""
+    assert SETUP_ROS_SCRIPT.is_file(), f"Нет скрипта подготовки ROS: {SETUP_ROS_SCRIPT}"
+    text = SETUP_ROS_SCRIPT.read_text(encoding="utf-8")
+    assert ".colcon/mixin/default" in text, (
+        "setup_ros.sh должен использовать каталог миксинов colcon по умолчанию"
+    )
+    assert re.search(r"if \[\[\s*!\s*-f\s+[^\]]*release\.mixin\"?\s*\]\]", text), (
+        "Создание release.mixin должно быть идемпотентным (проверка наличия файла)"
+    )
+    assert re.search(r"mkdir\s+-p\s+\"?\$\{?MIXIN_DIR\}?\"?", text), (
+        "setup_ros.sh не создаёт каталог миксинов colcon"
+    )
+    assert "-DCMAKE_BUILD_TYPE=Release" in text, (
+        "release.mixin должен задавать CMAKE_BUILD_TYPE=Release"
+    )
+    assert "release.mixin" in text, "setup_ros.sh не создаёт release.mixin"
+
+
+def test_workflow_checks_restore_executable_bits_after_download() -> None:
+    """После download-artifact в checks восстанавливаются права на запуск."""
+    for path in (GITHUB_WORKFLOW, GITVERSE_WORKFLOW):
+        workflow = _load_workflow(path)
+        jobs = workflow.get("jobs")
+        assert isinstance(jobs, dict), f"Нет заданий в {path}"
+        checks = jobs.get("checks")
+        assert isinstance(checks, dict), f"Нет задания checks в {path}"
+        steps = checks.get("steps")
+        assert isinstance(steps, list), f"Нет шагов checks в {path}"
+        download_indexes = [
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith(
+                "actions/download-artifact@"
+            )
+            and str((step.get("with") or {}).get("path", "")) == "install"
+        ]
+        assert download_indexes, (
+            f"Job checks в {path} не скачивает собранный workspace в install"
+        )
+        check_index = next(
+            (
+                index
+                for index, step in enumerate(steps)
+                if isinstance(step, dict)
+                and "scripts/ci/check.py" in str(step.get("run", ""))
+            ),
+            None,
+        )
+        assert check_index is not None, f"Job checks в {path} не запускает check.py"
+        restore_found = False
+        for step in steps[download_indexes[-1] + 1 : check_index]:
+            if not isinstance(step, dict):
+                continue
+            run = str(step.get("run", ""))
+            if (
+                re.search(r"\bfind\s+install\b", run)
+                and re.search(r"chmod\s+(?:[augo]*\+[a-zA-Z]*x)", run)
+                and "lib/iiwa_" in run
+            ):
+                restore_found = True
+                break
+        assert restore_found, (
+            f"Job checks в {path} не восстанавливает executable-биты "
+            "скачанного workspace после download-artifact"
+        )
+
+
 def test_setup_ros_installs_check_python_dependencies_globally() -> None:
     """Проверочные pip-зависимости ставятся в системный Python от root."""
     assert SETUP_ROS_SCRIPT.is_file(), f"Нет скрипта подготовки ROS: {SETUP_ROS_SCRIPT}"

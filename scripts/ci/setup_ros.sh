@@ -35,6 +35,17 @@ if [[ ! -f /opt/ros/jazzy/setup.bash ]]; then
     exit 1
 fi
 
+# Миксин release нужен тестам, которые собирают временные префиксы через
+# colcon build --mixin release в отдельных jobs проверок и при локальном запуске.
+MIXIN_DIR="${HOME}/.colcon/mixin/default"
+if [[ ! -f "${MIXIN_DIR}/release.mixin" ]]; then
+    mkdir -p "$MIXIN_DIR"
+    printf '%s\n' \
+        '{"build": {"release": {"cmake-args": ["-DCMAKE_BUILD_TYPE=Release"]}}}' \
+        > "${MIXIN_DIR}/release.mixin"
+    echo "Создан локальный миксин release: ${MIXIN_DIR}/release.mixin"
+fi
+
 # Локальный rosdep.yaml и база rosdep нужны и при первичной установке,
 # и при повторном запуске на runner с уже готовым ROS.
 $SUDO install -d /etc/ros/rosdep/sources.list.d

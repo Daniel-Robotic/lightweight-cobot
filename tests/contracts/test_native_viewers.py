@@ -29,6 +29,41 @@ def test_native_only():
     assert "gz-launch-vendor" not in dockerfile
 
 
+def _collect_route_paths(routes, prefix: str = "", seen=None) -> set[str]:
+    """Рекурсивно собирает пути маршрутов, включая вложенные роутеры FastAPI."""
+    if seen is None:
+        seen = set()
+    paths: set[str] = set()
+    for route in routes or ():
+        if id(route) in seen:
+            continue
+        seen.add(id(route))
+        raw_path = getattr(route, "path", "")
+        path = str(raw_path) if raw_path else ""
+        if path:
+            if prefix and not (
+                path == prefix or path.startswith(prefix.rstrip("/") + "/")
+            ):
+                full_path = f"{prefix.rstrip('/')}/{path.lstrip('/')}"
+            else:
+                full_path = path
+            paths.add(full_path)
+        else:
+            full_path = prefix
+        for attribute in ("routes", "original_router", "router", "app"):
+            nested = getattr(route, attribute, None)
+            if nested is None:
+                continue
+            child_routes = (
+                nested
+                if isinstance(nested, (list, tuple))
+                else getattr(nested, "routes", None)
+            )
+            if isinstance(child_routes, (list, tuple)):
+                paths |= _collect_route_paths(child_routes, full_path, seen)
+    return paths
+
+
 def test_api_contracts_preserved_without_scene():
     """Удаление сцены не меняет маршруты REST и WebSocket /api/v1."""
     from iiwa_web.main import create_app
@@ -57,7 +92,7 @@ def test_api_contracts_preserved_without_scene():
     missing = expected - paths
     assert not missing, f"Пропали маршруты API: {sorted(missing)}"
     assert not any("visualization" in path or "gzweb" in path for path in paths)
-    route_paths = {getattr(route, "path", "") for route in app.routes}
+    route_paths = _collect_route_paths(app.routes)
     assert {
         "/api/v1/ws/telemetry",
         "/api/v1/ws/cameras/{camera_id}/{stream}",
