@@ -15,9 +15,8 @@
                 <geometry>
                     <mesh filename="${mesh_vision}"/>
                 </geometry>
-                <material name="iiwa_material">
-                    <color rgba="${color_r} ${color_g} ${color_b} ${color_a}"/>
-                </material>
+                <!-- Материал не задаётся: Gazebo и RViz используют встроенные
+                     материалы COLLADA-мешей звеньев (серые тона и оранжевые акценты). -->
             </visual>
 
             <collision>

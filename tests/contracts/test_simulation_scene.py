@@ -1489,7 +1489,9 @@ def test_attach_and_detach_single_presence(
 STATIC_SCENE_PROBE = PROBE_PRELUDE + r"""
 try:
     from iiwa_msgs.srv import GetScene, GetSimulationStatus
+    from moveit_msgs.msg import PlanningScene as MonitoredPlanningScene
     from moveit_msgs.srv import GetPlanningScene
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 except Exception as exc:
     print(json.dumps({"error": f"Отсутствует контрактный тип: {exc}"}, ensure_ascii=False))
     raise SystemExit(0)
@@ -1553,6 +1555,50 @@ try:
         "table_pose": round_vec(object_pose(table_objs[0])) if table_objs else None,
     }
     data["gazebo_table"] = read_gazebo_pose("workspace", "collaborative_robot_table")
+
+    # Поздний подписчик /monitored_planning_scene (как RViz MotionPlanning)
+    # должен получить полный снимок со статикой, а не только пустые diff.
+    monitored = {
+        "total": 0,
+        "diff_only": 0,
+        "full": [],
+    }
+
+    def on_monitored(msg):
+        monitored["total"] += 1
+        ids = [obj.id for obj in msg.world.collision_objects]
+        if bool(msg.is_diff):
+            if not ids:
+                monitored["diff_only"] += 1
+            return
+        monitored["full"].append({
+            "ids": ids,
+            "primitives": {
+                obj.id: len(obj.primitives) for obj in msg.world.collision_objects
+            },
+            "robot_duplicates": sorted(set(ids) & ROBOT_LINK_IDS),
+            "attached": [
+                item.object.id for item in msg.robot_state.attached_collision_objects
+            ],
+        })
+
+    qos_monitored = QoSProfile(
+        depth=10,
+        reliability=ReliabilityPolicy.RELIABLE,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+    node.create_subscription(
+        MonitoredPlanningScene, "/monitored_planning_scene", on_monitored, qos_monitored
+    )
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=0.05)
+        if any(
+            "collaborative_robot_table" in item["ids"] and "d455_top" in item["ids"]
+            for item in monitored["full"]
+        ):
+            break
+    data["monitored"] = monitored
 finally:
     node.destroy_node()
     rclpy.shutdown()
@@ -1565,7 +1611,7 @@ def test_static_table_in_planning_scene_once_without_robot_duplicates(
     installed_workspace: InstalledWorkspace,
     simulation_session: LaunchSession,
 ) -> None:
-    """Статический стол входит в Planning Scene один раз; звенья робота не дублируются."""
+    """Статический стол один раз в Planning Scene; поздний RViz получает полный /monitored_planning_scene."""
     data = _run_ros_python(installed_workspace, simulation_session.env, STATIC_SCENE_PROBE, timeout=60)
     assert data.get("error") is None, data.get("error")
     get_scene = data["get_scene"]
@@ -1597,6 +1643,24 @@ def test_static_table_in_planning_scene_once_without_robot_duplicates(
     assert len({obj_id for obj_id in planning["world_ids"]}) == len(planning["world_ids"]), (
         f"В Planning Scene есть дубли id: {planning['world_ids']}"
     )
+
+    monitored = data["monitored"]
+    full_with_static = [
+        item for item in monitored["full"]
+        if "collaborative_robot_table" in item["ids"] and "d455_top" in item["ids"]
+    ]
+    assert full_with_static, (
+        "Поздний подписчик /monitored_planning_scene не получил полный PlanningScene "
+        f"со столом и d455_top; всего сообщений={monitored['total']}, "
+        f"пустых diff={monitored['diff_only']}, full={monitored['full']}"
+    )
+    latest = full_with_static[-1]
+    assert latest["ids"].count("collaborative_robot_table") == 1, latest
+    assert latest["ids"].count("d455_top") == 1, latest
+    assert not latest["robot_duplicates"], latest
+    assert latest["attached"] == [], latest
+    assert latest["primitives"].get("collaborative_robot_table") == 2, latest
+    assert latest["primitives"].get("d455_top") == 1, latest
 
 
 # ---------------------------------------------------------------------------

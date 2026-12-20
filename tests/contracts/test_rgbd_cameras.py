@@ -605,6 +605,18 @@ def make_image_cb(cid, kind):
                 "std": float(arr.std()) if arr.size else 0.0,
                 "sha1": __import__("hashlib").sha1(raw).hexdigest(),
             }
+            if cid == TOP_ID and arr.size == int(msg.height) * int(msg.width) * 3:
+                pixels = arr.reshape(int(msg.height), int(msg.width), 3)
+                if str(msg.encoding) == "bgr8":
+                    pixels = pixels[:, :, ::-1]
+                r = pixels[:, :, 0].astype(np.int32)
+                g = pixels[:, :, 1].astype(np.int32)
+                b = pixels[:, :, 2].astype(np.int32)
+                # Оранжевые акценты звеньев приходят из материалов COLLADA;
+                # единый бежевый URDF-материал их бы затирал.
+                stats["orange_pixels"] = int(
+                    ((r > 100) & ((r - b) > 40) & ((r - g) > 15)).sum()
+                )
         else:
             arr = np.frombuffer(raw, dtype="<f4") if len(raw) % 4 == 0 else np.array([], dtype="<f4")
             finite = arr[np.isfinite(arr)]
@@ -852,7 +864,7 @@ print(json.dumps(result, ensure_ascii=False))
 
 METRIC_PROBE = COMMON_PROBE_HEADER + r"""
 PREFIX = "/cameras/d455_top"
-TARGET_POINT = [0.35, -0.08, 1.49]
+TARGET_POINT = [-0.15, -0.08, 1.49]
 
 rclpy.init()
 node = ProbeNode()
@@ -1301,7 +1313,7 @@ def _make_metric_world(tmp_path: Path) -> Path:
          расстояние до камеры (z=2.49 м) ровно 1 м. -->
     <model name="metric_target">
       <static>true</static>
-      <pose>0.25 0.0 1.48 0 0 0</pose>
+      <pose>-0.25 0.0 1.48 0 0 0</pose>
       <link name="link">
         <visual name="target_face">
           <pose>0 0 0 0 0 0</pose>
@@ -1311,7 +1323,7 @@ def _make_metric_world(tmp_path: Path) -> Path:
             <diffuse>0.75 0.75 0.75 1</diffuse>
           </material>
         </visual>
-        <!-- Метка в известной точке мира (0.35, -0.08, 1.49). -->
+        <!-- Метка в известной точке мира (-0.15, -0.08, 1.49). -->
         <visual name="marker">
           <pose>0.10 -0.08 0.011 0 0 0</pose>
           <geometry><box><size>0.05 0.05 0.002</size></box></geometry>
@@ -1519,7 +1531,7 @@ print(json.dumps({
         assert profile["depth_min"] > 0 and profile["depth_max"] > profile["depth_min"], profile
         assert profile["rgb_noise_stddev"] == 0.0 and profile["depth_noise_stddev"] == 0.0, profile
     assert top["mount_kind"] == "world"
-    assert top["mount_position"] == [0.25, 0.0, 2.49], top
+    assert top["mount_position"] == [-0.25, 0.0, 2.49], top
     assert [round(v, 6) for v in top["mount_orientation"]] == [
         0.707107, -0.707107, 0.0, 0.0
     ], top
@@ -1527,7 +1539,7 @@ print(json.dumps({
     runtime_world = data["runtime_world"]
     assert runtime_world["has_sensor"] is True, runtime_world
     assert runtime_world["has_sensor_plugin"] is True, runtime_world
-    expected_model_pose = [0.25, 0.0, 2.49, math.pi, 0.0, -math.pi / 2.0]
+    expected_model_pose = [-0.25, 0.0, 2.49, math.pi, 0.0, -math.pi / 2.0]
     for actual, expected in zip(runtime_world["pose"], expected_model_pose):
         assert abs(actual - expected) <= 1e-9, (
             f"prepare_runtime_world задал неверную позу d455_top: {runtime_world['pose']}"
@@ -1656,14 +1668,20 @@ def test_two_views_real_gazebo_headless(
     top_f = data["top_final_pose"][0]
     top_shift = sum((top_f[i] - top_i[i]) ** 2 for i in range(3)) ** 0.5
     assert top_shift < 1e-4, f"Верхняя камера сдвинулась: {top_i} -> {top_f}"
-    for actual, expected in ((top_i, [0.25, 0.0, 2.49]), (top_f, [0.25, 0.0, 2.49])):
+    for actual, expected in ((top_i, [-0.25, 0.0, 2.49]), (top_f, [-0.25, 0.0, 2.49])):
         for a, e in zip(actual, expected):
-            assert abs(a - e) < 1e-4, f"Поза верхней камеры не (0.25,0,2.49): {actual}"
+            assert abs(a - e) < 1e-4, f"Поза верхней камеры не (-0.25,0,2.49): {actual}"
     # Оптическая ось верхней камеры +Z направлена вниз (world -Z).
     # Верхняя камера видит стол: глубина конечна и близка к расстоянию до столешницы.
     top_depth = data["top_initial_depth"]
     assert 0.8 < top_depth["median"] < 3.0, f"Верхняя камера не видит стол: {top_depth}"
     assert top_depth["finite_count"] > 10000, top_depth
+    # В верхнем RGB видны оранжевые акценты звеньев из COLLADA (не один бежевый URDF-цвет).
+    top_rgb = data["top_initial_rgb"]
+    assert top_rgb["orange_pixels"] >= 100, (
+        "В RGB верхней камеры не видны оранжевые акценты материалов COLLADA "
+        f"(URDF перекрывает цвета DAE?): {top_rgb}"
+    )
 
 
 def test_metric_target_projection_and_nan_headless(

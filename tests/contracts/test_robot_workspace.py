@@ -1821,12 +1821,12 @@ def _assert_top_d455(workspace_path: Path, installed_share: Path) -> None:
     assert link is not None, "У модели d455_top отсутствует link"
     optical = _matmul(model_pose, _local_pose(link))
     expected = _transform_from_xyz_rpy(
-        (0.25, 0.0, 2.49),
+        (-0.25, 0.0, 2.49),
         (math.pi, 0.0, -math.pi / 2.0),
     )
     pos_error = math.sqrt(sum((optical[i][3] - expected[i][3]) ** 2 for i in range(3)))
     assert pos_error <= TOL_POS, (
-        f"Верхняя D455 смещена от (0.25, 0, 2.49) м на {pos_error * 1000:.3f} мм"
+        f"Верхняя D455 смещена от (-0.25, 0, 2.49) м на {pos_error * 1000:.3f} мм"
     )
     _pose_close(optical, expected, name="оптический кадр верхней D455 (Rz(-90°)·Rx(180°))")
     # Оптическая ось ROS — +Z кадра; она должна смотреть строго вниз (world −Z).
@@ -2057,11 +2057,47 @@ def test_workspace_world_contract(
     )
 
 
+def _assert_robot_visuals_keep_collada_materials(current_xml: str) -> None:
+    """Проверяет, что URDF не перекрывает встроенные материалы COLLADA звеньев."""
+    root = ET.fromstring(current_xml)
+    robot_visuals = 0
+    for link in root.findall("link"):
+        for visual in link.findall("visual"):
+            mesh = visual.find("geometry/mesh")
+            if mesh is None:
+                continue
+            uri = mesh.get("filename", "")
+            if "/meshes/robot/visual/" not in uri:
+                continue
+            robot_visuals += 1
+            assert visual.find("material") is None, (
+                f"URDF visual {link.get('name')} перекрывает встроенный материал "
+                f"COLLADA-меша {uri}: {ET.tostring(visual.find('material'), encoding='unicode')}"
+            )
+    assert robot_visuals == 8, (
+        f"Ожидалось 8 visual-мешей звеньев робота, найдено {robot_visuals}"
+    )
+
+    embedded_colors: set[tuple[float, float, float]] = set()
+    for path in sorted((SRC / "iiwa_description" / "meshes" / "robot" / "visual").glob("*.DAE")):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for match in re.finditer(r"<color>([^<]+)</color>", text):
+            values = [float(part) for part in match.group(1).split()]
+            if len(values) >= 3:
+                embedded_colors.add(tuple(round(value, 4) for value in values[:3]))
+    for expected in ((0.6, 0.6, 0.6), (0.8, 0.8, 0.8), (0.2, 0.2, 0.2), (1.0, 0.498, 0.0)):
+        assert any(
+            all(abs(actual[i] - expected[i]) <= 5e-4 for i in range(3))
+            for actual in embedded_colors
+        ), f"Во встроенных материалах COLLADA звеньев нет цвета {expected}"
+
+
 def test_fixture_contract_matches_reference(tmp_path: Path) -> None:
     """«Оснастка»: кинематика, инерции, лимиты, коллизии, SRDF и tools.yaml."""
     current_xml = _prepare_current_urdf(tmp_path)
     reference_xml = _prepare_reference_urdf(tmp_path)
     _assert_current_meshes_match_reference(current_xml)
+    _assert_robot_visuals_keep_collada_materials(current_xml)
     _compare_urdf_models(current_xml, reference_xml)
     _assert_tools_and_srdf_match_reference()
 

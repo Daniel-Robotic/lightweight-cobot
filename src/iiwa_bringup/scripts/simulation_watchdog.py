@@ -160,6 +160,13 @@ class ReadinessWatchdog(Node):
                 self._drive_executor.shutdown()
             except Exception:
                 pass
+        if self._drive_thread is not None:
+            # Сначала дожидаемся выхода spin(), иначе destroy_node()/shutdown()
+            # разрушают контекст параллельно с потоком исполнителя.
+            try:
+                self._drive_thread.join(timeout=5.0)
+            except Exception:
+                pass
         if self._drive_node is not None:
             try:
                 self._drive_node.destroy_node()

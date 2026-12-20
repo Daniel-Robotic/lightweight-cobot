@@ -27,6 +27,7 @@ from moveit_msgs.msg import (
     AttachedCollisionObject,
     CollisionObject,
     PlanningScene,
+    PlanningSceneWorld,
 )
 from moveit_msgs.srv import (
     ApplyPlanningScene,
@@ -232,6 +233,9 @@ class IiwaSimulationNode(Node):
         self._tf_buffer = None
         self._tf_listener = None
         self._planning_scene_diff_pub = None
+        self._planning_scene_world_pub = None
+        self._monitored_scene_subscribers = 0
+        self._monitored_scene_publish_pending = False
         self._service_clients: dict[str, object] = {}
 
         # Публикации состояния.
@@ -458,6 +462,12 @@ class IiwaSimulationNode(Node):
         )
         self._planning_scene_diff_pub = self.create_publisher(
             PlanningScene, "/planning_scene", qos_scene
+        )
+        # Полный мир Planning Scene нужен, чтобы MoveIt-мониторы опубликовали
+        # полный снимок в /monitored_planning_scene для поздно подключённого RViz:
+        # штатный поток /monitored_planning_scene состоит из diff-сообщений.
+        self._planning_scene_world_pub = self.create_publisher(
+            PlanningSceneWorld, "/planning_scene_world", qos_scene
         )
         self._service_clients = {
             "control": self.create_client(
@@ -1313,9 +1323,38 @@ class IiwaSimulationNode(Node):
                             self._resync_needed = False
                             self._resync_reason = ""
                             self._initialized = True
+                self._refresh_monitored_scene_locked()
                 self._sync_attached_objects_locked(time.monotonic())
         finally:
             self._maintenance_busy = False
+
+    def _refresh_monitored_scene_locked(self) -> None:
+        """Публикует полный мир для поздно подключившихся подписчиков RViz.
+
+        Штатный MoveIt-поток /monitored_planning_scene (VOLATILE) отдаёт полный
+        PlanningScene только один раз при старте, а затем шлёт diff-сообщения.
+        Поэтому RViz, подключившийся после применения статики, видит только
+        пустые state-diff. При появлении/изменении числа подписчиков
+        /monitored_planning_scene передаём полный мир в /planning_scene_world:
+        оба Planning Scene Monitor публикуют полный снимок со столом, шкафом
+        и d455_top в /monitored_planning_scene.
+        """
+        if not self._initialized or self._planning_scene_world_pub is None:
+            return
+        subscribers = int(self.count_subscribers("/monitored_planning_scene"))
+        if subscribers != self._monitored_scene_subscribers:
+            self._monitored_scene_subscribers = subscribers
+            if subscribers > 0:
+                self._monitored_scene_publish_pending = True
+        if not self._monitored_scene_publish_pending or subscribers <= 0:
+            return
+        scene, err, _detail = self._planning_scene_get(
+            timeout=max(0.3, min(1.5, self._service_timeout))
+        )
+        if err or scene is None:
+            return
+        self._planning_scene_world_pub.publish(scene.world)
+        self._monitored_scene_publish_pending = False
 
     # ------------------------------------------------------------------
     # Обработчики сервисов: статус и управление
