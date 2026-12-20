@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,7 +55,7 @@ jobs:
   deploy-github:
     if: github.server_url == 'https://github.com'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: github-pages
     steps:
@@ -65,7 +65,7 @@ jobs:
   deploy-gitverse:
     if: github.server_url != 'https://github.com'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Deploy to GitVerse Pages
         uses: actions/deploy-pages@v1.0.0

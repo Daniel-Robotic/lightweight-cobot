@@ -22,7 +22,7 @@ env:
 jobs:
   plan:
     name: План событий и меток
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       revision: ${{ steps.plan.outputs.revision }}
       version: ${{ steps.plan.outputs.version }}
@@ -61,7 +61,7 @@ jobs:
 
   quality:
     name: Качество и контракты workflow
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -85,7 +85,7 @@ jobs:
 
   colcon:
     name: Сборка colcon и проверки colcon
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -108,7 +108,7 @@ jobs:
       - plan
       - quality
       - colcon
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -139,7 +139,7 @@ jobs:
       - plan
       - colcon
       - build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -197,7 +197,7 @@ jobs:
     name: Проверка намеренного отказа
     needs:
       - quality
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -206,6 +206,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Установить pytest
+        run: python3 -m pip install pytest
 
       - name: Подтвердить ненулевой код падающей проверки
         run: python3 scripts/ci/intentional_failure.py --report dist/intentional-failure/report.json
@@ -233,7 +236,7 @@ jobs:
       - build
       - checks
       - intentional-failure
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write

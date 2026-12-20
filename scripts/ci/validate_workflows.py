@@ -26,6 +26,7 @@ WORKFLOWS = [
 RELEASE_GITHUB = PROJECT_ROOT / ".github" / "workflows" / "release.yml"
 RELEASE_GITVERSE = PROJECT_ROOT / ".gitverse" / "workflows" / "ci.yml"
 HUB_REPO = "evilfisru/lwc"
+RUNNER_IMAGE = "ubuntu-24.04"
 
 try:
     import yaml
@@ -126,6 +127,59 @@ def _validate_expressions(path: Path, workflow: Dict[str, Any]) -> int:
     return checked
 
 
+def _validate_runner(path: Path, job_name: str, job: Dict[str, Any]) -> None:
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str):
+        labels = [runs_on]
+    elif isinstance(runs_on, list):
+        labels = [str(item) for item in runs_on]
+    else:
+        labels = []
+    if not labels:
+        raise ValidationError(
+            f"В задании {job_name} ({path}) не задан runs-on."
+        )
+    for label in labels:
+        if label != RUNNER_IMAGE:
+            raise ValidationError(
+                f"В задании {job_name} ({path}) runs-on должен быть "
+                f"закреплён за {RUNNER_IMAGE}, а не {label!r}: "
+                "ubuntu-latest может указывать на неподдерживаемую ROS 2 Jazzy версию."
+            )
+
+
+def _intentional_failure_installs_pytest(path: Path, workflow: Dict[str, Any]) -> None:
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        return
+    job = jobs.get("intentional-failure")
+    if not isinstance(job, dict):
+        raise ValidationError(f"В {path} нет задания intentional-failure.")
+    steps = [step for step in (job.get("steps") or []) if isinstance(step, dict)]
+    script_index = None
+    for index, step in enumerate(steps):
+        if "scripts/ci/intentional_failure.py" in str(step.get("run", "")):
+            script_index = index
+            break
+    if script_index is None:
+        raise ValidationError(
+            f"В {path} задание intentional-failure не запускает "
+            "scripts/ci/intentional_failure.py."
+        )
+    for step in steps[:script_index]:
+        tokens = str(step.get("run", "")).split()
+        has_pip = any("pip" in token for token in tokens)
+        has_install = any(token in ("install", "--upgrade") for token in tokens)
+        has_pytest = any(token == "pytest" or token.startswith("pytest=") for token in tokens)
+        if has_pip and has_install and has_pytest:
+            return
+    raise ValidationError(
+        f"В {path} задание intentional-failure должно устанавливать pytest "
+        "до запуска scripts/ci/intentional_failure.py: без pytest скрипт "
+        "падает без JUnit failure."
+    )
+
+
 def _job_has_checkout(job: Dict[str, Any]) -> bool:
     for step in job.get("steps") or []:
         if not isinstance(step, dict):
@@ -174,6 +228,7 @@ def _validate_common_jobs(path: Path, workflow: Dict[str, Any]) -> None:
             raise ValidationError(f"Задание {job_name} в {path} должно быть объектом.")
         if not job.get("runs-on"):
             raise ValidationError(f"В задании {job_name} ({path}) не задан runs-on.")
+        _validate_runner(path, str(job_name), job)
         if job_name != "publish" and not _job_has_checkout(job):
             raise ValidationError(f"В задании {job_name} ({path}) нет checkout.")
         steps = job.get("steps")
@@ -184,6 +239,7 @@ def _validate_common_jobs(path: Path, workflow: Dict[str, Any]) -> None:
 def _validate_github_release(path: Path, workflow: Dict[str, Any]) -> None:
     _validate_release_events(path, workflow)
     _validate_common_jobs(path, workflow)
+    _intentional_failure_installs_pytest(path, workflow)
     text = path.read_text(encoding="utf-8")
     if "docker" not in text.lower():
         raise ValidationError(f"Workflow {path} не использует Docker.")
@@ -265,6 +321,7 @@ def _validate_github_release(path: Path, workflow: Dict[str, Any]) -> None:
 def _validate_gitverse(path: Path, workflow: Dict[str, Any]) -> None:
     _validate_release_events(path, workflow)
     _validate_common_jobs(path, workflow)
+    _intentional_failure_installs_pytest(path, workflow)
     if _secret_refs(workflow):
         raise ValidationError(f"Workflow GitVerse {path} не должен обращаться к секретам.")
     joined = "\n".join(_strings(workflow))
@@ -296,10 +353,8 @@ def validate_all() -> Dict[str, Any]:
         else:
             jobs = workflow.get("jobs") or {}
             for job_name, job in jobs.items():
-                if isinstance(job, dict) and not job.get("runs-on"):
-                    raise ValidationError(
-                        f"В задании {job_name} ({path}) не задан runs-on."
-                    )
+                if isinstance(job, dict):
+                    _validate_runner(path, str(job_name), job)
             summary.append(f"{path.relative_to(PROJECT_ROOT)} (существующий workflow сохранён)")
     return {"files": summary, "expressions": expressions}
 
@@ -312,6 +367,7 @@ def main() -> int:
         return 1
     print(
         "Синтаксис workflow проверен: YAML, выражения, события, checkout, Docker, "
+        f"ubuntu-24.04, установка pytest для намеренного отказа, "
         f"артефакты и изоляция секретов. Файлов: {len(result['files'])}, "
         f"выражений: {result['expressions']}."
     )

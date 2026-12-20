@@ -42,7 +42,9 @@ PIPELINE = REPO / "scripts" / "ci" / "pipeline.py"
 VALIDATOR = REPO / "scripts" / "ci" / "validate_workflows.py"
 CYRILLIC = re.compile(r"[А-Яа-яЁё]")
 GITHUB_WORKFLOW = REPO / ".github" / "workflows" / "release.yml"
+DOCS_WORKFLOW = REPO / ".github" / "workflows" / "docs.yml"
 GITVERSE_WORKFLOW = REPO / ".gitverse" / "workflows" / "ci.yml"
+SETUP_ROS_SCRIPT = REPO / "scripts" / "ci" / "setup_ros.sh"
 REVISION = "a" * 40
 VERSION = "2026.06.11"
 HUB_REPO = "evilfisru/lwc"
@@ -642,6 +644,173 @@ def test_workflow_syntax_events_secrets_and_shared_scripts() -> None:
     assert "--platform gitverse" in joined_gitverse, (
         "Workflow GitVerse должен передавать площадку gitverse в общий план"
     )
+
+
+def _shell_commands(text: str) -> list[str]:
+    """Объединяет продолжения строк shell-скрипта, отбрасывая комментарии."""
+    commands: list[str] = []
+    buffer: list[str] = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not buffer and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            buffer.append(stripped[:-1].rstrip())
+            continue
+        buffer.append(stripped)
+        command = " ".join(part for part in buffer if part).strip()
+        buffer = []
+        if command:
+            commands.append(command)
+    if buffer:
+        commands.append(" ".join(part for part in buffer if part).strip())
+    return commands
+
+
+def _installs_pytest_before_intentional_failure(steps: list[Any]) -> bool:
+    script_index = None
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        if "scripts/ci/intentional_failure.py" in str(step.get("run", "")):
+            script_index = index
+            break
+    if script_index is None:
+        return False
+    for step in steps[:script_index]:
+        if not isinstance(step, dict):
+            continue
+        tokens = str(step.get("run", "")).split()
+        has_pip = any("pip" in token for token in tokens)
+        has_install = any(token in ("install", "--upgrade") for token in tokens)
+        has_pytest = any(
+            token == "pytest" or token.startswith("pytest=") for token in tokens
+        )
+        if has_pip and has_install and has_pytest:
+            return True
+    return False
+
+
+def test_workflows_pin_ubuntu_24_04_and_install_pytest_for_intentional_failure() -> None:
+    """CI закреплён за Ubuntu 24.04, а намеренный отказ ставит pytest заранее."""
+    for path in (GITHUB_WORKFLOW, DOCS_WORKFLOW, GITVERSE_WORKFLOW):
+        workflow = _load_workflow(path)
+        jobs = workflow.get("jobs")
+        assert isinstance(jobs, dict) and jobs, f"Нет заданий в {path}"
+        for job_name, job in jobs.items():
+            assert isinstance(job, dict), (path, job_name)
+            assert job.get("runs-on") == "ubuntu-24.04", (
+                f"Задание {job_name} в {path} должно быть закреплено за "
+                f"ubuntu-24.04, а не {job.get('runs-on')!r}"
+            )
+        assert "ubuntu-latest" not in path.read_text(encoding="utf-8"), (
+            f"Workflow {path} не должен использовать плавающий ubuntu-latest"
+        )
+    for path in (GITHUB_WORKFLOW, GITVERSE_WORKFLOW):
+        workflow = _load_workflow(path)
+        job = workflow["jobs"].get("intentional-failure")
+        assert isinstance(job, dict), f"Нет задания intentional-failure в {path}"
+        steps = job.get("steps")
+        assert isinstance(steps, list), (path, steps)
+        assert _installs_pytest_before_intentional_failure(steps), (
+            f"В {path} перед scripts/ci/intentional_failure.py не устанавливается "
+            "pytest: без него скрипт падает без JUnit failure"
+        )
+
+
+def test_setup_ros_adds_repository_before_installing_ros_packages() -> None:
+    """setup_ros.sh не ставит ROS/colcon/rosdep до подключения ROS-репозитория."""
+    assert SETUP_ROS_SCRIPT.is_file(), f"Нет скрипта подготовки ROS: {SETUP_ROS_SCRIPT}"
+    text = SETUP_ROS_SCRIPT.read_text(encoding="utf-8")
+    commands = _shell_commands(text)
+    repo_indexes = [
+        index
+        for index, command in enumerate(commands)
+        if "packages.ros.org/ros2/ubuntu" in command
+    ]
+    assert repo_indexes, "setup_ros.sh не подключает ROS apt-репозиторий"
+    repo_index = repo_indexes[0]
+    assert any("ros.key" in command for command in commands[:repo_index]), (
+        "Ключ ROS должен добавляться до подключения ROS-репозитория"
+    )
+
+    install_indexes = [
+        index
+        for index, command in enumerate(commands)
+        if re.search(r"\bapt-get\s+install\b", command)
+    ]
+    assert len(install_indexes) >= 2, (
+        "setup_ros.sh должен отдельно ставить предпосылки и ROS-пакеты: "
+        f"{install_indexes}"
+    )
+    prerequisites = ("curl", "gnupg2", "ca-certificates", "lsb-release",
+                     "software-properties-common", "python3-pip")
+    ros_packages = (
+        "ros-jazzy-ros-base",
+        "python3-colcon-common-extensions",
+        "python3-colcon-mixin",
+        "python3-rosdep",
+    )
+    prerequisite_indexes = [index for index in install_indexes if index < repo_index]
+    assert prerequisite_indexes, (
+        "До подключения ROS-репозитория должны ставиться базовые предпосылки"
+    )
+    prerequisite_command = commands[prerequisite_indexes[0]]
+    for package in prerequisites:
+        assert re.search(rf"(?<![\w-]){re.escape(package)}(?![\w-])", prerequisite_command), (
+            f"В установке предпосылок нет пакета {package}: {prerequisite_command}"
+        )
+    for package in ros_packages:
+        assert package not in prerequisite_command, (
+            f"ROS-пакет {package} пытается установиться до ROS-репозитория: "
+            f"{prerequisite_command}"
+        )
+
+    for package in ros_packages:
+        install_command_indexes = [
+            index
+            for index in install_indexes
+            if package in commands[index]
+        ]
+        assert install_command_indexes, f"setup_ros.sh не устанавливает {package}"
+        for index in install_command_indexes:
+            assert index > repo_index, (
+                f"Пакет {package} устанавливается до подключения ROS-репозитория"
+            )
+            assert any(
+                re.search(r"\bapt-get\s+update\b", commands[between])
+                for between in range(repo_index + 1, index)
+            ), (
+                f"Перед установкой {package} после подключения ROS-репозитория "
+                "нет apt-get update"
+            )
+
+    assert re.search(
+        r"if \[\[\s*!\s*-f\s+[^\]]*20-default\.list\s*\]\][\s\S]*?rosdep init",
+        text,
+    ), "rosdep init должен выполняться только при отсутствии уже созданного списка"
+
+
+def test_intentional_failure_script_confirms_failure_with_pytest(tmp_path: Path) -> None:
+    """С установленным pytest намеренно падающий тест подтверждается с кодом 0."""
+    report_path = tmp_path / "intentional-failure" / "report.json"
+    result = _run(
+        [
+            sys.executable,
+            str(REPO / "scripts" / "ci" / "intentional_failure.py"),
+            "--report",
+            str(report_path),
+        ],
+        timeout=120.0,
+    )
+    assert result.returncode == 0, (
+        f"Скрипт намеренного отказа не подтвердил сбой:\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report.get("expected_failure_confirmed") is True, report
+    assert report.get("junit_failure") is True, report
+    assert report.get("returncode") != 0, report
 
 
 def test_events_fork_mandatory_failure_and_stale_sha_block_publication(
