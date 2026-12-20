@@ -104,6 +104,16 @@ def _image_reference(prefix: str, name: str, ros_version: str) -> str:
     return f"{prefix}:{name}-{ros_version}"
 
 
+def _normalize_repo(repo: Any) -> str:
+    """Приводит OCI-репозиторий (host[:port]/path) к нижнему регистру.
+
+    Docker/OCI-ссылки не допускают заглавные буквы в имени репозитория;
+    owner GitHub (например Daniel-Robotic) и пользовательские --*-repo
+    могут прийти в смешанном регистре.
+    """
+    return str(repo or "").strip().lower()
+
+
 def _event_kind(event: str, ref: str) -> Tuple[str, Optional[str]]:
     """Определяет вид события: pull_request, dev, master, release или other."""
     normalized = str(event or "").strip().lower()
@@ -194,7 +204,11 @@ def build_plan(
     )
     blocked_reason = "" if publish_allowed else "; ".join(reasons)
 
-    ghcr_target = ghcr_repo or DEFAULT_GHCR_TEMPLATE.format(owner=owner or DEFAULT_OWNER)
+    owner_value = str(owner or DEFAULT_OWNER).strip()
+    ghcr_target = _normalize_repo(ghcr_repo) or _normalize_repo(
+        DEFAULT_GHCR_TEMPLATE.format(owner=owner_value)
+    )
+    dockerhub_target = _normalize_repo(dockerhub_repo or DEFAULT_HUB_REPO)
     images: List[Dict[str, Any]] = []
     for name in IMAGE_NAMES:
         tags = _variant_tags(kind, revision, release_tag, name) if publish_allowed else []
@@ -227,7 +241,7 @@ def build_plan(
         "publish_allowed": bool(publish_allowed),
         "blocked_reason": blocked_reason,
         "registries": {
-            "dockerhub": dockerhub_repo,
+            "dockerhub": dockerhub_target,
             "ghcr": ghcr_target,
         },
         "images": images,
@@ -701,6 +715,8 @@ def _publish_local_plan(
     secondary_repo: str,
     metadata_path: Path,
 ) -> int:
+    primary_repo = _normalize_repo(primary_repo)
+    secondary_repo = _normalize_repo(secondary_repo)
     if not metadata_path.is_file():
         raise PipelineError(f"Нет метаданных сборки для публикации: {metadata_path}")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -831,6 +847,8 @@ def _resume_publish(
     secondary_repo: str,
 ) -> int:
     errors: List[str] = []
+    primary_repo = _normalize_repo(primary_repo)
+    secondary_repo = _normalize_repo(secondary_repo)
     status["resumed"] = True
     status["digest_reused"] = True
     status["build_performed"] = False
@@ -1019,19 +1037,24 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     # до любого обращения к реестрам.
     _validate_publish_plan(plan, args)
 
+    primary_arg = _normalize_repo(args.primary_repo)
+    secondary_arg = _normalize_repo(args.secondary_repo)
+    status_primary = _normalize_repo(status.get("primary_repo")) if status else ""
+    status_secondary = _normalize_repo(status.get("secondary_repo")) if status else ""
+
     if args.resume:
         assert status is not None
-        primary_repo = args.primary_repo or status.get("primary_repo") or plan["registries"]["dockerhub"]
+        primary_repo = primary_arg or status_primary or plan["registries"]["dockerhub"]
         secondary_repo = (
-            args.secondary_repo
-            or status.get("secondary_repo")
+            secondary_arg
+            or status_secondary
             or plan["registries"]["ghcr"]
         )
-        if status.get("primary_repo") and primary_repo != status.get("primary_repo"):
+        if status_primary and primary_repo != status_primary:
             raise PipelineError(
                 "Первый реестр повтора не совпадает с реестром исходной публикации."
             )
-        if status.get("secondary_repo") and secondary_repo != status.get("secondary_repo"):
+        if status_secondary and secondary_repo != status_secondary:
             raise PipelineError(
                 "Второй реестр повтора не совпадает с реестром исходной публикации."
             )
@@ -1046,8 +1069,8 @@ def _cmd_publish(args: argparse.Namespace) -> int:
 
     if not args.metadata:
         raise PipelineError("Для новой публикации нужен --metadata с описанием сборки.")
-    primary_repo = args.primary_repo or plan["registries"]["dockerhub"]
-    secondary_repo = args.secondary_repo or plan["registries"]["ghcr"]
+    primary_repo = primary_arg or plan["registries"]["dockerhub"]
+    secondary_repo = secondary_arg or plan["registries"]["ghcr"]
     status = {
         "schema": "publication-status-v1",
         "complete": False,

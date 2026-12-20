@@ -49,7 +49,7 @@ SETUP_ROS_SCRIPT = REPO / "scripts" / "ci" / "setup_ros.sh"
 REVISION = "a" * 40
 VERSION = "2026.06.11"
 HUB_REPO = "evilfisru/lwc"
-GHCR_REPO = "ghcr.io/Daniel-Robotic/lightweight-cobot"
+GHCR_REPO = "ghcr.io/daniel-robotic/lightweight-cobot"
 
 
 class WorkflowLoader(yaml.SafeLoader):
@@ -440,6 +440,8 @@ def _publish_args(
     revision: str,
     event: str = "push",
     platform: str = "github",
+    primary_path: str = "test/lwc",
+    secondary_path: str = "test/lightweight-cobot",
     extra: Optional[list[str]] = None,
 ) -> list[str]:
     args = [
@@ -459,9 +461,9 @@ def _publish_args(
         "--owner",
         "Daniel-Robotic",
         "--primary-repo",
-        f"{registry_primary}/test/lwc",
+        f"{registry_primary}/{primary_path}",
         "--secondary-repo",
-        f"{registry_secondary}/test/lightweight-cobot",
+        f"{registry_secondary}/{secondary_path}",
         "--metadata",
         str(metadata),
         "--status-file",
@@ -1512,6 +1514,47 @@ def test_labels_distinguish_stable_dev_and_release_tags(tmp_path: Path, git_remo
     assert registries.get("ghcr") == GHCR_REPO, registries
 
 
+def test_registry_repositories_are_normalized_to_lowercase(tmp_path: Path) -> None:
+    """Owner и пользовательские репозитории приводятся к нижнему регистру OCI."""
+    common = [
+        "--platform",
+        "github",
+        "--event",
+        "push",
+        "--ref",
+        "refs/heads/dev",
+        "--revision",
+        "a" * 40,
+        "--version",
+        VERSION,
+    ]
+    owner_plan = _plan(
+        tmp_path,
+        *common,
+        "--owner",
+        "Daniel-Robotic",
+    )
+    assert owner_plan["registries"] == {
+        "dockerhub": HUB_REPO,
+        "ghcr": "ghcr.io/daniel-robotic/lightweight-cobot",
+    }, owner_plan["registries"]
+
+    custom_plan = _plan(
+        tmp_path,
+        *common,
+        "--owner",
+        "Daniel-Robotic",
+        "--dockerhub-repo",
+        "EvilFisru/LWC",
+        "--ghcr-repo",
+        "GHCR.IO/Daniel-Robotic/Lightweight-Cobot",
+    )
+    assert custom_plan["registries"] == {
+        "dockerhub": "evilfisru/lwc",
+        "ghcr": "ghcr.io/daniel-robotic/lightweight-cobot",
+    }, custom_plan["registries"]
+
+
 # ---------------------------------------------------------------------------
 # «Метки»: реальная публикация в тестовом пространстве и локальный registry
 # ---------------------------------------------------------------------------
@@ -1599,6 +1642,49 @@ def test_verified_release_publishes_same_digest_to_both_registries(
     assert digests["lwc"] != digests["lwc-gazebo"], (
         "Базовый и симуляционный образы должны иметь разные манифесты"
     )
+
+
+def test_publish_normalizes_uppercase_registry_paths(
+    tmp_path: Path,
+    registry_pair: tuple[Registry, Registry],
+    tiny_build: dict[str, Any],
+    git_remote: dict[str, Any],
+) -> None:
+    """Верхний регистр в --primary/--secondary-repo не ломает OCI-ссылки."""
+    revision = git_remote["revision"]
+    primary, secondary = registry_pair
+    status_file = tmp_path / "uppercase-status" / "status.json"
+    published = _run(
+        _publish_args(
+            registry_primary=primary.url,
+            registry_secondary=secondary.url,
+            primary_path="Test/LWC",
+            secondary_path="Org/Lightweight-Cobot",
+            metadata=tiny_build["metadata"],
+            status_file=status_file,
+            remote=git_remote["bare"],
+            ref="refs/heads/dev",
+            revision=revision,
+        ),
+        timeout=180.0,
+    )
+    assert published.returncode == 0, (
+        "Публикация с репозиториями в верхнем регистре завершилась ошибкой.\n"
+        f"stdout:\n{published.stdout[-4000:]}\nstderr:\n{published.stderr[-4000:]}"
+    )
+    status = json.loads(status_file.read_text(encoding="utf-8"))
+    assert status.get("complete") is True, status
+    assert status.get("release_success") is True, status
+    assert status.get("primary_repo") == f"{primary.url}/test/lwc", status
+    assert status.get("secondary_repo") == (
+        f"{secondary.url}/org/lightweight-cobot"
+    ), status
+    expected = _event_tags(revision, "dev")
+    for name in ("lwc", "lwc-gazebo"):
+        digest = status["images"][name]["digest"]
+        for tag in expected[name]:
+            assert primary.digest("test/lwc", tag) == digest
+            assert secondary.digest("org/lightweight-cobot", tag) == digest
 
 
 # ---------------------------------------------------------------------------
@@ -1714,9 +1800,9 @@ def test_partial_failure_marks_incomplete_and_resume_reuses_digest(
                 "--owner",
                 "Daniel-Robotic",
                 "--primary-repo",
-                f"{primary.url}/test/lwc",
+                f"{primary.url}/Test/LWC",
                 "--secondary-repo",
-                f"{second.url}/test/lightweight-cobot",
+                f"{second.url}/TEST/Lightweight-Cobot",
                 "--resume",
                 "--status-file",
                 str(status_file),
@@ -1740,6 +1826,10 @@ def test_partial_failure_marks_incomplete_and_resume_reuses_digest(
         assert resumed_status.get("resumed") is True, resumed_status
         assert resumed_status.get("build_performed") is False, resumed_status
         assert resumed_status.get("digest_reused") is True, resumed_status
+        assert resumed_status.get("primary_repo") == f"{primary.url}/test/lwc", resumed_status
+        assert resumed_status.get("secondary_repo") == (
+            f"{second.url}/test/lightweight-cobot"
+        ), resumed_status
         assert not marker.exists(), "Маркер неполной публикации должен быть снят"
         assert (status_dir / "PUBLICATION_COMPLETE").is_file()
 
