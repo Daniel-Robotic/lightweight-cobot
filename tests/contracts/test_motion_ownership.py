@@ -1120,10 +1120,11 @@ twist_cmd.twist.angular.y = 0.0
 twist_cmd.twist.angular.z = 0.0
 pose_cmd = PoseStamped()
 pose_cmd.header.frame_id = "world"
-pose_cmd.pose.position.x = -0.25
+pose_cmd.pose.position.x = 0.25
 pose_cmd.pose.position.y = 0.0
 pose_cmd.pose.position.z = 0.79
-pose_cmd.pose.orientation.w = 1.0
+pose_cmd.pose.orientation.z = 1.0
+pose_cmd.pose.orientation.w = 0.0
 for _ in range(4):
     twist_cmd.header.stamp = node.get_clock().now().to_msg()
     twist_pub.publish(twist_cmd)

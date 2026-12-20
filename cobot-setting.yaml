@@ -22,8 +22,8 @@ digital_twin:
     # Для минимальной сцены без стола можно выбрать pkg://iiwa_description/gazebo/worlds/empty.sdf.
     world: pkg://iiwa_description/gazebo/worlds/workspace.sdf
     pose:
-      position: "-0.25 0 0.79"
-      orientation: "0 0 1 0"
+      position: "0.25 0 0.79"
+      orientation: "0 0 1 3.141592653589793"
     cameras:
       - path: pkg://iiwa_config/config/cameras/d455_hand.yaml
         enabled: true

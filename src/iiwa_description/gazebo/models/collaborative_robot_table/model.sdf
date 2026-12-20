@@ -3,7 +3,7 @@
 <sdf version="1.6">
   <model name="collaborative_robot_table">
     <static>true</static>
-    <pose>0 0 -0.007 0 0 0</pose>
+    <pose>0 0 -0.007 0 0 3.141592653589793</pose>
     <link name="table">
       <pose>0 0 0 0 0 0</pose>
       <collision name="table_collision">

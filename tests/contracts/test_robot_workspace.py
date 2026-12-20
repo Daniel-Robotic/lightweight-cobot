@@ -2,8 +2,9 @@
 
 Проверяются три сценария спецификации robot-workspace:
 - «Рабочий мир»: закреплённый стол в workspace.sdf воспроизводит исходную
-  сцену db2751b, загружается офлайн в изолированной сети, а база робота
-  стоит в (−0.25, 0, 0.79) м и не смещается после шагов симуляции.
+  сцену db2751b, повёрнутую на 180° вокруг вертикали, загружается офлайн в
+  изолированной сети, а база робота стоит в (+0.25, 0, 0.79) м с yaw π и не
+  смещается после шагов симуляции.
 - «Оснастка»: URDF из текущих Xacro и из эталона db2751b даёт одинаковые
   инерции, лимиты, коллизии, FK кадров до TCP и креплений; SRDF и tools.yaml
   совпадают с исходными, верхняя D455 сохранена в сцене.
@@ -664,7 +665,8 @@ def _parse_reference_table() -> ReferenceTable:
 
 def _reference_table_transforms(ref: ReferenceTable) -> dict[str, list[list[float]]]:
     """Считает ожидаемые мировые позы элементов стола из мер эталона."""
-    table_t = _transform_from_xyz_rpy(ref.table_translation, (0.0, 0.0, 0.0))
+    # Рабочее место повёрнуто на 180° вокруг вертикальной оси через (0, 0).
+    table_t = _transform_from_xyz_rpy(ref.table_translation, (0.0, 0.0, math.pi))
     cabinet_rot = _rotation_axis_angle(ref.cabinet_solid_r[:3], ref.cabinet_solid_r[3])
     cabinet_t = _identity()
     cabinet_t[0][3], cabinet_t[1][3], cabinet_t[2][3] = ref.cabinet_solid_t
@@ -727,6 +729,25 @@ def _obj_bounds(data: bytes) -> tuple[tuple[float, float, float], tuple[float, f
                 mins[i] = min(mins[i], value)
                 maxs[i] = max(maxs[i], value)
     return tuple(mins), tuple(maxs)
+
+
+def _transform_aabb(
+    pose: list[list[float]],
+    mins: tuple[float, float, float],
+    maxs: tuple[float, float, float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Возвращает мировые габариты AABB после применения позы 4x4."""
+    points = []
+    for x in (mins[0], maxs[0]):
+        for y in (mins[1], maxs[1]):
+            for z in (mins[2], maxs[2]):
+                points.append([
+                    sum(pose[i][j] * value for j, value in enumerate((x, y, z, 1.0)))
+                    for i in range(3)
+                ])
+    world_min = tuple(min(point[i] for point in points) for i in range(3))
+    world_max = tuple(max(point[i] for point in points) for i in range(3))
+    return world_min, world_max
 
 
 # ---------------------------------------------------------------------------
@@ -841,7 +862,7 @@ def _assert_workspace_geometry(world_path: Path) -> None:
             f"{actual} против {expected_size}"
         )
 
-    # Модель стола должна быть смещена на исходные (0, 0, −0.007) м.
+    # Модель стола смещена на (0, 0, −0.007) м и повёрнута на π вокруг Z.
     table_pose = _local_pose(models["collaborative_robot_table"])
     _pose_close(table_pose, expected["table_world"], name="модель стола")
 
@@ -930,9 +951,10 @@ def _assert_workspace_support_geometry(
         REF_REV, "src/iiwa_description/resource/meshes/iiwa/collision/base_link.STL"
     )
     base_min, base_max = _binary_stl_bounds(base_stl)
-    base_pose_z = 0.79  # Поза базы world→base_link из профиля.
-    base_bottom_z = base_pose_z + base_min[2]
-    base_top_z = base_pose_z + base_max[2]
+    base_pose = _transform_from_xyz_rpy((0.25, 0.0, 0.79), (0.0, 0.0, math.pi))
+    base_world_min, base_world_max = _transform_aabb(base_pose, base_min, base_max)
+    base_bottom_z = base_world_min[2]
+    base_top_z = base_world_max[2]
     assert base_bottom_z <= table_top_z + TOL_POS, (
         f"База висит над столом: низ {base_bottom_z:.4f} м, верх стола {table_top_z:.4f} м"
     )
@@ -949,10 +971,11 @@ def _assert_workspace_support_geometry(
     )
     plate_min, plate_max = _obj_bounds(plate_obj)
     plate_world = expected["plate_world"]
-    plate_x = (plate_world[0][3] + plate_min[0], plate_world[0][3] + plate_max[0])
-    plate_y = (plate_world[1][3] + plate_min[1], plate_world[1][3] + plate_max[1])
-    base_x = (-0.25 + base_min[0], -0.25 + base_max[0])
-    base_y = (base_min[1], base_max[1])
+    plate_world_min, plate_world_max = _transform_aabb(plate_world, plate_min, plate_max)
+    plate_x = (plate_world_min[0], plate_world_max[0])
+    plate_y = (plate_world_min[1], plate_world_max[1])
+    base_x = (base_world_min[0], base_world_max[0])
+    base_y = (base_world_min[1], base_world_max[1])
     assert base_x[0] >= plate_x[0] - TOL_POS and base_x[1] <= plate_x[1] + TOL_POS, (
         f"PlateUnderRobot не перекрывает основание по X: {plate_x} против {base_x}"
     )
@@ -1167,7 +1190,8 @@ def main():
                     "-world", args.world_name,
                     "-file", args.urdf,
                     "-name", "iiwa7",
-                    "-x", "-0.25", "-y", "0", "-z", "0.79",
+                    "-x", "0.25", "-y", "0", "-z", "0.79",
+                    "-R", "0", "-P", "0", "-Y", "3.141592653589793",
                 ],
                 timeout=25,
             )
@@ -1796,13 +1820,29 @@ def _assert_top_d455(workspace_path: Path, installed_share: Path) -> None:
     link = model.find("link")
     assert link is not None, "У модели d455_top отсутствует link"
     optical = _matmul(model_pose, _local_pose(link))
-    expected = _transform_from_xyz_rpy((0.25, 0.0, 2.49), (0.0, 0.0, 0.0))
+    expected = _transform_from_xyz_rpy(
+        (0.25, 0.0, 2.49),
+        (math.pi, 0.0, -math.pi / 2.0),
+    )
     pos_error = math.sqrt(sum((optical[i][3] - expected[i][3]) ** 2 for i in range(3)))
     assert pos_error <= TOL_POS, (
         f"Верхняя D455 смещена от (0.25, 0, 2.49) м на {pos_error * 1000:.3f} мм"
     )
+    _pose_close(optical, expected, name="оптический кадр верхней D455 (Rz(-90°)·Rx(180°))")
     # Оптическая ось ROS — +Z кадра; она должна смотреть строго вниз (world −Z).
+    x_axis = (optical[0][0], optical[1][0], optical[2][0])
+    y_axis = (optical[0][1], optical[1][1], optical[2][1])
     z_axis = (optical[0][2], optical[1][2], optical[2][2])
+    for label, actual_axis, expected_axis in (
+        ("+X кадра", x_axis, (0.0, -1.0, 0.0)),
+        ("+Y кадра", y_axis, (-1.0, 0.0, 0.0)),
+        ("+Z кадра", z_axis, (0.0, 0.0, -1.0)),
+    ):
+        axis_error = max(abs(a - b) for a, b in zip(actual_axis, expected_axis))
+        assert axis_error <= 1e-3, (
+            f"Ось {label} верхней D455 направлена неверно: {actual_axis}, "
+            f"ожидалось {expected_axis}"
+        )
     dot = max(-1.0, min(1.0, -z_axis[2]))
     angle = math.acos(dot)
     assert angle <= TOL_ANG, (
@@ -1980,7 +2020,7 @@ def test_workspace_world_contract(
     poses = [_world_base_pose_from_sample(sample) for sample in samples]
     initial_matrix = _pose_matrix_from_pos_quat(*poses[0])
     later_matrix = _pose_matrix_from_pos_quat(*poses[1])
-    expected_base = _transform_from_xyz_rpy((-0.25, 0.0, 0.79), (0.0, 0.0, 0.0))
+    expected_base = _transform_from_xyz_rpy((0.25, 0.0, 0.79), (0.0, 0.0, math.pi))
     _pose_close(initial_matrix, expected_base, name="base_link (первый снимок)")
     _pose_close(later_matrix, expected_base, name="base_link (после шагов)")
     _pose_close(later_matrix, initial_matrix, name="base_link (стабильность)")
@@ -1993,6 +2033,19 @@ def test_workspace_world_contract(
     angle_drift = _quat_angle(poses[0][1], poses[1][1])
     assert angle_drift <= TOL_ANG, (
         f"Основание повернулось после шагов симуляции на {math.degrees(angle_drift):.3f}°"
+    )
+    table_entry = next(
+        (item for item in samples[1]["poses"] if item["name"] == "collaborative_robot_table"),
+        None,
+    )
+    assert table_entry is not None, "В pose/info нет collaborative_robot_table"
+    expected_table = _transform_from_xyz_rpy((0.0, 0.0, -0.007), (0.0, 0.0, math.pi))
+    _pose_close(
+        _pose_matrix_from_pos_quat(
+            table_entry["position"], tuple(table_entry["orientation"])
+        ),
+        expected_table,
+        name="collaborative_robot_table (yaw π)",
     )
     # База не провалилась ниже стола и не улетела вверх.
     table_top = support["table_top_z"]
@@ -2116,10 +2169,10 @@ print(json.dumps({{
     assert Path(selected["world"]).resolve() == expected_empty, (
         f"Выбор empty не применился: {selected}"
     )
-    assert selected["pose"] == "-0.25 0 0.79", (
+    assert selected["pose"] == "0.25 0 0.79", (
         f"Поза базы при выборе empty должна сохраняться: {selected}"
     )
-    assert selected["orientation"] == "0 0 1 0", (
+    assert selected["orientation"] == "0 0 1 3.141592653589793", (
         f"Ориентация базы при выборе empty должна сохраняться: {selected}"
     )
 
@@ -2181,7 +2234,7 @@ print(json.dumps({{
         )
         _assert_loaded_log_clean(probe, f"{world_name}.sdf")
         poses = [_world_base_pose_from_sample(sample) for sample in probe["samples"]]
-        expected_base = _transform_from_xyz_rpy((-0.25, 0.0, 0.79), (0.0, 0.0, 0.0))
+        expected_base = _transform_from_xyz_rpy((0.25, 0.0, 0.79), (0.0, 0.0, math.pi))
         for index, (position, quaternion) in enumerate(poses):
             _pose_close(
                 _pose_matrix_from_pos_quat(position, quaternion),

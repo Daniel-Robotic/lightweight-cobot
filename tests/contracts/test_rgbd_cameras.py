@@ -49,6 +49,49 @@ HAND_FRAME = "camera_optical_frame"
 TOP_PROFILE = "pkg://iiwa_config/config/cameras/d455_top.yaml"
 HAND_PROFILE = "pkg://iiwa_config/config/cameras/d455_hand.yaml"
 
+
+def _assert_top_optical_orientation(quaternion) -> None:
+    """Проверяет кадр верхней D455: ось +Z вниз, +X → −Y, +Y → −X."""
+    x, y, z, w = (float(v) for v in quaternion)
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    assert norm > 1e-9, f"Нулевой кватернион ориентации d455_top: {quaternion}"
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    axes = (
+        (
+            "optical +X",
+            (
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y + z * w),
+                2.0 * (x * z - y * w),
+            ),
+            (0.0, -1.0, 0.0),
+        ),
+        (
+            "optical +Y",
+            (
+                2.0 * (x * y - z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z + x * w),
+            ),
+            (-1.0, 0.0, 0.0),
+        ),
+        (
+            "optical +Z",
+            (
+                2.0 * (x * z + y * w),
+                2.0 * (y * z - x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ),
+            (0.0, 0.0, -1.0),
+        ),
+    )
+    for label, actual, expected in axes:
+        error = max(abs(a - e) for a, e in zip(actual, expected))
+        assert error <= 1e-5, (
+            f"Ориентация d455_top: ось {label} направлена в {actual}, "
+            f"ожидалось {expected} (ошибка {error})"
+        )
+
 PACKAGES = [
     "iiwa_msgs",
     "iiwa_config",
@@ -151,6 +194,7 @@ def _write_setting(
     *,
     world: str | None = None,
     description: str | None = None,
+    robot_position: str | None = None,
 ) -> Path:
     """Создаёт корневой файл настроек с заданным списком камер и миром."""
     data = yaml.safe_load(_installed_setting(ws).read_text(encoding="utf-8"))
@@ -162,6 +206,11 @@ def _write_setting(
         data["digital_twin"]["gazebo"]["world"] = world
     if description is not None:
         data["robot"]["description"] = str(description)
+    if robot_position is not None:
+        data["digital_twin"]["gazebo"]["pose"] = {
+            "position": robot_position,
+            "orientation": "0 0 1 0",
+        }
     target.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
     return target
 
@@ -959,7 +1008,8 @@ try:
         if parent == "world":
             world_to_opt = transform_matrix(translation, rotation)
     if xs.size and world_to_opt is not None:
-        centroid = [float(xs.mean()), float(ys.mean())]
+        # Центр пикселя (i, j) в непрерывных координатах кадра — (i + 0.5, j + 0.5).
+        centroid = [float(xs.mean()) + 0.5, float(ys.mean()) + 0.5]
         inv = np.linalg.inv(world_to_opt)
         p_world = np.array(TARGET_POINT + [1.0], dtype=float)
         p_opt = inv @ p_world
@@ -1406,11 +1456,40 @@ with tempfile.TemporaryDirectory() as td:
     else:
         raise AssertionError("Неверный тип points_enabled не был отклонён")
 
+from iiwa_utils import camera_profile as cp
+import xml.etree.ElementTree as ET
+world_path = pathlib.Path(get_package_share_directory("iiwa_description")) / "gazebo" / "worlds" / "workspace.sdf"
+resolved_top = cp.resolve_camera_configs([str(profiles["d455_top"])], [True])
+with tempfile.TemporaryDirectory() as td:
+    runtime_world = pathlib.Path(td) / "runtime_workspace.sdf"
+    cp.prepare_runtime_world(str(world_path), str(runtime_world), resolved_top)
+    tree = ET.parse(runtime_world)
+    world = tree.getroot().find("world")
+    model = next(m for m in world.findall("model") if m.get("name") == "d455_top")
+    model_pose = [float(v) for v in model.findtext("pose").split()]
+    link = next(l for l in model.findall("link") if l.get("name") == "optical_frame")
+    sensor = next(
+        (s for s in link.findall("sensor") if s.get("name") == "d455_top_rgbd"),
+        None,
+    )
+    sensor_pose = [float(v) for v in sensor.findtext("pose").split()] if sensor is not None else None
+    has_sensor_plugin = any(
+        "sensors-system" in (plugin.get("filename") or "")
+        for plugin in world.findall("plugin")
+    )
+runtime_info = {
+    "pose": model_pose,
+    "link_pose": [float(v) for v in link.findtext("pose").split()],
+    "has_sensor": sensor is not None,
+    "sensor_pose": sensor_pose,
+    "has_sensor_plugin": has_sensor_plugin,
+}
 print(json.dumps({
     "loaded": loaded,
     "entries": entries,
     "root_cameras": root_cameras,
     "profiles_root": str(share),
+    "runtime_world": runtime_info,
 }, ensure_ascii=False))
 """
     result = _bash(
@@ -1441,7 +1520,25 @@ print(json.dumps({
         assert profile["rgb_noise_stddev"] == 0.0 and profile["depth_noise_stddev"] == 0.0, profile
     assert top["mount_kind"] == "world"
     assert top["mount_position"] == [0.25, 0.0, 2.49], top
-    assert [round(v, 6) for v in top["mount_orientation"]] == [1.0, 0.0, 0.0, 0.0], top
+    assert [round(v, 6) for v in top["mount_orientation"]] == [
+        0.707107, -0.707107, 0.0, 0.0
+    ], top
+    _assert_top_optical_orientation(top["mount_orientation"])
+    runtime_world = data["runtime_world"]
+    assert runtime_world["has_sensor"] is True, runtime_world
+    assert runtime_world["has_sensor_plugin"] is True, runtime_world
+    expected_model_pose = [0.25, 0.0, 2.49, math.pi, 0.0, -math.pi / 2.0]
+    for actual, expected in zip(runtime_world["pose"], expected_model_pose):
+        assert abs(actual - expected) <= 1e-9, (
+            f"prepare_runtime_world задал неверную позу d455_top: {runtime_world['pose']}"
+        )
+    assert all(abs(v) <= 1e-9 for v in runtime_world["link_pose"]), runtime_world
+    sensor_pose = runtime_world["sensor_pose"]
+    assert sensor_pose is not None and len(sensor_pose) == 6, runtime_world
+    assert all(abs(v) <= 1e-9 for v in sensor_pose[:3]), sensor_pose
+    assert abs(sensor_pose[3] - math.pi / 2.0) <= 1e-9, sensor_pose
+    assert abs(sensor_pose[4] + math.pi / 2.0) <= 1e-9, sensor_pose
+    assert abs(sensor_pose[5]) <= 1e-9, sensor_pose
     assert top["rgb_rate"] == 30.0 and top["depth_rate"] == 15.0, top
     assert hand["mount_kind"] == "link"
     assert hand["mount_link"] == "camera_optical_frame"
@@ -1544,6 +1641,7 @@ def test_two_views_real_gazebo_headless(
         "camera_optical_frame должен быть закреплён на camera_hand"
     )
     assert data["transforms"]["d455_top_optical_frame"][0] == "world"
+    _assert_top_optical_orientation(data["transforms"]["d455_top_optical_frame"][2])
     assert data["action"]["accepted"], f"Цель движения руки не принята: {data['action']}"
     assert data["action"]["done"], f"Движение руки не завершено: {data['action']}"
     assert data["action"].get("error_code", 1) == 0, data["action"]
@@ -1575,11 +1673,14 @@ def test_metric_target_projection_and_nan_headless(
     """«Метрика»: глубина 1±0.01 м, проекция ≤1 px, NaN для невалидных точек, без DISPLAY."""
     ws = installed_workspace
     world = _make_metric_world(tmp_path)
+    # В синтетическом метрическом мире робот уводится из-под камеры, чтобы
+    # мишень на 1 м не перекрывалась его звеном; проверяется метрика камеры.
     setting = _write_setting(
         ws,
         tmp_path / "metric.yaml",
         [{"path": TOP_PROFILE, "enabled": True, "points_enabled": True}],
         world=str(world),
+        robot_position="3.0 0 0.79",
     )
     session = LaunchSession(ws, setting, timeout=45.0, log_path=tmp_path / "metric.log")
     try:
@@ -1628,14 +1729,9 @@ def test_metric_target_projection_and_nan_headless(
         f"центроид {data['red_centroid']}, ожидалось {data['expected_pixel']}"
     )
     q_tf = data["transforms"]["d455_top_optical_frame"][2]
-    # +Z оптического кадра должен смотреть вниз (world -Z).
-    qx, qy, qz, qw = q_tf
-    z_axis_world = [
-        2 * (qx * qz + qw * qy),
-        2 * (qy * qz - qw * qx),
-        1 - 2 * (qx * qx + qy * qy),
-    ]
-    assert z_axis_world[2] < -0.999, f"Оптическая ось верхней D455 не вниз: {z_axis_world}"
+    # +Z оптического кадра смотрит вниз (world -Z), кадр повёрнут на -90°
+    # вокруг вертикали: optical +X → world -Y, optical +Y → world -X.
+    _assert_top_optical_orientation(q_tf)
 
     # Облако точек: XYZ во float32, центральная точка около (0,0,1), невалидные NaN.
     field_names = [f[0] for f in data["points_fields"]]

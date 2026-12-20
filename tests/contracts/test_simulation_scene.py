@@ -39,7 +39,7 @@ REPO = Path(__file__).resolve().parents[2]
 SRC = REPO / "src"
 CYRILLIC = re.compile(r"[А-Яа-яЁё]")
 READY_MARKER = "Готовность симуляции Gazebo подтверждена"
-BASE_XYZ = (-0.25, 0.0, 0.79)
+BASE_XYZ = (0.25, 0.0, 0.79)
 ROBOT_LINK_IDS = {
     "iiwa7",
     "world",
@@ -453,7 +453,8 @@ import rclpy
 from rclpy.node import Node
 
 CYRILLIC = __import__("re").compile(r"[А-Яа-яЁё]")
-BASE_XYZ = (-0.25, 0.0, 0.79)
+BASE_XYZ = (0.25, 0.0, 0.79)
+BASE_QUAT = (0.0, 0.0, 1.0, 0.0)  # yaw π
 ROBOT_LINK_IDS = {
     "iiwa7", "world", "base_link", "link1", "link2", "link3", "link4",
     "link5", "link6", "link7", "link_ee", "patron", "tcp", "camera_holder",
@@ -594,16 +595,8 @@ def pose_compose(parent, child):
 
 
 def planning_to_gazebo(pose):
-    # База робота в Gazebo смещена относительно кадра планирования world.
-    return [
-        pose[0] + BASE_XYZ[0],
-        pose[1] + BASE_XYZ[1],
-        pose[2] + BASE_XYZ[2],
-        pose[3],
-        pose[4],
-        pose[5],
-        pose[6],
-    ]
+    # База робота в Gazebo смещена в (+0.25, 0, 0.79) и повёрнута на yaw π.
+    return pose_compose([*BASE_XYZ, *BASE_QUAT], pose)
 
 
 def quat_angle(a, b):
@@ -1595,6 +1588,12 @@ def test_static_table_in_planning_scene_once_without_robot_duplicates(
     ), f"В Planning Scene нет геометрии столешницы: {planning['table_primitives']}"
     assert planning["table_pose"] is not None, planning
     assert len(data["gazebo_table"]) == 1, data["gazebo_table"]
+    table_pose = data["gazebo_table"][0]["pose"]
+    assert max(abs(table_pose[0]), abs(table_pose[1])) <= 1e-3, table_pose
+    assert abs(table_pose[2] + 0.007) <= 1e-3, table_pose
+    assert abs(table_pose[5]) >= 0.9999 and abs(table_pose[6]) <= 1e-3, (
+        f"Стол в Gazebo должен быть повёрнут на 180° вокруг Z: {table_pose}"
+    )
     assert len({obj_id for obj_id in planning["world_ids"]}) == len(planning["world_ids"]), (
         f"В Planning Scene есть дубли id: {planning['world_ids']}"
     )
@@ -2032,15 +2031,17 @@ def test_consistency_bridge_loss_and_world_reset(
 
 
 def planning_to_gazebo_from_list(pose: list[float]) -> list[float]:
-    """Переводит позу планирования в кадр Gazebo для проверки в тесте."""
+    """Переводит позу планирования в кадр Gazebo (база: +0.25, yaw π)."""
+    x, y, z, qx, qy, qz, qw = (float(v) for v in pose)
+    # Rz(π) переводит (x, y) в (−x, −y); q_base * q_pose = (−qy, qx, qw, −qz).
     return [
-        pose[0] + BASE_XYZ[0],
-        pose[1] + BASE_XYZ[1],
-        pose[2] + BASE_XYZ[2],
-        pose[3],
-        pose[4],
-        pose[5],
-        pose[6],
+        BASE_XYZ[0] - x,
+        BASE_XYZ[1] - y,
+        BASE_XYZ[2] + z,
+        -qy,
+        qx,
+        qw,
+        -qz,
     ]
 
 
