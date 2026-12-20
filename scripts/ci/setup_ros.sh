@@ -28,15 +28,6 @@ else
     $SUDO apt-get install -y -qq \
         ros-jazzy-ros-base python3-colcon-common-extensions \
         python3-colcon-mixin python3-rosdep
-    $SUDO install -d /etc/ros/rosdep/sources.list.d
-    if [[ -f "${ROOT_DIR}/rosdep.yaml" ]]; then
-        echo "yaml file://${ROOT_DIR}/rosdep.yaml" \
-            | $SUDO tee /etc/ros/rosdep/sources.list.d/50-kuka-local.list >/dev/null
-    fi
-    if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
-        $SUDO rosdep init
-    fi
-    rosdep update
 fi
 
 if [[ ! -f /opt/ros/jazzy/setup.bash ]]; then
@@ -44,12 +35,31 @@ if [[ ! -f /opt/ros/jazzy/setup.bash ]]; then
     exit 1
 fi
 
+# Локальный rosdep.yaml и база rosdep нужны и при первичной установке,
+# и при повторном запуске на runner с уже готовым ROS.
+$SUDO install -d /etc/ros/rosdep/sources.list.d
+if [[ -f "${ROOT_DIR}/rosdep.yaml" ]]; then
+    echo "yaml file://${ROOT_DIR}/rosdep.yaml" \
+        | $SUDO tee /etc/ros/rosdep/sources.list.d/50-kuka-local.list >/dev/null
+fi
+if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
+    $SUDO rosdep init
+fi
+rosdep update
+
 # На Ubuntu 24.04 apt-пакеты (например python3-typing-extensions) не имеют
 # pip RECORD, и rosdep install -U падает при попытке их удалить. Предварительная
 # глобальная установка от root с --ignore-installed создаёт RECORD для этих
 # пакетов; выполняется и при повторном запуске, когда ROS уже установлен.
 $SUDO pip3 install --break-system-packages --ignore-installed \
     "fastapi>=0.100.0" "starlette>=0.27.0" fastmcp
+
+# Устанавливаем зависимости пакетов из package.xml (Gazebo Harmonic, MoveIt и др.),
+# чтобы отдельные jobs проверок видели их без повторной сборки colcon.
+export PIP_BREAK_SYSTEM_PACKAGES=1
+echo "Установка зависимостей пакетов проекта через rosdep..."
+rosdep install --from-paths "${ROOT_DIR}/src" --ignore-src -r -y \
+    --rosdistro jazzy
 
 $SUDO python3 -m pip install --quiet --break-system-packages \
     pyyaml pytest httpx websockets rich ruamel.yaml

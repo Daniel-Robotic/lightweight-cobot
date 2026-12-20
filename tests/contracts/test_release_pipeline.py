@@ -866,6 +866,92 @@ def test_setup_ros_preinstalls_root_pip_packages_for_rosdep() -> None:
     )
 
 
+def test_setup_ros_installs_project_dependencies_via_rosdep() -> None:
+    """setup_ros.sh ставит зависимости package.xml через rosdep с PIP_BREAK."""
+    assert SETUP_ROS_SCRIPT.is_file(), f"Нет скрипта подготовки ROS: {SETUP_ROS_SCRIPT}"
+    text = SETUP_ROS_SCRIPT.read_text(encoding="utf-8")
+    commands = _shell_commands(text)
+    preinstall_indexes = [
+        index
+        for index, command in enumerate(commands)
+        if re.search(r"\bpip3?\s+install\b", command)
+        and "--ignore-installed" in command
+        and "fastmcp" in command
+    ]
+    install_indexes = [
+        index
+        for index, command in enumerate(commands)
+        if re.search(r"\brosdep\s+install\b", command)
+        and "--from-paths" in command
+    ]
+    assert install_indexes, "setup_ros.sh не вызывает rosdep install по src"
+    update_indexes = [
+        index
+        for index, command in enumerate(commands)
+        if re.match(r"^rosdep\s+update\b", command)
+    ]
+    export_indexes = [
+        index
+        for index, command in enumerate(commands)
+        if re.fullmatch(
+            r"export\s+PIP_BREAK_SYSTEM_PACKAGES=[\"']?1[\"']?",
+            command,
+        )
+    ]
+    for index in install_indexes:
+        command = commands[index]
+        assert "--from-paths" in command and "/src" in command, (
+            f"rosdep install должен обходить src проекта: {command}"
+        )
+        assert "ROOT_DIR" in command, (
+            f"rosdep install должен использовать абсолютный ROOT_DIR/src: {command}"
+        )
+        assert "--ignore-src" in command, (
+            f"rosdep install должен игнорировать пакеты из исходников: {command}"
+        )
+        assert re.search(r"(?:^|\s)-r(?:\s|$)", command), (
+            f"rosdep install должен продолжать при ошибках флага -r: {command}"
+        )
+        assert re.search(r"(?:^|\s)-y(?:\s|$)", command), (
+            f"rosdep install должен иметь флаг -y: {command}"
+        )
+        assert re.search(r"--rosdistro(?:=|\s+)jazzy\b", command), (
+            f"rosdep install должен явно указывать --rosdistro jazzy: {command}"
+        )
+        assert any(update < index for update in update_indexes), (
+            "rosdep install выполняется до rosdep update"
+        )
+        assert any(export < index for export in export_indexes), (
+            "Перед rosdep install не экспортируется PIP_BREAK_SYSTEM_PACKAGES=1"
+        )
+        assert any(preinstall < index for preinstall in preinstall_indexes), (
+            "root pip preinstall fastapi/starlette/fastmcp должен выполняться "
+            "до rosdep install"
+        )
+    assert preinstall_indexes and install_indexes
+    assert min(preinstall_indexes) < min(install_indexes)
+
+    top_level_lines = [
+        line for line in text.splitlines() if not line.startswith((" ", "\t"))
+    ]
+    assert any(
+        line.startswith("if ")
+        and "rosdep.yaml" in line
+        and "sources.list.d" not in line
+        for line in top_level_lines
+    ), "Регистрация локального rosdep.yaml должна выполняться вне ветки установки ROS"
+    assert any("50-kuka-local.list" in line for line in text.splitlines()), (
+        "setup_ros.sh не регистрирует локальный rosdep.yaml"
+    )
+    assert any(
+        line.startswith("if ") and "20-default.list" in line
+        for line in top_level_lines
+    ), "rosdep init должен выполняться вне ветки установки ROS с проверкой идемпотентности"
+    assert any(
+        re.match(r"^rosdep\s+update\b", line) for line in top_level_lines
+    ), "rosdep update должен выполняться вне ветки установки ROS"
+
+
 def test_setup_ros_installs_check_python_dependencies_globally() -> None:
     """Проверочные pip-зависимости ставятся в системный Python от root."""
     assert SETUP_ROS_SCRIPT.is_file(), f"Нет скрипта подготовки ROS: {SETUP_ROS_SCRIPT}"
