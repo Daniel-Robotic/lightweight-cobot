@@ -5747,13 +5747,11 @@ class MotionManager(Node):
             self._plans[plan.plan_id] = copy.deepcopy(plan)
             self._plan_order.append(plan.plan_id)
             self._plan_id = plan.plan_id
-            self._update_task_locked(
-                task_id,
-                state=MotionState.READY,
-                plan_id=plan.plan_id,
-                code=MotionCode.OK,
-                message="План сохранён",
-            )
+            # План сохранён, но задача plan_and_execute ещё не завершена:
+            # оставляем состояние PLANNING/running до перехода в EXECUTING,
+            # иначе публичный контракт успевает показать READY→succeeded
+            # до реального исполнения (гонка с ожиданием задачи).
+            self._update_task_locked(task_id, plan_id=plan.plan_id)
         with self._lock:
             existing_task = self._tasks.get(task_id)
             existing_trajectory_id = (

@@ -2346,6 +2346,13 @@ def _ensure_ready_pose(client: ApiClient) -> list[float]:
         accepted = response.json()
         task = _wait_task(client, str(accepted["task_id"]), timeout=120.0)
         assert task["state"] == "succeeded", f"Подготовительное движение не выполнено: {task}"
+        # succeeded задачи plan_and_execute допустим только после выхода
+        # Motion Manager из PLANNING/EXECUTING в IDLE/READY.
+        status = _motion_status(client)
+        assert status["state"] in ("IDLE", "READY"), (
+            "Задача подготовки помечена succeeded до завершения движения: "
+            f"state={status['state']}, task={task}"
+        )
     finally:
         client.delete(f"/api/v1/trajectories/{trajectory_id}", timeout=15.0)
     return _wait_joints_stable(client, timeout=25.0)
@@ -3306,6 +3313,14 @@ def test_12_tasks_cancel_running_motion_and_ros_loss(stack_and_api, api_without_
     tasks_list = client.get("/api/v1/tasks", timeout=15.0)
     assert tasks_list.status_code == 200 and tasks_list.json()["success"] is True
     assert isinstance(tasks_list.json()["tasks"], list)
+    active_tasks = [
+        item
+        for item in tasks_list.json()["tasks"]
+        if item.get("state") in ("queued", "running", "cancel_requested", "stopping")
+    ]
+    assert not active_tasks, (
+        f"Перед запуском задачи этапа 12 остались активные задачи: {active_tasks}"
+    )
     _assert_error(no_ros.get("/api/v1/tasks", timeout=10.0), 503)
     _assert_error(client.get("/api/v1/tasks/task-no-such", timeout=15.0), 404, "TASK_NOT_FOUND")
     _assert_error(client.get("/api/v1/tasks/task-no-such/result", timeout=15.0), 404, "TASK_NOT_FOUND")
