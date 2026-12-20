@@ -910,7 +910,6 @@ resolved = {
     "rviz": settings.digital_twin.rviz.config,
     "controller_path": settings.controller.controller_path,
     "srdf": settings.controller.moveit.srdf,
-    "endpoints": settings.web.endpoints,
     "joint_limits": settings.web.joint_limits,
 }
 print(json.dumps({
@@ -1231,7 +1230,7 @@ def test_clean_docker_workspace_and_empty_start_without_webots(
     """Чистая сборка в Docker: workspace и empty работают без Webots."""
     _check_docker_image_has_no_webots(docker_images.sim)
     web_port = _free_port()
-    profile = SRC / "iiwa_config" / "config" / "setting.yaml"
+    profile = REPO / "cobot-setting.yaml"
     setting = _write_setting(
         profile, tmp_path / f"{world}-setting.yaml", world=world, web_port=web_port
     )
@@ -1439,7 +1438,6 @@ def test_protected_trees_match_reference_and_all_resource_links_resolve(
     cli_targets = [
         REPO / "scripts" / "setup_ros2_desktop.sh",
         REPO / "scripts" / "setup_ros2_ros_base.sh",
-        REPO / "src" / "iiwa_config" / "config" / "visualization.yaml",
         REPO / "src" / "iiwa_config" / "config" / "tools.yaml",
         REPO / "src" / "iiwa_config" / "config" / "moveit" / "iiwa7.srdf",
         REPO / "src" / "iiwa_description" / "urdf" / "tools" / "tool_active.xacro",

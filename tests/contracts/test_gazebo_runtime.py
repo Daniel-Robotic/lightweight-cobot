@@ -715,9 +715,7 @@ def test_profile_points_to_installed_gazebo_workspace_world(
     empty_world = installed_world.parent / "empty.sdf"
     assert empty_world.is_file(), f"Минимальный мир empty.sdf не установлен: {empty_world}"
     root_setting = yaml.safe_load((REPO / "cobot-setting.yaml").read_text(encoding="utf-8"))
-    assert root_setting["digital_twin"]["gazebo"]["world"] == world, (
-        "cobot-setting.yaml и профиль iiwa_config должны указывать один и тот же мир Gazebo"
-    )
+    assert setting == root_setting, "Установленные настройки отличаются от cobot-setting.yaml"
 
 
 def test_unified_controller_clock_states_tf_and_trajectory(

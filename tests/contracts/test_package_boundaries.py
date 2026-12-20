@@ -41,8 +41,6 @@ RESOURCE_OWNERS = {
     "config": {
         "package": "iiwa_config",
         "paths": [
-            "config/setting.yaml",
-            "config/api_endpoints.yaml",
             "config/moveit/iiwa7.srdf",
         ],
     },
@@ -322,7 +320,6 @@ resolved = {
     "rviz": settings.digital_twin.rviz.config,
     "controller_path": settings.controller.controller_path,
     "srdf": settings.controller.moveit.srdf,
-    "endpoints": settings.web.endpoints,
     "joint_limits": settings.web.joint_limits,
     "utils_file": iiwa_utils.__file__,
     "camera": settings.digital_twin.gazebo.cameras[0],
@@ -352,6 +349,10 @@ print(json.dumps({
         assert not share_path.is_relative_to(source_root), (
             f"Пакет {package} разрешён из исходного дерева: {share_path}"
         )
+
+    installed = shares["iiwa_config"] / "config" / "setting.yaml"
+    assert not installed.is_symlink()
+    assert installed.read_bytes() == (REPO / "cobot-setting.yaml").read_bytes()
 
     # Проверяем, что каждый характерный ресурс реально установлен в share.
     for category, info in RESOURCE_OWNERS.items():

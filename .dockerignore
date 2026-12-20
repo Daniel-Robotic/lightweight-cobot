@@ -22,7 +22,6 @@ COLCON_IGNORE
 colcon_defaults.yaml
 setup.py
 install.sh
-cobot-setting.yaml
 .pytest_cache
 **/__pycache__
 **/*.pyc

@@ -1413,7 +1413,7 @@ def _validate_trace(
 
 def test_profile_and_single_stop_path_contract() -> None:
     """Профиль зафиксирован в config/moveit и согласован с joint_limits.yaml."""
-    setting_text = (SRC / "iiwa_config" / "config" / "setting.yaml").read_text(encoding="utf-8")
+    setting_text = (REPO / "cobot-setting.yaml").read_text(encoding="utf-8")
     assert "controlled_stop: pkg://iiwa_config/config/moveit/controlled_stop.yaml" in setting_text
     data = _profile()
     assert data["schema"] == "controlled-stop-profile-v1"

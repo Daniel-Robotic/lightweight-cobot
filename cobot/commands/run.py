@@ -423,7 +423,7 @@ def _check_ports(settings: Any, viewer: str, mode: str) -> None:
         services.append(("web", settings.web.host, settings.web.port, "web.port"))
     if viewer == "web" and mode == "simulation" and settings.web.enabled:
         services.append(
-            ("visualization", "0.0.0.0", inst.visualization_port(), "server.port")
+            ("visualization", "0.0.0.0", inst.visualization_port(settings), "visualization.server.port")
         )
     if settings.foxglove.enabled:
         services.append(
@@ -593,7 +593,7 @@ def _docker_command(
         web_port = int(settings.web.port)
         cmd += ["-p", f"127.0.0.1:{web_port}:{web_port}"]
     if viewer == "web" and settings.runtime.mode == "simulation" and settings.web.enabled:
-        viz_port = int(inst.visualization_port())
+        viz_port = int(inst.visualization_port(settings))
         cmd += ["-p", f"127.0.0.1:{viz_port}:{viz_port}"]
     if settings.foxglove.enabled:
         fox_port = int(settings.foxglove.port)
@@ -769,7 +769,7 @@ def run(args: argparse.Namespace) -> None:
     visualization_enabled = bool(
         viewer == "web" and mode == "simulation" and api_enabled
     )
-    viz_port = inst.visualization_port()
+    viz_port = inst.visualization_port(settings)
     browser_url = (
         f"http://127.0.0.1:{viz_port}/"
         if viewer == "web" and mode == "simulation" and api_enabled

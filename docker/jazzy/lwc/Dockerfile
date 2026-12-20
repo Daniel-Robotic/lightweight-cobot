@@ -67,6 +67,7 @@ RUN echo "yaml file:///ros2_ws/rosdep.yaml" \
 
 # Исходники физических пакетов копируются после слоя зависимостей.
 COPY src/iiwa_msgs src/iiwa_msgs
+COPY cobot-setting.yaml /ros2_ws/cobot-setting.yaml
 COPY src/iiwa_config src/iiwa_config
 COPY src/iiwa_description src/iiwa_description
 COPY src/iiwa_utils src/iiwa_utils

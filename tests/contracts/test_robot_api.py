@@ -5,7 +5,7 @@
 отдельным ROS_DOMAIN_ID и GZ_PARTITION:
 - «Контракт v1»: старые маршруты возвращают 404, /api/v1/robot/pose — реальную
   позу TCP с frame_id и временем; каталог всех 14 групп, OpenAPI на русском,
-  коды 422/404/409/503, отсутствие старых путей в api_endpoints.yaml.
+  коды 422/404/409/503, отсутствие старых путей в OpenAPI.
 - «Задачи»: отмена реально выполняющегося перемещения через tasks/{id}/cancel
   не выдаёт canceled до подтверждения остановки, затем подтверждённый canceled;
   при недоступном ROS возвращается явная ошибка 503 success=false.
@@ -136,7 +136,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
         / "share"
         / "iiwa_config"
         / "config"
-        / "api_endpoints.yaml",
+        / "setting.yaml",
         workspace_install
         / "iiwa_planning"
         / "lib"
@@ -394,14 +394,6 @@ class ApiServer:
         """Запускает сервер и ждёт /openapi.json."""
         log_path = self._run_log()
         self.current_log = log_path
-        endpoints = (
-            self.ws.install
-            / "iiwa_config"
-            / "share"
-            / "iiwa_config"
-            / "config"
-            / "api_endpoints.yaml"
-        )
         limits = (
             self.ws.install
             / "iiwa_config"
@@ -417,7 +409,6 @@ class ApiServer:
             f"source '{self.ws.install}/setup.bash'\n"
             "exec ros2 run iiwa_web iiwa_web_server --ros-args "
             f"-p host:=127.0.0.1 -p port:={self.port} "
-            f"-p endpoints_path:='{endpoints}' "
             f"-p joint_limits_path:='{limits}' "
             f"-p service_wait_timeout:={self.wait_timeout}"
         )
@@ -1034,31 +1025,16 @@ def test_01_contract_v1_old_routes_404_new_pose_and_openapi(
     _assert_cyrillic(error_props["error"].get("description", ""))
     assert "success" in error_props and "task_id" in error_props
 
-    # 6. Конфигурация api_endpoints.yaml обновлена под /api/v1 без старых путей и машинных путей.
-    endpoints_path = (
-        installed_workspace.install
-        / "iiwa_config"
-        / "share"
-        / "iiwa_config"
-        / "config"
-        / "api_endpoints.yaml"
-    )
-    text = endpoints_path.read_text(encoding="utf-8")
-    config = yaml.safe_load(text)
-    assert config["version"] == "v1"
-    assert config["base_path"] == "/api/v1"
-    assert set(config["groups"].keys()) == set(EXPECTED_CATALOG.keys())
-    assert 'path: "/robot/pose"' not in text
-    assert 'path: "/sequences/' not in text and 'path: "/trajectory/send"' not in text
+    # 6. Все теги и маршруты проверяем в опубликованной схеме.
+    assert schema["info"]["version"].startswith("1.")
+    assert len(schema["tags"]) == len(EXPECTED_CATALOG) == 14
+    assert {tag["name"] for tag in schema["tags"]} == set(EXPECTED_CATALOG)
+    for tag in schema["tags"]:
+        _assert_cyrillic(tag["description"])
+    assert all(path.startswith("/api/v1/") for path in paths)
+    text = json.dumps(schema, ensure_ascii=False)
     assert "/home/" not in text and "/opt/" not in text and "/tmp/" not in text
-    configured_routes = [
-        str(route["path"])
-        for group in config["groups"].values()
-        for route in group.get("routes", [])
-    ]
-    for path in configured_routes:
-        assert path.startswith("/api/v1/"), path
-    assert len(configured_routes) == sum(
+    assert sum(len(methods) for methods in paths.values()) == sum(
         len(methods)
         for operations in EXPECTED_CATALOG.values()
         for methods in operations.values()

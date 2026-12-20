@@ -32,7 +32,6 @@ def make_web_server_node(settings, use_sim_time: bool) -> Node:
         parameters=[{
             "host": settings.web.host,
             "port": settings.web.port,
-            "endpoints_path": settings.web.endpoints,
             "joint_limits_path": settings.web.joint_limits,
             "use_sim_time": use_sim_time,
         }],
@@ -42,15 +41,16 @@ def make_web_server_node(settings, use_sim_time: bool) -> Node:
 def make_visualization_node(
     settings,
     *,
+    setting_path: str = "",
     host: str = "",
     port: int = 0,
     use_sim_time: bool = False,
 ) -> Node:
     """Создаёт узел интерактивной сцены Gzweb без оконной среды."""
-    config_path = (
+    config_path = Path(setting_path) if setting_path else (
         Path(get_package_share_directory("iiwa_config"))
         / "config"
-        / "visualization.yaml"
+        / "setting.yaml"
     )
     if not config_path.is_file():
         raise FileNotFoundError(

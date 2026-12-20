@@ -2221,6 +2221,8 @@ def test_clean_install_share_resources_and_package_uris(
 ) -> None:
     """Меши и миры доступны из чистого share-префикса, package:// не битые."""
     ws = clean_install
+    settings = ws.install / "iiwa_config" / "share" / "iiwa_config" / "config" / "setting.yaml"
+    assert settings.read_bytes() == (REPO / "cobot-setting.yaml").read_bytes()
     code = r"""
 import json
 import pathlib

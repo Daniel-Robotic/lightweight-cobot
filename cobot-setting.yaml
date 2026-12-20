@@ -1,7 +1,4 @@
-# Пользовательская точка входа настроек запуска.
-# Приоритет: CLI выше этого файла, этот файл выше профиля iiwa_config,
-# профиль выше встроенных значений. Вложенные списки заменяются целиком.
-profile: pkg://iiwa_config/config/setting.yaml
+# Общие настройки запуска. Параметры CLI имеют приоритет.
 
 robot:
   name: "iiwa7"
@@ -48,6 +45,8 @@ controller:
     initial_positions: pkg://iiwa_config/config/moveit/initial_positions.yaml
     moveit_controllers: pkg://iiwa_config/config/moveit/moveit_controllers.yaml
     moveit_cpp: pkg://iiwa_config/config/moveit/moveit_cpp.yaml
+    controlled_stop: pkg://iiwa_config/config/moveit/controlled_stop.yaml
+    benchmark: pkg://iiwa_config/config/moveit/planning_benchmark_profile.yaml
 
 tool:
   active: "patron"            # Активный инструмент: none | patron | ... (из tools.yaml)
@@ -56,14 +55,13 @@ planning:
   pose_link: "tcp"            # TCP-линк для декартовых целей
   planning_group: "iiwa_arm"  # Группа планирования из SRDF
   default_frame: "base_link"  # Система отсчёта по умолчанию
-  default_planner: "ompl"     # Планировщик по умолчанию
+  default_planner: ""         # Скрытый планировщик по умолчанию запрещён: выбор обязателен в запросе
   planning_attempts: 3        # Число попыток планирования
 
 web:
   enabled: true
   host: "0.0.0.0"
   port: 8007
-  endpoints: pkg://iiwa_config/config/api_endpoints.yaml
   joint_limits: pkg://iiwa_config/config/moveit/joint_limits.yaml
 
 foxglove:
@@ -93,3 +91,53 @@ foxglove:
   include_hidden: false # Показывать клиенту скрытые топики и сервисы (начинаются с _)
   asset_uri_allowlist: ['^package://(?:[-\w%]+/)*[-\w%.]+\.(?:dae|fbx|glb|gltf|jpeg|jpg|mtl|obj|png|stl|tif|tiff|urdf|webp|xacro)$'] # Regex-список URI вида package://..., из которых bridge разрешает отдавать файлы-ассеты (URDF, mesh и т.п.)
   ignore_unresponsive_param_nodes: true # Не падать, если нода не отвечает на запросы параметров (защита от зависания при старте)
+
+visualization:
+  # Конфигурация интерактивной сцены в браузере (iiwa_visualization, этап 13).
+  # Клиент использует Gzweb SceneManager и WebSocket gz-launch. Мост к gz-launch
+  # работает только на чтение сцены (protos, topics-types, worlds, scene, sub,
+  # asset); управление миром и объектами идёт через /api/v1 этапа 12.
+  server:
+    host: "0.0.0.0"
+    port: 8008
+
+  gzweb:
+    # Порт плагина websocket_server из gz-launch; 0 — выбрать свободный.
+    gz_launch_port: 0
+    # Каталог установленного gz_launch_vendor; пусто — стандартный поиск.
+    gz_launch_root: ""
+    # Режим только чтения сцены: управляющие операции и сервисы запрещены.
+    read_only: true
+    allowed_operations:
+      - protos
+      - topics-types
+      - worlds
+      - scene
+      - sub
+      - unsub
+      - throttle
+      - asset
+    # Разрешённые топики чтения сцены (шаблоны fnmatch).
+    allowed_topics:
+      - "/world/*/scene/info"
+      - "/world/*/dynamic_pose/info"
+      - "/world/*/pose/info"
+    # Локальные корни ресурсов; наружу за пределы этих каталогов мост не выходит.
+    asset_roots:
+      - "pkg://iiwa_description"
+      - "pkg://iiwa_config"
+
+  ui:
+    # Команд движения манипулятора из интерфейса нет.
+    motion_commands: false
+    # Период опроса состояния симуляции и камер, мс.
+    status_poll_ms: 700
+    # Период обновления списка траекторий для предпросмотра, мс.
+    trajectory_poll_ms: 2500
+    # Частота подключения к /api/v1/ws/cameras/{id}/{stream}, мс.
+    camera_reconnect_ms: 800
+
+  gzweb_library:
+    name: "gzweb"
+    version: "3.0.2"
+    gz_launch_version: "7.1.2"

@@ -9,7 +9,6 @@ from __future__ import annotations
 from fastapi import FastAPI
 import uvicorn
 
-from .config_loader import load_api_catalog
 from .errors import install_error_handlers
 from .ros_node import get_bridge, init_ros_node, shutdown_ros_node
 from .routers import (
@@ -32,24 +31,22 @@ from .routers import (
 from .trajectory import request_motion_stop  # noqa: F401 - совместимый адаптер
 
 
-def _catalog_tags() -> list[dict[str, str]]:
-    """Формирует русские описания тегов OpenAPI из api_endpoints.yaml."""
-    try:
-        catalog = load_api_catalog()
-    except Exception:
-        catalog = {}
-    groups = catalog.get("groups", {}) if isinstance(catalog, dict) else {}
-    tags: list[dict[str, str]] = []
-    if isinstance(groups, dict):
-        for name, data in groups.items():
-            if isinstance(data, dict):
-                tags.append(
-                    {
-                        "name": str(name),
-                        "description": str(data.get("description", "")),
-                    }
-                )
-    return tags
+OPENAPI_TAGS = [
+    {"name": "system", "description": "Система: здоровье ROS-моста, сводный статус, версия, режим оборудования и диагностика."},
+    {"name": "robot", "description": "Робот: телеметрия суставов, поза TCP, пределы, фреймы TF и контроллеры привода."},
+    {"name": "motion", "description": "Движение: асинхронные задачи планирования/исполнения, единый останов, защёлка LOCKED и сброс движения."},
+    {"name": "planners", "description": "Планировщики: реестр MoveIt, конвейеры, параметры и возможности."},
+    {"name": "kinematics", "description": "Кинематика без движения робота: FK, IK, достижимость, якобиан, сингулярность и фреймы."},
+    {"name": "servo", "description": "Servo: сессия Motion Manager, команды joints/twist/pose, останов и статус."},
+    {"name": "trajectories", "description": "Траектории: импорт, версии, проверка, сглаживание, retime, экспорт и исполнение через Motion Manager."},
+    {"name": "scene", "description": "Сцена: объекты Gazebo/Planning Scene, захват, освобождение и проверка коллизий."},
+    {"name": "simulation", "description": "Симуляция: пауза, продолжение, шаг, сброс мира, скорость и объекты; в режиме real возвращает 409 SIMULATION_DISABLED."},
+    {"name": "cameras", "description": "Камеры: список, статус, RGB PNG, глубина float32, облако XYZ float32, CameraInfo, поза и управление."},
+    {"name": "tools", "description": "Инструменты: реестр tools.yaml, активный инструмент и его TCP."},
+    {"name": "positions", "description": "Именованные позиции: SRDF и пользовательское хранилище Motion Manager, включая захват текущей позы."},
+    {"name": "benchmarks", "description": "Бенчмарки: асинхронный запуск серии сравнения планировщиков, список, чтение и экспорт JSON/CSV."},
+    {"name": "tasks", "description": "Задачи: состояния queued/running/succeeded/failed/canceled, отдельный результат и отмена через единый останов."},
+]
 
 
 def create_app() -> FastAPI:
@@ -69,7 +66,7 @@ def create_app() -> FastAPI:
         openapi_url="/openapi.json",
         docs_url="/docs",
         redoc_url=None,
-        openapi_tags=_catalog_tags(),
+        openapi_tags=OPENAPI_TAGS,
     )
     install_error_handlers(app)
     for module in (

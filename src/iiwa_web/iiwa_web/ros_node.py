@@ -66,7 +66,6 @@ class CobotWebNode(Node):
 
         self.declare_parameter("host", "0.0.0.0")
         self.declare_parameter("port", 8007)
-        self.declare_parameter("endpoints_path", "")
         self.declare_parameter("joint_limits_path", "")
         self.declare_parameter("service_wait_timeout", 5.0)
 

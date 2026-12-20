@@ -440,6 +440,7 @@ def create_app(state: AppState) -> FastAPI:
             "read_only": cfg.gzweb.read_only,
             "websocket_path": "/ws/gzweb",
             "api_base": "",
+            "api": {"host": state.api.host, "port": state.api.port},
             "status_poll_ms": cfg.ui.status_poll_ms,
             "trajectory_poll_ms": cfg.ui.trajectory_poll_ms,
             "camera_reconnect_ms": cfg.ui.camera_reconnect_ms,
@@ -516,17 +517,17 @@ def _build_state(
             config_path = str(
                 Path(get_package_share_directory("iiwa_config"))
                 / "config"
-                / "visualization.yaml"
+                / "setting.yaml"
             )
         except Exception as exc:
             raise VisualizationConfigError(
-                f"Не удалось найти visualization.yaml в iiwa_config: {exc}"
+                f"Не удалось найти setting.yaml в iiwa_config: {exc}"
             ) from exc
     config = load_visualization_config(config_path)
     resolved_host = host.strip() or config.server.host
     resolved_port = int(port) if int(port) > 0 else config.server.port
     resolved_api_host = api_host.strip() or config.api.host
-    resolved_api_port = int(api_port) if int(api_port) > 0 else config.api.port
+    resolved_api_port = int(api_port) or config.api.port
     resolved_gz_root = gz_launch_root.strip() or config.gzweb.gz_launch_root
     resolved_gz_port = int(gz_launch_port) if int(gz_launch_port) > 0 else config.gzweb.gz_launch_port
 

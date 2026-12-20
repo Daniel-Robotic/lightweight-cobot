@@ -160,7 +160,6 @@ class WebCfg:
     enabled: bool
     host: str
     port: int
-    endpoints: str    # разрешённый абсолютный путь к api_endpoints.yaml
     joint_limits: str  # разрешённый абсолютный путь к joint_limits.yaml
 
 
@@ -202,6 +201,7 @@ class Settings:
     tool: ToolCfg
     web: WebCfg
     foxglove: FoxgloveCfg
+    visualization: Dict[str, Any]
 
     def to_dict(self) -> Dict[str, Any]:
         """Преобразует настройки во вложенный словарь."""
@@ -671,7 +671,6 @@ _WEB_DEFAULTS: Dict[str, Any] = {
     "enabled": False,
     "host": "0.0.0.0",
     "port": 8007,
-    "endpoints": "pkg://iiwa_config/config/api_endpoints.yaml",
     "joint_limits": "pkg://iiwa_config/config/moveit/joint_limits.yaml",
 }
 
@@ -807,11 +806,6 @@ def _parse_web(raw: Optional[Dict[str, Any]], settings_dir: str) -> WebCfg:
         enabled=_as_bool(get("enabled"), "web.enabled"),
         host=_as_str(get("host"), "web.host"),
         port=port,
-        endpoints=resolve_path(
-            _as_str(get("endpoints"), "web.endpoints"),
-            settings_dir,
-            key="web.endpoints",
-        ),
         joint_limits=resolve_path(
             _as_str(get("joint_limits"), "web.joint_limits"),
             settings_dir,
@@ -1184,6 +1178,7 @@ def build_settings(
         tool=tool,
         web=web,
         foxglove=foxglove,
+        visualization=_as_mapping(raw.get("visualization", {}), "visualization"),
     )
 
     if check_files:
@@ -1224,7 +1219,6 @@ def build_settings(
             "controller.moveit.benchmark",
         )
         if settings.web.enabled:
-            assert_file(settings.web.endpoints, "web.endpoints")
             assert_file(settings.web.joint_limits, "web.joint_limits")
         if settings.foxglove.enabled and settings.foxglove.tls:
             assert_file(settings.foxglove.certfile, "foxglove.certfile")

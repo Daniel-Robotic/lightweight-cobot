@@ -300,6 +300,7 @@ def _runtime_setup(context, *args, **kwargs):
                 settings,
                 host=visualization_host,
                 port=visualization_port,
+                setting_path=_context_value(context, "setting"),
                 use_sim_time=False,
             )
         )
@@ -403,13 +404,13 @@ def generate_launch_description():
     declare_visualization_host = DeclareLaunchArgument(
         name="visualization_host",
         default_value="",
-        description="Адрес прослушивания сцены (пусто — из visualization.yaml)",
+        description="Адрес прослушивания сцены (пусто — из раздела visualization)",
     )
 
     declare_visualization_port = DeclareLaunchArgument(
         name="visualization_port",
         default_value="",
-        description="Порт сцены iiwa_visualization (пусто — из visualization.yaml)",
+        description="Порт сцены iiwa_visualization (пусто — из раздела visualization)",
     )
 
     return LaunchDescription([

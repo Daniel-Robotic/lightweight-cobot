@@ -131,6 +131,9 @@ from iiwa_utils import setting_loader as sl
 share = pathlib.Path(get_package_share_directory("iiwa_config"))
 base = yaml.safe_load((share / "config" / "setting.yaml").read_text(encoding="utf-8"))
 assert isinstance(base, dict) and "runtime" in base, "Профиль iiwa_config должен содержать runtime"
+assert "profile" not in base and "api" not in base["visualization"]
+assert base["planning"]["default_planner"] == ""
+assert {"controlled_stop", "benchmark"} <= base["controller"]["moveit"].keys()
 assert "digital_twin" in base and "gazebo" in base["digital_twin"], (
     "Профиль iiwa_config должен содержать digital_twin.gazebo"
 )

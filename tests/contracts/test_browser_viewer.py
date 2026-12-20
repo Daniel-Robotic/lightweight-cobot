@@ -21,7 +21,7 @@
   повторяет мутации.
 - Дополнительно проверяются локальная установка ресурсов, русские подписи,
   запрет управляющих операций на мосту чтения сцены и разбор
-  visualization.yaml.
+  setting.yaml.
 """
 
 from __future__ import annotations
@@ -174,7 +174,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
         / "share"
         / "iiwa_config"
         / "config"
-        / "visualization.yaml",
+        / "setting.yaml",
         workspace_install
         / "iiwa_bringup"
         / "share"
@@ -197,7 +197,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
         SRC / "iiwa_visualization" / "setup.py",
         SRC / "iiwa_visualization" / "iiwa_visualization" / "server.py",
         SRC / "iiwa_visualization" / "iiwa_visualization" / "web" / "app.js",
-        SRC / "iiwa_config" / "config" / "visualization.yaml",
+        REPO / "cobot-setting.yaml",
     ]
     missing = [str(path) for path in expected_sources if not path.is_file()]
     if missing:
@@ -375,7 +375,7 @@ def _write_setting(
     world: Optional[str] = None,
     cameras: Optional[list[dict]] = None,
     web_enabled: bool = False,
-    web_port: int = 8007,
+    web_port: Optional[int] = None,
     web_host: str = "127.0.0.1",
 ) -> Path:
     """Создаёт корневой файл настроек для браузерной сессии."""
@@ -384,7 +384,8 @@ def _write_setting(
     data["foxglove"]["enabled"] = False
     data["web"]["enabled"] = bool(web_enabled)
     data["web"]["host"] = web_host
-    data["web"]["port"] = int(web_port)
+    if web_port is not None:
+        data["web"]["port"] = int(web_port)
     if world is not None:
         data["digital_twin"]["gazebo"]["world"] = world
     if cameras is not None:
@@ -527,14 +528,6 @@ class ApiServer:
         self.log_handle = None
 
     def start(self, timeout: float = 25.0) -> None:
-        endpoints = (
-            self.ws.install
-            / "iiwa_config"
-            / "share"
-            / "iiwa_config"
-            / "config"
-            / "api_endpoints.yaml"
-        )
         limits = (
             self.ws.install
             / "iiwa_config"
@@ -550,7 +543,6 @@ class ApiServer:
             f"source '{self.ws.install}/setup.bash'\n"
             "exec ros2 run iiwa_web iiwa_web_server --ros-args "
             f"-p host:=127.0.0.1 -p port:={self.port} "
-            f"-p endpoints_path:='{endpoints}' "
             f"-p joint_limits_path:='{limits}' "
             "-p service_wait_timeout:=5.0"
         )
@@ -614,13 +606,8 @@ class VizServer:
         self.log_handle = None
 
     def start(self, timeout: float = 25.0) -> dict:
-        config = (
-            self.ws.install
-            / "iiwa_config"
-            / "share"
-            / "iiwa_config"
-            / "config"
-            / "visualization.yaml"
+        config = _write_setting(
+            self.ws, self.log_path.with_suffix(".yaml"), web_enabled=True, web_port=self.api_port
         )
         command = (
             "set -e\n"
@@ -628,7 +615,6 @@ class VizServer:
             f"source '{self.ws.install}/setup.bash'\n"
             "exec ros2 run iiwa_visualization iiwa_visualization_server --ros-args "
             f"-p host:={self.host} -p port:={self.port} "
-            f"-p api_host:=127.0.0.1 -p api_port:={self.api_port} "
             f"-p config_path:='{config}' "
             f"-p gz_launch_root:='{self.gz_launch_root}' "
             "-p gz_launch_port:=0 -p use_sim_time:=false"
@@ -1326,6 +1312,7 @@ def test_minimal_scene_patron_tf_two_positions_and_launch_integration(
             message="готовность узла iiwa_visualization из launch",
         )
         assert health["gz_launch"]["ready"] is True, health
+        assert health["api"] == {"host": "127.0.0.1", "port": api_port}
         browser = BrowserSession(
             f"http://127.0.0.1:{viz_port}/",
             tmp / "chrome_profile",
@@ -1431,8 +1418,22 @@ assets = {
     else 0,
     "version": (web / "vendor" / "VERSION.txt").is_file(),
 }
-config_path = cshare / "config" / "visualization.yaml"
+config_path = cshare / "config" / "setting.yaml"
 config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+import tempfile
+from iiwa_visualization.config import VisualizationConfigError, load_visualization_config
+
+with tempfile.TemporaryDirectory() as tmp:
+    candidate = pathlib.Path(tmp) / "cobot-setting.yaml"
+    for port in (None, False, 0, -1, 65536, 1.5, "порт"):
+        invalid = {**config, "web": {**config["web"], "port": port}}
+        candidate.write_text(yaml.safe_dump(invalid, allow_unicode=True), encoding="utf-8")
+        try:
+            load_visualization_config(str(candidate))
+        except VisualizationConfigError as exc:
+            assert "web.port" in str(exc) and any("а" <= c <= "я" for c in str(exc))
+        else:
+            raise AssertionError(f"Допущен неверный web.port: {port!r}")
 print(json.dumps({
     "share": str(vshare),
     "config_path": str(config_path),
@@ -1457,7 +1458,8 @@ print(json.dumps({
     ).read_text(encoding="utf-8")
     assert "gzweb 3.0.2" in version_text, version_text
     assert "gz-launch" in version_text
-    config = data["config"]
+    config = data["config"]["visualization"]
+    assert "api" not in config
     assert config["ui"]["motion_commands"] is False, config
     assert config["gzweb"]["read_only"] is True, config
     assert isinstance(config["gzweb"]["allowed_topics"], list), config
@@ -1557,6 +1559,7 @@ def test_overview_live_world_controls_and_pose_without_reload(viewer_stack: View
 
     # Конфигурация моста: только чтение сцены, управление — через /api/v1.
     config = httpx.get(f"{viewer_stack.viz_base}/viewer/config.json", timeout=5.0).json()
+    assert config["api"] == {"host": "127.0.0.1", "port": viewer_stack.api_port}
     assert config.get("motion_commands") is False, config
     assert config.get("read_only") is True, config
     assert config.get("gzweb_library", {}).get("name") == "gzweb", config

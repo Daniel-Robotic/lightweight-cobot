@@ -28,6 +28,7 @@ import signal
 import socket
 import subprocess
 import sys
+import termios
 import threading
 import time
 from dataclasses import dataclass
@@ -282,6 +283,7 @@ def _write_config(tmp_path: Path, **options: Any) -> Path:
     data["web"]["enabled"] = bool(options.get("web_enabled", True))
     data["web"]["port"] = int(options.get("web_port", _free_port()))
     data["web"]["host"] = "127.0.0.1"
+    data["visualization"]["server"]["port"] = _free_port()
     data["foxglove"]["enabled"] = bool(options.get("foxglove_enabled", False))
     data["foxglove"]["port"] = int(options.get("foxglove_port", _free_port()))
     if "cameras_enabled" in options:
@@ -547,7 +549,9 @@ def test_no_questions_default_is_local_web_and_headless_keeps_cameras(
         assert req["visualization"]["enabled"] is True
         assert req["browser"]["should_open"] is True
         assert req["browser"]["url"], "Web-режим должен иметь адрес браузера"
-        assert req["browser"]["url"].startswith("http://127.0.0.1:")
+        visualization = yaml.safe_load(before)["visualization"]
+        assert req["effective_settings"]["visualization"] == visualization
+        assert req["browser"]["url"] == f"http://127.0.0.1:{visualization['server']['port']}/"
         stop = _run_cli(env, "stop")
         assert stop.returncode == 0, stop.stdout + stop.stderr
     finally:
@@ -767,8 +771,14 @@ def test_modes_interactive_menu_asks_all_questions_and_keeps_config(
     try:
         # Семь значений по умолчанию: среда, режим, визуализация, API,
         # обе камеры, RViz, Foxglove.
-        for _ in range(7):
-            time.sleep(0.25)
+        # tty.setraw сбрасывает ранний ввод: ждём вопроса и готовности терминала.
+        deadline = time.monotonic() + 15.0
+        for prompt in ("Среда", "Режим", "Визуализац", "API", "камер", "Включить RViz", "Foxglove"):
+            while prompt not in "".join(chunks) or termios.tcgetattr(master)[3] & termios.ICANON:
+                assert proc.poll() is None and time.monotonic() < deadline, (
+                    f"Не дождались вопроса {prompt!r}:\n{''.join(chunks)[-1200:]}"
+                )
+                time.sleep(0.02)
             os.write(master, b"\r")
         _wait_file(ready, timeout=15.0)
         data = _read_record(record)

@@ -106,11 +106,13 @@ def _as_bool(value: Any, key: str, default: bool) -> bool:
     )
 
 
-def _as_int(value: Any, key: str, default: int, *, minimum: int = 0, maximum: Optional[int] = None) -> int:
+def _as_int(value: Any, key: str, default: Optional[int], *, minimum: int = 0, maximum: Optional[int] = None) -> int:
     """Читает целое значение в допустимом диапазоне."""
     if value is None:
-        return int(default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if default is None:
+            raise VisualizationConfigError(f"Не задана настройка {key}")
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
         raise VisualizationConfigError(
             f"Настройка '{key}' должна быть целым числом, получено: {value!r}"
         )
@@ -136,7 +138,7 @@ def _as_str_list(value: Any, key: str) -> List[str]:
 
 
 def load_visualization_config(path: str) -> VisualizationConfig:
-    """Загружает visualization.yaml и проверяет обязательные ограничения."""
+    """Загружает раздел visualization и проверяет обязательные ограничения."""
     config_path = Path(path)
     if not config_path.is_file():
         raise VisualizationConfigError(
@@ -148,10 +150,11 @@ def load_visualization_config(path: str) -> VisualizationConfig:
         raise VisualizationConfigError(
             f"Не удалось прочитать YAML настроек визуализации '{config_path}': {exc}"
         ) from exc
-    root = _require_mapping(raw, "visualization")
+    settings = _require_mapping(raw, "настройки")
+    root = _require_mapping(settings.get("visualization"), "visualization")
 
     server_raw = _require_mapping(root.get("server"), "server")
-    api_raw = _require_mapping(root.get("api"), "api")
+    web = _require_mapping(settings.get("web"), "web")
     gzweb_raw = _require_mapping(root.get("gzweb"), "gzweb")
     ui_raw = _require_mapping(root.get("ui"), "ui")
     lib_raw = _require_mapping(root.get("gzweb_library"), "gzweb_library")
@@ -161,8 +164,8 @@ def load_visualization_config(path: str) -> VisualizationConfig:
         port=_as_int(server_raw.get("port"), "server.port", 8008, minimum=1, maximum=65535),
     )
     api = ApiConfig(
-        host=_as_str(api_raw.get("host"), "api.host", "127.0.0.1") or "127.0.0.1",
-        port=_as_int(api_raw.get("port"), "api.port", 8007, minimum=1, maximum=65535),
+        host="127.0.0.1",
+        port=_as_int(web.get("port"), "web.port", None, minimum=1, maximum=65535),
     )
     allowed_ops = _as_str_list(
         gzweb_raw.get("allowed_operations"), "gzweb.allowed_operations"

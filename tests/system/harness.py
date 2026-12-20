@@ -312,22 +312,10 @@ def write_setting(
     cameras: bool = True,
     world: Optional[str] = None,
 ) -> Path:
-    """Создаёт тестовый файл настроек на основе установленного профиля."""
-    source = (
-        REPO
-        / "install"
-        / "iiwa_config"
-        / "share"
-        / "iiwa_config"
-        / "config"
-        / "setting.yaml"
-    )
-    assert source.is_file(), (
-        f"Нет установленного профиля настроек: {source}. "
-        "Выполните colcon build --mixin release."
-    )
+    """Создаёт тестовый файл настроек на основе общего файла проекта."""
+    source = REPO / "cobot-setting.yaml"
     data = yaml.safe_load(source.read_text(encoding="utf-8"))
-    data.pop("profile", None)
+    assert "profile" not in data
     data["runtime"]["mode"] = "simulation"
     data["runtime"]["backend"] = "local"
     data["runtime"]["viewer"] = viewer

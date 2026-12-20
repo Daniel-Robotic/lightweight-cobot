@@ -40,33 +40,9 @@ def display_available() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def visualization_port() -> int:
-    """Возвращает порт локальной сцены Gzweb из visualization.yaml."""
-    candidates = []
-    try:
-        from ament_index_python.packages import get_package_share_directory
-
-        candidates.append(
-            Path(get_package_share_directory("iiwa_config"))
-            / "config"
-            / "visualization.yaml"
-        )
-    except Exception:
-        pass
-    candidates.append(
-        PROJECT_DIR / "src" / "iiwa_config" / "config" / "visualization.yaml"
-    )
-    for path in candidates:
-        if not path.is_file():
-            continue
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            port = int((data.get("server") or {}).get("port", 8008))
-            if 0 < port < 65536:
-                return port
-        except Exception:
-            continue
-    return 8008
+def visualization_port(settings: Any) -> int:
+    """Возвращает порт сцены из эффективных настроек запуска."""
+    return int(settings.visualization.get("server", {}).get("port", 8008))
 
 
 def settings_to_yaml_text(settings: Any) -> str:

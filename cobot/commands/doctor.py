@@ -85,7 +85,7 @@ def _check_ports(settings, viewer: str, mode: str) -> List[_ISSUE]:
     if settings.web.enabled:
         checks.append(("web", settings.web.host, settings.web.port, "web.port"))
     if viewer == "web" and mode == "simulation" and settings.web.enabled:
-        checks.append(("сцена браузера", "0.0.0.0", inst.visualization_port(), "server.port"))
+        checks.append(("сцена браузера", "0.0.0.0", inst.visualization_port(settings), "visualization.server.port"))
     if settings.foxglove.enabled:
         checks.append(
             ("foxglove", settings.foxglove.address, settings.foxglove.port, "foxglove.port")
