@@ -2750,7 +2750,10 @@ def test_10_streams_ws_cameras_and_servo(stack_and_api) -> None:
             with ws_connect(
                 url, max_size=None, max_queue=16, proxy=None, open_timeout=5.0
             ) as ws:
-                while not fast_stop.is_set() and len(fast_frames[name]) < 200:
+                # Не ограничиваем число принимаемых кадров: иначе при быстром
+                # CI читатель останавливается на лимите раньше проверки
+                # продолжения потока после закрытия медленного клиента.
+                while not fast_stop.is_set():
                     try:
                         raw = ws.recv(timeout=1.0)
                     except TimeoutError:
