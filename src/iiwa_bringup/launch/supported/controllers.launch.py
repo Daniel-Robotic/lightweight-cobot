@@ -44,6 +44,10 @@ def _setup_controllers(context, *args, **kwargs):
 
         manager_timeout = max(int(math.ceil(timeout)) + 10, 15)
         switch_timeout = max(int(math.ceil(timeout)) + 5, 10)
+        # Таймаут ответа на сервисные вызовы load/configure/switch_controller:
+        # дефолт spawner 10 с мал для запуска Gazebo в CI и приводит к повтору
+        # switch_controller после успешной активации (STRICT abort).
+        service_call_timeout = max(int(math.ceil(timeout)) + 10, 20)
 
         spawner_kwargs = {}
         if controller_domain:
@@ -64,6 +68,8 @@ def _setup_controllers(context, *args, **kwargs):
                 str(manager_timeout),
                 "--switch-timeout",
                 str(switch_timeout),
+                "--service-call-timeout",
+                str(service_call_timeout),
             ],
             parameters=[{"use_sim_time": True}],
             **spawner_kwargs,

@@ -664,6 +664,7 @@ print("physical-ok")
     simulation_code = r"""
 import importlib.util
 import json
+import math
 import pathlib
 import socket
 import sys
@@ -820,6 +821,55 @@ for action in actions:
             assert any(param.get("use_sim_time") is True for param in params), (
                 f"Спавнер симуляции не использует use_sim_time=true: {params}"
             )
+
+def _spawner_timeouts(node):
+    args = [str(item) for item in getattr(node, "_Node__arguments", [])]
+    result = {}
+    for flag in (
+        "--controller-manager-timeout",
+        "--switch-timeout",
+        "--service-call-timeout",
+    ):
+        assert flag in args, f"Спавнер симуляции не задаёт {flag}: {args}"
+        index = args.index(flag)
+        assert index + 1 < len(args), f"У флага {flag} нет значения: {args}"
+        value = float(args[index + 1])
+        assert math.isfinite(value) and value > 0, (
+            f"Таймаут {flag} должен быть положительным и конечным: {value}"
+        )
+        result[flag] = value
+    return result
+
+for timeout_text in ("5", "30"):
+    timeout_ctx = LaunchContext()
+    timeout_ctx.launch_configurations.update({
+        "robot_name": "iiwa7",
+        "description": str(description_share / "urdf" / "iiwa7.urdf.xacro"),
+        "initial_positions_file": str(config_share / "config" / "moveit" / "initial_positions.yaml"),
+        "simulate": "true",
+        "simulation_timeout": timeout_text,
+    })
+    timeout_actions = controllers_launch._setup_controllers(timeout_ctx)
+    timeout_spawners = [
+        action
+        for action in timeout_actions
+        if isinstance(action, Node)
+        and getattr(action, "_Node__node_executable", "") == "spawner"
+    ]
+    assert len(timeout_spawners) == 1, (
+        f"Ожидался один spawner симуляции при simulation_timeout={timeout_text}: "
+        f"{timeout_spawners}"
+    )
+    timeouts = _spawner_timeouts(timeout_spawners[0])
+    simulation_timeout = float(timeout_text)
+    assert timeouts["--service-call-timeout"] >= simulation_timeout, (
+        f"--service-call-timeout={timeouts['--service-call-timeout']} меньше "
+        f"simulation_timeout={simulation_timeout}"
+    )
+    assert timeouts["--service-call-timeout"] >= timeouts["--switch-timeout"], (
+        "--service-call-timeout должен покрывать --switch-timeout: "
+        f"{timeouts}"
+    )
 
 # Основной launch симуляции поднимает ros_gz_sim/ros_gz_bridge и watchdog, без FRI.
 launch_ctx = LaunchContext()
