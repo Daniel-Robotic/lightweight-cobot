@@ -180,6 +180,24 @@ def _intentional_failure_installs_pytest(path: Path, workflow: Dict[str, Any]) -
     )
 
 
+def _validate_checks_use_system_python(path: Path, workflow: Dict[str, Any]) -> None:
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        return
+    checks = jobs.get("checks")
+    if not isinstance(checks, dict):
+        raise ValidationError(f"В {path} нет задания checks.")
+    for step in checks.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        uses = str(step.get("uses", ""))
+        if uses.startswith("actions/setup-python@"):
+            raise ValidationError(
+                f"В {path} задание checks не должно использовать actions/setup-python: "
+                "изолированный Python не видит apt-пакеты ROS (lark и другие)."
+            )
+
+
 def _job_has_checkout(job: Dict[str, Any]) -> bool:
     for step in job.get("steps") or []:
         if not isinstance(step, dict):
@@ -240,6 +258,7 @@ def _validate_github_release(path: Path, workflow: Dict[str, Any]) -> None:
     _validate_release_events(path, workflow)
     _validate_common_jobs(path, workflow)
     _intentional_failure_installs_pytest(path, workflow)
+    _validate_checks_use_system_python(path, workflow)
     text = path.read_text(encoding="utf-8")
     if "docker" not in text.lower():
         raise ValidationError(f"Workflow {path} не использует Docker.")
@@ -322,6 +341,7 @@ def _validate_gitverse(path: Path, workflow: Dict[str, Any]) -> None:
     _validate_release_events(path, workflow)
     _validate_common_jobs(path, workflow)
     _intentional_failure_installs_pytest(path, workflow)
+    _validate_checks_use_system_python(path, workflow)
     if _secret_refs(workflow):
         raise ValidationError(f"Workflow GitVerse {path} не должен обращаться к секретам.")
     joined = "\n".join(_strings(workflow))

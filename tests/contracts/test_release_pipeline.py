@@ -866,6 +866,71 @@ def test_setup_ros_preinstalls_root_pip_packages_for_rosdep() -> None:
     )
 
 
+def test_setup_ros_installs_check_python_dependencies_globally() -> None:
+    """Проверочные pip-зависимости ставятся в системный Python от root."""
+    assert SETUP_ROS_SCRIPT.is_file(), f"Нет скрипта подготовки ROS: {SETUP_ROS_SCRIPT}"
+    commands = _shell_commands(SETUP_ROS_SCRIPT.read_text(encoding="utf-8"))
+    expected = ("pyyaml", "pytest", "httpx", "websockets", "rich", "ruamel.yaml")
+    installs = [
+        command
+        for command in commands
+        if "pyyaml" in command
+        and "ruamel.yaml" in command
+        and re.search(r"\bpip3?\s+install\b", command)
+    ]
+    assert installs, "setup_ros.sh не устанавливает проверочные pip-пакеты"
+    for command in installs:
+        assert re.match(
+            r"^(?:\$SUDO|sudo)\s+python3\s+-m\s+pip\s+install\b",
+            command,
+        ), (
+            "Проверочные pip-пакеты должны ставиться в системный Python от root "
+            f"через $SUDO python3 -m pip: {command}"
+        )
+        assert "--break-system-packages" in command, (
+            f"Нет --break-system-packages в установке проверочных зависимостей: {command}"
+        )
+        for package in expected:
+            assert package in command, (
+                f"В установке проверочных зависимостей нет {package}: {command}"
+            )
+
+
+def test_workflow_checks_use_system_python_without_setup_python() -> None:
+    """Job checks использует системный Python с apt-пакетами ROS, не setup-python."""
+    for path in (GITHUB_WORKFLOW, GITVERSE_WORKFLOW):
+        workflow = _load_workflow(path)
+        jobs = workflow.get("jobs")
+        assert isinstance(jobs, dict), f"Нет заданий в {path}"
+        checks = jobs.get("checks")
+        assert isinstance(checks, dict), f"Нет задания checks в {path}"
+        steps = checks.get("steps")
+        assert isinstance(steps, list) and steps, f"Нет шагов checks в {path}"
+        uses = [
+            str(step.get("uses", ""))
+            for step in steps
+            if isinstance(step, dict)
+        ]
+        setup_python = [
+            item for item in uses if item.startswith("actions/setup-python@")
+        ]
+        assert not setup_python, (
+            f"Job checks в {path} не должен использовать actions/setup-python: "
+            "изолированный Python не видит apt-пакеты ROS (lark и др.)"
+        )
+        runs = [
+            str(step.get("run", ""))
+            for step in steps
+            if isinstance(step, dict)
+        ]
+        assert any("scripts/ci/setup_ros.sh" in run for run in runs), (
+            f"Job checks в {path} не подготавливает ROS 2"
+        )
+        assert any("scripts/ci/check.py" in run for run in runs), (
+            f"Job checks в {path} не запускает scripts/ci/check.py"
+        )
+
+
 def test_colcon_script_enables_pip_break_system_packages_for_rosdep() -> None:
     """rosdep install в colcon.sh получает PIP_BREAK_SYSTEM_PACKAGES=1."""
     colcon_script = REPO / "scripts" / "ci" / "colcon.sh"

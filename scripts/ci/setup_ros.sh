@@ -51,6 +51,6 @@ fi
 $SUDO pip3 install --break-system-packages --ignore-installed \
     "fastapi>=0.100.0" "starlette>=0.27.0" fastmcp
 
-python3 -m pip install --quiet --break-system-packages \
+$SUDO python3 -m pip install --quiet --break-system-packages \
     pyyaml pytest httpx websockets rich ruamel.yaml
 echo "Окружение проверок готово: ROS 2 Jazzy и Python-зависимости установлены."
