@@ -1,0 +1,22 @@
+# Прямой профиль MoveIt без Motion Manager (физический FRI и симуляция с
+# motion_manager:=false): контроллер iiwa_arm_controller находится в том же
+# графе, поэтому MoveIt обращается напрямую к его action-серверу.
+
+moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControllerManager
+
+moveit_simple_controller_manager:
+  controller_names:
+    - iiwa_arm_controller
+
+  iiwa_arm_controller:
+    type: FollowJointTrajectory
+    joints:
+      - joint1
+      - joint2
+      - joint3
+      - joint4
+      - joint5
+      - joint6
+      - joint7
+    action_ns: follow_joint_trajectory
+    default: true

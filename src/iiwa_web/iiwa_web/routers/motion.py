@@ -95,8 +95,13 @@ def _submit_motion(request: MotionRequest):
     summary="Суставное движение",
     description=(
         "Ставит в очередь Motion Manager задачу движения к семи положениям "
-        "суставов в радианах. Возвращает 202 и task_id; результат доступен "
-        "через /api/v1/tasks/{id} и /api/v1/tasks/{id}/result."
+        "joint1…joint7 в радианах (рад) в фиксированном порядке. Обязательны поля "
+        "joints, pipeline и planner; примеры допустимых пар: "
+        "pilz_industrial_motion_planner/PTP, ompl/RRTConnect, chomp/CHOMP, stomp/STOMP. "
+        "velocity_scale и acceleration_scale задаются в (0, 1]. mode=plan_only только "
+        "проверяет и сохраняет план без движения, mode=plan_and_execute исполняет его. "
+        "Успешный ответ — HTTP 202 с {task_id, state}; статус и результат читайте "
+        "через GET /api/v1/tasks/{task_id} и GET /api/v1/tasks/{task_id}/result."
     ),
 )
 def motion_joints(model: MotionJointsRequest):
@@ -118,10 +123,14 @@ def motion_joints(model: MotionJointsRequest):
     response_model=TaskAccepted,
     summary="Декартово движение к позе TCP",
     description=(
-        "Принимает целевую позу TCP в метрах и углах KUKA ABC (ZYX) в радианах, "
-        "обязательный frame_id, явный выбор pipeline/planner и масштабы в (0, 1]. "
-        "В режиме plan_only результат содержит trajectory_id для последующего "
-        "исполнения через POST /api/v1/trajectories/{id}/execute."
+        "Принимает целевую позу TCP: target.x/y/z в метрах и target.a/b/c — углы "
+        "KUKA ABC (ZYX: A — рыскание, B — тангаж, C — крен) в радианах. Обязательны "
+        "frame_id (base_link или world), pipeline и planner (например "
+        "pilz_industrial_motion_planner/LIN для линейного движения или ompl/RRTConnect "
+        "для обхода препятствий), velocity_scale и acceleration_scale в (0, 1]. "
+        "mode=plan_only сохраняет план и trajectory_id без движения; mode=plan_and_execute "
+        "исполняет через Motion Manager. Ответ HTTP 202 содержит task_id для опроса "
+        "GET /api/v1/tasks/{task_id} и /result."
     ),
 )
 def motion_pose(model: MotionPoseRequest):
@@ -144,7 +153,14 @@ def motion_pose(model: MotionPoseRequest):
     status_code=202,
     response_model=TaskAccepted,
     summary="Относительное смещение TCP",
-    description="Ставит задачу относительного смещения TCP в заданном frame_id.",
+    description=(
+        "Ставит задачу относительного смещения TCP: relative.x/y/z в метрах и "
+        "relative.a/b/c — KUKA ABC (ZYX) в радианах, обязательный frame_id "
+        "(base_link, world или tcp), явный pipeline/planner (например "
+        "pilz_industrial_motion_planner/LIN) и режим plan_only или plan_and_execute. "
+        "Возвращает HTTP 202 с task_id; статус и результат — GET /api/v1/tasks/{task_id} "
+        "и /result."
+    ),
 )
 def motion_relative(model: MotionRelativeRequest):
     """Относительное смещение TCP."""
@@ -166,7 +182,13 @@ def motion_relative(model: MotionRelativeRequest):
     status_code=202,
     response_model=TaskAccepted,
     summary="Движение в именованную позицию",
-    description="Ставит задачу движения к позиции из SRDF или хранилища Motion Manager.",
+    description=(
+        "Ставит задачу движения к именованной позиции (например home, work или "
+        "transport из SRDF либо GET /api/v1/positions). Обязательны name, pipeline и "
+        "planner (обычно pilz_industrial_motion_planner/PTP); режим plan_only или "
+        "plan_and_execute. Возвращает HTTP 202 с task_id для опроса "
+        "GET /api/v1/tasks/{task_id} и /result."
+    ),
 )
 def motion_named(model: MotionNamedRequest):
     """Движение в именованную позицию."""
@@ -187,8 +209,12 @@ def motion_named(model: MotionNamedRequest):
     response_model=TaskAccepted,
     summary="Движение по декартову пути Cartesian Path",
     description=(
-        "Ставит задачу планирования пути через точки TCP в заданном frame_id. "
-        "Планирование не исполняется автоматически в режиме plan_only."
+        "Ставит задачу планирования пути через последовательность точек TCP: "
+        "poses[].x/y/z в метрах и poses[].a/b/c — KUKA ABC (ZYX) в радианах. "
+        "Обязательны frame_id (base_link или world), pipeline и planner (например "
+        "ompl/RRTConnect, chomp/CHOMP или stomp/STOMP). mode=plan_only только строит "
+        "и проверяет план без движения; mode=plan_and_execute исполняет его. "
+        "Возвращает HTTP 202 с task_id; результат — /api/v1/tasks/{task_id}/result."
     ),
 )
 def motion_cartesian(model: MotionCartesianRequest):
@@ -215,8 +241,13 @@ def motion_cartesian(model: MotionCartesianRequest):
     response_model=TaskAccepted,
     summary="Дуговое движение CIRC",
     description=(
-        "Ставит задачу движения по дуге окружности Pilz CIRC с центром center "
-        "или промежуточной точкой intermediate и обязательным frame_id."
+        "Ставит задачу движения по дуге окружности: требуется pipeline "
+        "pilz_industrial_motion_planner и planner CIRC, обязательный frame_id "
+        "(base_link или world), target и ровно одна геометрия — center (центр "
+        "окружности) или intermediate (промежуточная точка). Координаты target, "
+        "center и intermediate задаются в метрах, ориентация — KUKA ABC (ZYX) в "
+        "радианах. Режим plan_only или plan_and_execute; ответ HTTP 202 с task_id "
+        "для GET /api/v1/tasks/{task_id} и /result."
     ),
 )
 
@@ -249,8 +280,13 @@ def motion_circular(model: MotionCircularRequest):
     response_model=TaskAccepted,
     summary="Последовательность Pilz с blending",
     description=(
-        "Ставит задачу планирования последовательности сегментов ptp/lin/circ "
-        "через выбранный явно планировщик последовательности."
+        "Ставит задачу последовательности сегментов ptp/lin/circ с blending: "
+        "обязательны pipeline pilz_industrial_motion_planner и planner SEQUENCE, "
+        "а также frame_id при наличии хотя бы одного сегмента pose. Суставные "
+        "сегменты задают joints (семь положений joint1…joint7 в радианах), "
+        "пространственные — метры и KUKA ABC (ZYX) в радианах. Режим plan_only или "
+        "plan_and_execute; ответ HTTP 202 с task_id для опроса "
+        "GET /api/v1/tasks/{task_id} и /result."
     ),
 )
 def motion_sequence(model: MotionSequenceRequest):
@@ -305,8 +341,13 @@ def motion_sequence(model: MotionSequenceRequest):
     response_model=TaskAccepted,
     summary="Параллельный расчёт кандидатов планировщиков",
     description=(
-        "Ставит задачу параллельного планирования для явно перечисленных "
-        "планировщиков без автоматического выбора победителя и без исполнения."
+        "Ставит задачу параллельного планирования для явно перечисленных полных "
+        "идентификаторов pipeline/planner_id (например "
+        "pilz_industrial_motion_planner/PTP и ompl/RRTConnect) без автоматического "
+        "выбора победителя и без исполнения движения. Цель задаётся goal_type "
+        "(joints в радианах, pose с обязательным frame_id в метрах и KUKA ABC (ZYX) "
+        "или named). Возвращает HTTP 202 с task_id; кандидаты и причины отказа — "
+        "в GET /api/v1/tasks/{task_id}/result."
     ),
 )
 def motion_parallel(model: MotionParallelRequest):

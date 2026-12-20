@@ -1,12 +1,18 @@
-# MoveIt uses this configuration for controller management
+# MoveIt использует этот профиль для управления контроллерами.
+# В профиле motion_manager:=true привод изолирован в отдельном ROS_DOMAIN_ID:
+# move_group обращается к высокоуровневому action-серверу Motion Manager.
+# MoveItSimpleControllerManager формирует имя action как <controller>/<action_ns>,
+# поэтому контроллер 'motion' и action_ns 'follow_joint_trajectory' дают
+# публичный /motion/follow_joint_trajectory. Прямой /iiwa_arm_controller/...
+# в публичном графе намеренно отсутствует.
 
 moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControllerManager
 
 moveit_simple_controller_manager:
   controller_names:
-    - iiwa_arm_controller
+    - motion
 
-  iiwa_arm_controller:
+  motion:
     type: FollowJointTrajectory
     joints:
       - joint1

@@ -116,10 +116,24 @@ class OkResponse(BaseModel):
 
 
 class TaskAccepted(ApiModel):
-    """Ответ 202 на длительную операцию: задача принята ROS-владельцем."""
+    """Ответ HTTP 202: задача принята ROS-владельцем Motion Manager.
 
-    task_id: str = Field(..., description="Идентификатор задачи ROS-владельца")
-    state: str = Field("queued", description="Начальное состояние задачи")
+    Опрашивайте GET /api/v1/tasks/{task_id} до терминального состояния
+    succeeded/failed/canceled, затем читайте результат из
+    GET /api/v1/tasks/{task_id}/result.
+    """
+
+    task_id: str = Field(
+        ...,
+        description=(
+            "Идентификатор задачи Motion Manager для опроса "
+            "GET /api/v1/tasks/{task_id} и /result"
+        ),
+    )
+    state: str = Field(
+        "queued",
+        description="Начальное состояние задачи: queued (задача в очереди Motion Manager)",
+    )
 
     model_config = ConfigDict(
         extra="forbid",
@@ -133,26 +147,68 @@ class TaskAccepted(ApiModel):
 
 
 class MotionCommon(ApiModel):
-    """Общие параметры планируемого движения."""
+    """Общие поля запроса движения: планировщик, масштабы, режим и таймаут.
+
+    Все линейные величины заданы в SI: метры, радианы, секунды. Поля pipeline
+    и planner обязательны и проверяются по реестру MoveIt; автовыбор запрещён.
+    Успешный POST возвращает HTTP 202 с task_id, состояние которого читается
+    через /api/v1/tasks/{task_id} и /result.
+    """
 
     pipeline: str = Field(
-        ..., min_length=1, description="Явно выбранный конвейер планирования MoveIt"
+        ...,
+        min_length=1,
+        description=(
+            "Обязательный явный конвейер планирования MoveIt: "
+            "pilz_industrial_motion_planner (псевдоним pilz), ompl, chomp или stomp. "
+            "Допустимые значения см. GET /api/v1/planners/pipelines."
+        ),
     )
     planner: str = Field(
-        ..., min_length=1, description="Явно выбранный планировщик внутри конвейера"
+        ...,
+        min_length=1,
+        description=(
+            "Обязательный явный планировщик внутри конвейера: для "
+            "pilz_industrial_motion_planner — PTP, LIN, CIRC или SEQUENCE; "
+            "для ompl — например RRTConnect; для chomp — CHOMP; для stomp — STOMP. "
+            "Полный реестр: GET /api/v1/planners."
+        ),
     )
     velocity_scale: float = Field(
-        0.2, gt=0.0, le=1.0, description="Масштаб скорости в диапазоне (0, 1]"
+        0.2,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Масштаб скорости в диапазоне (0, 1] от лимитов joint_limits.yaml "
+            "(0.2 — 20% максимальной скорости)"
+        ),
     )
     acceleration_scale: float = Field(
-        0.1, gt=0.0, le=1.0, description="Масштаб ускорения в диапазоне (0, 1]"
+        0.1,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Масштаб ускорения в диапазоне (0, 1] от лимитов joint_limits.yaml "
+            "(0.1 — 10% максимального ускорения)"
+        ),
     )
     mode: Literal["plan_only", "plan_and_execute"] = Field(
         "plan_only",
-        description="Режим: только план или явное планирование и исполнение",
+        description=(
+            "Режим выполнения: plan_only — только спланировать и сохранить план без "
+            "движения (в результате будут plan_id и trajectory_id); plan_and_execute — "
+            "спланировать и исполнить через Motion Manager. Оба режима возвращают 202 "
+            "и task_id для опроса /api/v1/tasks/{task_id} и /result."
+        ),
     )
     planning_time: float = Field(
-        0.0, ge=0.0, le=60.0, description="Бюджет планирования в секундах (0 — профиль)"
+        0.0,
+        ge=0.0,
+        le=60.0,
+        description=(
+            "Бюджет планирования в секундах (0 — значение профиля planning_profile.yaml; "
+            "например 2.0)"
+        ),
     )
 
     @field_validator("pipeline", "planner")
@@ -172,10 +228,22 @@ class MotionCommon(ApiModel):
 
 
 class MotionJointsRequest(MotionCommon):
-    """Суставная цель: семь положений в радианах."""
+    """Суставная цель: семь положений joint1…joint7 в радианах (рад).
+
+    Порядок значений фиксирован: joint1, joint2, joint3, joint4, joint5,
+    joint6, joint7. Положения проверяются по joint_limits.yaml. Поля pipeline
+    и planner обязательны; для суставной цели подходят pilz_industrial_motion_planner/PTP,
+    ompl/RRTConnect, chomp/CHOMP, stomp/STOMP.
+    """
 
     joints: list[float] = Field(
-        ..., min_length=7, max_length=7, description="Позиции joint1…joint7 в радианах"
+        ...,
+        min_length=7,
+        max_length=7,
+        description=(
+            "Семь целевых положений joint1…joint7 в радианах (рад) в фиксированном "
+            "порядке joint1…joint7"
+        ),
     )
 
     @field_validator("joints")
@@ -187,23 +255,38 @@ class MotionJointsRequest(MotionCommon):
         extra="forbid",
         json_schema_extra={
             "example": {
-                "joints": [0.4, -0.5, 0.8, -1.2, 0.6, 1.0, 0.3],
-                "pipeline": "pilz",
+                "joints": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
+                "pipeline": "pilz_industrial_motion_planner",
                 "planner": "PTP",
                 "velocity_scale": 0.2,
                 "acceleration_scale": 0.1,
-                "mode": "plan_only",
+                "mode": "plan_and_execute",
             }
         },
     )
 
 
 class MotionPoseRequest(MotionCommon):
-    """Декартова цель TCP с обязательным frame_id."""
+    """Декартова цель TCP: метры и углы KUKA ABC (ZYX) в радианах.
 
-    target: PoseInput = Field(..., description="Целевая поза TCP")
+    target задаёт x/y/z в метрах и a/b/c (A — рыскание, B — тангаж, C — крен,
+    порядок ZYX KUKA ABC) в радианах. Поле frame_id обязательно (обычно
+    base_link или world). Для точечного движения подходит
+    pilz_industrial_motion_planner/LIN, для обхода препятствий — ompl/RRTConnect.
+    """
+
+    target: PoseInput = Field(
+        ...,
+        description=(
+            "Целевая поза TCP: x/y/z в метрах, a/b/c — углы KUKA ABC (ZYX) в радианах"
+        ),
+    )
     frame_id: str = Field(
-        ..., min_length=1, description="Система отсчёта цели (обязательна для пространственной цели)"
+        ...,
+        min_length=1,
+        description=(
+            "Обязательная система отсчёта пространственной цели: base_link или world"
+        ),
     )
 
     model_config = ConfigDict(
@@ -219,7 +302,50 @@ class MotionPoseRequest(MotionCommon):
                     "c": 0.0,
                 },
                 "frame_id": "base_link",
-                "pipeline": "pilz",
+                "pipeline": "pilz_industrial_motion_planner",
+                "planner": "LIN",
+                "velocity_scale": 0.2,
+                "acceleration_scale": 0.1,
+                "mode": "plan_and_execute",
+            }
+        },
+    )
+
+
+class MotionRelativeRequest(MotionCommon):
+    """Относительное смещение TCP в заданном фрейме.
+
+    relative — смещение в метрах и углах KUKA ABC (ZYX) в радианах; frame_id
+    обязателен (base_link, world или tcp). Итоговая цель проверяется Motion
+    Manager по лимитам, сцене и коллизиям.
+    """
+
+    relative: PoseInput = Field(
+        ...,
+        description=(
+            "Относительное смещение TCP: метры и углы KUKA ABC (ZYX) в радианах"
+        ),
+    )
+    frame_id: str = Field(
+        ...,
+        min_length=1,
+        description="Обязательная система отсчёта смещения: base_link, world или tcp",
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "relative": {
+                    "x": 0.02,
+                    "y": 0.0,
+                    "z": 0.0,
+                    "a": 0.0,
+                    "b": 0.0,
+                    "c": 0.0,
+                },
+                "frame_id": "base_link",
+                "pipeline": "pilz_industrial_motion_planner",
                 "planner": "LIN",
                 "velocity_scale": 0.2,
                 "acceleration_scale": 0.1,
@@ -229,29 +355,84 @@ class MotionPoseRequest(MotionCommon):
     )
 
 
-class MotionRelativeRequest(MotionCommon):
-    """Относительное смещение TCP в заданном фрейме."""
+class MotionNamedRequest(MotionCommon):
+    """Именованная позиция joint1…joint7 (в радианах) из SRDF или хранилища Motion Manager."""
 
-    relative: PoseInput = Field(..., description="Относительное смещение TCP")
-    frame_id: str = Field(
-        ..., min_length=1, description="Система отсчёта относительного смещения"
+    name: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Имя именованной позиции, например home, work или transport "
+            "(положения joint1…joint7 хранятся в радианах; см. GET /api/v1/positions)"
+        ),
     )
 
-
-class MotionNamedRequest(MotionCommon):
-    """Именованная позиция из SRDF или хранилища Motion Manager."""
-
-    name: str = Field(..., min_length=1, description="Имя именованной позиции")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "name": "work",
+                "pipeline": "pilz_industrial_motion_planner",
+                "planner": "PTP",
+                "velocity_scale": 0.2,
+                "acceleration_scale": 0.1,
+                "mode": "plan_only",
+            }
+        },
+    )
 
 
 class MotionCartesianRequest(MotionCommon):
-    """Cartesian Path: последовательность декартовых точек TCP."""
+    """Cartesian Path: последовательность декартовых точек TCP в метрах.
+
+    Каждая точка содержит x/y/z в метрах и a/b/c KUKA ABC (ZYX) в радианах;
+    frame_id обязателен. Для обхода ограничений и коллизий выбирайте
+    ompl/RRTConnect, chomp/CHOMP или stomp/STOMP.
+    """
 
     poses: list[PoseInput] = Field(
-        ..., min_length=1, description="Точки декартова пути TCP"
+        ...,
+        min_length=1,
+        description=(
+            "Точки декартова пути TCP: x/y/z в метрах и a/b/c KUKA ABC (ZYX) в радианах"
+        ),
     )
     frame_id: str = Field(
-        ..., min_length=1, description="Система отсчёта точек пути"
+        ...,
+        min_length=1,
+        description="Обязательная система отсчёта точек пути: base_link или world",
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "poses": [
+                    {
+                        "x": 0.4,
+                        "y": 0.0,
+                        "z": 0.5,
+                        "a": 0.0,
+                        "b": 1.57,
+                        "c": 0.0,
+                    },
+                    {
+                        "x": 0.42,
+                        "y": 0.0,
+                        "z": 0.5,
+                        "a": 0.0,
+                        "b": 1.57,
+                        "c": 0.0,
+                    },
+                ],
+                "frame_id": "base_link",
+                "pipeline": "ompl",
+                "planner": "RRTConnect",
+                "velocity_scale": 0.2,
+                "acceleration_scale": 0.1,
+                "mode": "plan_only",
+            }
+        },
     )
 
 
@@ -293,15 +474,26 @@ class SegmentRequest(ApiModel):
 
 
 class MotionCircularRequest(MotionCommon):
-    """Дуговое движение CIRC по центру или промежуточной точке."""
+    """Дуговое движение CIRC по центру или промежуточной точке.
 
-    target: PoseInput = Field(..., description="Конечная поза дуги")
-    center: Optional[PoseInput] = Field(None, description="Центр окружности дуги")
+    Требует pilz_industrial_motion_planner/CIRC, обязательный frame_id и ровно
+    одну геометрию дуги: center (центр окружности) или intermediate
+    (промежуточная точка). Координаты в метрах, ориентация — KUKA ABC (ZYX) в радианах.
+    """
+
+    target: PoseInput = Field(
+        ..., description="Конечная поза дуги: метры и углы KUKA ABC (ZYX) в радианах"
+    )
+    center: Optional[PoseInput] = Field(
+        None, description="Центр окружности дуги: метры и углы KUKA ABC (ZYX)"
+    )
     intermediate: Optional[PoseInput] = Field(
-        None, description="Промежуточная точка дуги"
+        None, description="Промежуточная точка дуги: метры и углы KUKA ABC (ZYX)"
     )
     frame_id: str = Field(
-        ..., min_length=1, description="Система отсчёта пространственной цели дуги"
+        ...,
+        min_length=1,
+        description="Обязательная система отсчёта цели дуги: base_link или world",
     )
 
     @model_validator(mode="after")
@@ -312,15 +504,55 @@ class MotionCircularRequest(MotionCommon):
             )
         return self
 
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "target": {
+                    "x": 0.45,
+                    "y": 0.1,
+                    "z": 0.5,
+                    "a": 0.0,
+                    "b": 1.57,
+                    "c": 0.0,
+                },
+                "intermediate": {
+                    "x": 0.43,
+                    "y": 0.05,
+                    "z": 0.5,
+                    "a": 0.0,
+                    "b": 1.57,
+                    "c": 0.0,
+                },
+                "frame_id": "base_link",
+                "pipeline": "pilz_industrial_motion_planner",
+                "planner": "CIRC",
+                "velocity_scale": 0.2,
+                "acceleration_scale": 0.1,
+                "mode": "plan_only",
+            }
+        },
+    )
+
 
 class MotionSequenceRequest(MotionCommon):
-    """Последовательность сегментов Pilz с проверкой blending."""
+    """Последовательность сегментов ptp/lin/circ Pilz с проверкой blending.
+
+    Требует pipeline pilz_industrial_motion_planner и planner SEQUENCE; frame_id
+    обязателен, если хотя бы один сегмент задаёт pose. Для суставных сегментов
+    joints содержит семь положений joint1…joint7 в радианах; пространственные
+    цели — метры и KUKA ABC (ZYX) в радианах.
+    """
 
     segments: list[SegmentRequest] = Field(
-        ..., min_length=1, description="Сегменты последовательности"
+        ..., min_length=1, description="Сегменты последовательности ptp/lin/circ"
     )
     frame_id: str = Field(
-        "", description="Система отсчёта декартовых сегментов (обязательна при наличии pose)"
+        "",
+        description=(
+            "Система отсчёта декартовых сегментов (обязательна при наличии pose): "
+            "base_link или world"
+        ),
     )
 
     @model_validator(mode="after")
@@ -332,27 +564,77 @@ class MotionSequenceRequest(MotionCommon):
             )
         return self
 
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "pipeline": "pilz_industrial_motion_planner",
+                "planner": "SEQUENCE",
+                "velocity_scale": 0.2,
+                "acceleration_scale": 0.1,
+                "mode": "plan_only",
+                "segments": [
+                    {
+                        "motion": "ptp",
+                        "goal_type": "joints",
+                        "joints": [0.0, 0.0, 0.0, -0.3, 0.0, 0.3, 0.0],
+                        "blend_radius": 0.0,
+                    },
+                    {
+                        "motion": "ptp",
+                        "goal_type": "joints",
+                        "joints": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
+                        "blend_radius": 0.0,
+                    },
+                ],
+            }
+        },
+    )
+
 
 class MotionParallelRequest(ApiModel):
-    """Параллельный расчёт кандидатов для явно выбранных планировщиков."""
+    """Параллельный расчёт кандидатов для явно выбранных планировщиков.
+
+    Возвращает HTTP 202 и task_id; победитель не выбирается, движения нет.
+    planners содержит полные идентификаторы pipeline/planner_id, например
+    pilz_industrial_motion_planner/PTP, ompl/RRTConnect, chomp/CHOMP.
+    """
 
     planners: list[str] = Field(
-        ..., min_length=1, description="Идентификаторы планировщиков pipeline/planner_id"
+        ...,
+        min_length=1,
+        description=(
+            "Явные полные идентификаторы планировщиков pipeline/planner_id, "
+            "например pilz_industrial_motion_planner/PTP или ompl/RRTConnect"
+        ),
     )
     goal_type: Literal["joints", "pose", "named"] = Field(
         ..., description="Тип цели: joints, pose или named"
     )
     joints: Optional[list[float]] = Field(
-        None, min_length=7, max_length=7, description="Цель суставов в радианах"
+        None,
+        min_length=7,
+        max_length=7,
+        description="Цель суставов joint1…joint7 в радианах (рад)",
     )
-    target: Optional[PoseInput] = Field(None, description="Декартова цель TCP")
-    name: Optional[str] = Field(None, min_length=1, description="Имя именованной цели")
+    target: Optional[PoseInput] = Field(
+        None, description="Декартова цель TCP: метры и углы KUKA ABC (ZYX) в радианах"
+    )
+    name: Optional[str] = Field(
+        None, min_length=1, description="Имя именованной цели из SRDF или хранилища"
+    )
     frame_id: Optional[str] = Field(
-        None, min_length=1, description="Система отсчёта декартовой цели"
+        None,
+        min_length=1,
+        description="Обязательная система отсчёта декартовой цели: base_link или world",
     )
-    velocity_scale: float = Field(0.2, gt=0.0, le=1.0, description="Масштаб скорости")
-    acceleration_scale: float = Field(0.1, gt=0.0, le=1.0, description="Масштаб ускорения")
-    timeout: float = Field(0.0, ge=0.0, le=60.0, description="Таймаут кандидатов [с]")
+    velocity_scale: float = Field(
+        0.2, gt=0.0, le=1.0, description="Масштаб скорости в диапазоне (0, 1]"
+    )
+    acceleration_scale: float = Field(
+        0.1, gt=0.0, le=1.0, description="Масштаб ускорения в диапазоне (0, 1]"
+    )
+    timeout: float = Field(0.0, ge=0.0, le=60.0, description="Таймаут кандидатов в секундах (0 — профиль)")
 
     @field_validator("planners")
     @classmethod
@@ -380,6 +662,23 @@ class MotionParallelRequest(ApiModel):
             if not self.name:
                 raise ValueError("Для цели named требуется имя name")
         return self
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "planners": [
+                    "pilz_industrial_motion_planner/PTP",
+                    "ompl/RRTConnect",
+                ],
+                "goal_type": "joints",
+                "joints": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
+                "velocity_scale": 0.2,
+                "acceleration_scale": 0.1,
+                "timeout": 5.0,
+            }
+        },
+    )
 
 
 class ReasonRequest(ApiModel):
@@ -701,4 +1000,10 @@ class BenchmarkRunRequest(ApiModel):
 class TaskCancelRequest(ApiModel):
     """Запрос отмены задачи через единый останов Motion Manager."""
 
-    reason: str = Field("", description="Русская причина отмены")
+    reason: str = Field(
+        "",
+        description=(
+            "Русская причина отмены; отмена выполняется контролируемым остановом "
+            "Motion Manager, а не прямой командой контроллеру"
+        ),
+    )

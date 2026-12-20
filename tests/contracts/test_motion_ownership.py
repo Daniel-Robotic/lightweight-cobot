@@ -1399,6 +1399,357 @@ print(json.dumps({
     assert data["public_subscribers"] == 0
 
 
+def test_moveit_controller_points_to_motion_manager_adapter() -> None:
+    """MoveIt SimpleControllerManager направлен на высокоуровневый action Motion Manager."""
+    config_dir = SRC / "iiwa_config" / "config" / "moveit"
+    motion_cfg = yaml.safe_load(
+        (config_dir / "moveit_controllers.yaml").read_text(encoding="utf-8")
+    )
+    simple = motion_cfg["moveit_simple_controller_manager"]
+    names = list(simple["controller_names"])
+    assert names == ["motion"], (
+        "MoveItSimpleControllerManager должен подключаться к /motion/follow_joint_trajectory "
+        f"через контроллер 'motion': {names}"
+    )
+    entry = simple["motion"]
+    assert entry["type"] == "FollowJointTrajectory"
+    assert entry["action_ns"] == "follow_joint_trajectory"
+    assert list(entry["joints"]) == [f"joint{i}" for i in range(1, 8)]
+    assert entry.get("default") is True
+
+    direct_path = config_dir / "moveit_controllers_direct.yaml"
+    assert direct_path.is_file(), (
+        "Для профиля без Motion Manager нужен отдельный moveit_controllers_direct.yaml"
+    )
+    direct_cfg = yaml.safe_load(direct_path.read_text(encoding="utf-8"))
+    direct_simple = direct_cfg["moveit_simple_controller_manager"]
+    assert "iiwa_arm_controller" in list(direct_simple["controller_names"]), (
+        "Прямой профиль без Motion Manager должен сохранять контроллер iiwa_arm_controller"
+    )
+    assert direct_simple["iiwa_arm_controller"]["action_ns"] == "follow_joint_trajectory"
+
+
+def test_moveit_follow_joint_trajectory_adapter_moves_and_respects_lock(
+    motion_session: MotionSession,
+) -> None:
+    """MoveIt /move_action и /execute_trajectory исполняются через Motion Manager и уважают LOCKED."""
+    data = _run_probe(
+        motion_session,
+        r"""
+from moveit_msgs.action import MoveGroup, ExecuteTrajectory
+from moveit_msgs.msg import Constraints, JointConstraint
+
+
+def target_from(q, delta=0.06):
+    target = list(q)
+    step = delta if q[0] <= 2.4 else -delta
+    target[0] = max(-2.8, min(2.8, q[0] + step))
+    return target
+
+
+def wait_idle(timeout=40.0):
+    assert wait_until(
+        lambda: motion_status().state in ("IDLE", "READY"),
+        timeout,
+        message="IDLE после движения через MoveIt",
+    ), (motion_status().state, motion_status().code, motion_status().message)
+
+
+def move_group_goal(q_target, plan_only=False, timeout=60.0):
+    goal = MoveGroup.Goal()
+    goal.request.group_name = "iiwa_arm"
+    goal.request.num_planning_attempts = 1
+    goal.request.allowed_planning_time = 5.0
+    goal.request.max_velocity_scaling_factor = 0.3
+    goal.request.max_acceleration_scaling_factor = 0.2
+    goal.request.pipeline_id = "pilz_industrial_motion_planner"
+    goal.request.planner_id = "PTP"
+    constraints = Constraints()
+    for name, value in zip(JOINTS, q_target):
+        constraints.joint_constraints.append(
+            JointConstraint(
+                joint_name=name,
+                position=float(value),
+                tolerance_above=1e-3,
+                tolerance_below=1e-3,
+                weight=1.0,
+            )
+        )
+    goal.request.goal_constraints = [constraints]
+    goal.planning_options.plan_only = bool(plan_only)
+    return call_action(MoveGroup, "/move_action", goal, timeout=timeout)
+
+
+reset_idle_unlocked()
+assert wait_scene_consistent(20.0), "Сцена не согласована"
+
+adapter = ActionClient(node, FollowJointTrajectory, "/motion/follow_joint_trajectory")
+assert adapter.wait_for_server(timeout_sec=10.0), (
+    "Нет action-сервера /motion/follow_joint_trajectory, MoveIt не сможет исполнять план"
+)
+direct = ActionClient(node, FollowJointTrajectory, "/iiwa_arm_controller/follow_joint_trajectory")
+assert not direct.wait_for_server(timeout_sec=1.0), "Прямой action-сервер контроллера виден публично"
+assert node.count_subscribers("/iiwa_arm_controller/joint_trajectory") == 0
+
+q0 = wait_joints_stable()
+drive0 = int(motion_status().drive_command_count)
+target1 = target_from(q0)
+
+# 1. /move_action (Plan & Execute в RViz MotionPlanning) реально двигает робота.
+transport, result = move_group_goal(target1)
+assert transport.get("accepted"), f"Цель /move_action не принята: {transport}"
+assert result is not None, f"/move_action не вернул результат: {transport}"
+assert int(result.error_code.val) == 1, (
+    f"/move_action завершился ошибкой {result.error_code.val}"
+)
+wait_idle()
+q1 = wait_joints_stable()
+drive1 = int(motion_status().drive_command_count)
+assert drive1 > drive0, f"Счётчик команд привода не вырос: {drive0} -> {drive1}"
+assert abs(q1[0] - target1[0]) < 0.08, (q1[0], target1[0])
+
+# 2. /execute_trajectory с планом MoveIt (Execute в RViz) тоже идёт через Motion Manager.
+target2 = target_from(q1, delta=-0.05)
+transport_plan, plan_result = move_group_goal(target2, plan_only=True)
+assert transport_plan.get("accepted") and plan_result is not None, (
+    transport_plan,
+    plan_result,
+)
+assert int(plan_result.error_code.val) == 1, (
+    f"Планирование MoveIt не выполнено: {plan_result.error_code.val}"
+)
+assert len(plan_result.planned_trajectory.joint_trajectory.points) >= 2
+drive_plan = int(motion_status().drive_command_count)
+ex_goal = ExecuteTrajectory.Goal()
+ex_goal.trajectory = plan_result.planned_trajectory
+transport_ex, result_ex = call_action(
+    ExecuteTrajectory, "/execute_trajectory", ex_goal, timeout=60.0
+)
+assert transport_ex.get("accepted"), f"Цель /execute_trajectory не принята: {transport_ex}"
+assert result_ex is not None and int(result_ex.error_code.val) == 1, (
+    f"/execute_trajectory завершился ошибкой: {getattr(result_ex, 'error_code', None)}"
+)
+wait_idle()
+q2 = wait_joints_stable()
+drive2 = int(motion_status().drive_command_count)
+assert drive2 > drive_plan, (
+    f"Исполнение /execute_trajectory не отправило команду приводу: {drive_plan} -> {drive2}"
+)
+assert abs(q2[0] - target2[0]) < 0.08, (q2[0], target2[0])
+
+# 3. В LOCKED adapter отклоняет и прямой вызов, и MoveIt, без движения и роста счётчика.
+lock_res = control("lock", "проверка блокировки MoveIt")
+assert lock_res.success and lock_res.status.state == "LOCKED"
+q_locked = joints()
+drive_locked = int(motion_status().drive_command_count)
+adapter_goal = FollowJointTrajectory.Goal()
+adapter_goal.trajectory.joint_names = JOINTS
+for time_value, values in ((0.0, list(q_locked)), (1.0, target_from(q_locked))):
+    point = JointTrajectoryPoint()
+    point.positions = [float(v) for v in values]
+    point.time_from_start.sec = int(time_value)
+    adapter_goal.trajectory.points.append(point)
+transport_lock, result_lock = call_action(
+    FollowJointTrajectory, "/motion/follow_joint_trajectory", adapter_goal, timeout=20.0
+)
+assert transport_lock.get("accepted"), transport_lock
+assert result_lock is not None and int(result_lock.error_code) != 0, result_lock
+assert has_cyrillic(result_lock.error_string), result_lock.error_string
+transport_locked, result_locked = move_group_goal(target_from(q_locked), timeout=30.0)
+assert result_locked is not None and int(result_locked.error_code.val) != 1, (
+    f"MoveIt исполнил цель в LOCKED: "
+    f"{result_locked.error_code.val if result_locked else None}"
+)
+time.sleep(0.8)
+assert int(motion_status().drive_command_count) == drive_locked, "Счётчик команд вырос в LOCKED"
+assert joint_drift(q_locked, joints()) < 0.01, "Суставы сдвинулись в LOCKED"
+assert motion_status().state == "LOCKED"
+unlock = control("unlock", "снятие блокировки после проверки MoveIt")
+assert unlock.success and unlock.status.state == "IDLE"
+print(json.dumps({
+    "moveit": "ok",
+    "drive_before": drive0,
+    "drive_after_move_group": drive1,
+    "drive_after_execute_trajectory": drive2,
+    "locked_error": result_lock.error_string,
+    "locked_moveit_error": int(result_locked.error_code.val),
+    "locked_drive": drive_locked,
+    "q_targets": [target1[0], target2[0]],
+    "q_reached": [q1[0], q2[0]],
+}, ensure_ascii=False))
+""",
+        timeout=180,
+    )
+    assert data["moveit"] == "ok"
+    assert data["drive_after_move_group"] > data["drive_before"]
+    assert data["drive_after_execute_trajectory"] > data["drive_after_move_group"]
+    assert data["locked_drive"] > 0
+
+
+def test_foxglove_joint_trajectory_topic_high_level(motion_session: MotionSession) -> None:
+    """Foxglove-топик /motion/joint_trajectory принимает одну точку как цель и явную траекторию."""
+    data = _run_probe(
+        motion_session,
+        r"""
+reset_idle_unlocked()
+assert wait_scene_consistent(20.0), "Сцена не согласована"
+assert wait_until(
+    lambda: node.count_subscribers("/motion/joint_trajectory") >= 1,
+    10.0,
+    message="подписчик Motion Manager на /motion/joint_trajectory",
+)
+assert node.count_subscribers("/iiwa_arm_controller/joint_trajectory") == 0, (
+    "В публичном графе не должно быть подписчика низкоуровневого топика JTC"
+)
+topic_pub = node.create_publisher(JointTrajectory, "/motion/joint_trajectory", 10)
+assert wait_until(
+    lambda: topic_pub.get_subscription_count() >= 1,
+    10.0,
+    message="сопряжение publisher/subscriber /motion/joint_trajectory",
+)
+
+
+def nudge(q, delta=0.06):
+    target = list(q)
+    step = delta if q[0] <= 2.4 else -delta
+    target[0] = max(-2.8, min(2.8, q[0] + step))
+    return target
+
+
+def publish_single(target, time_sec=4, joint_names=None, velocities=None):
+    msg = JointTrajectory()
+    msg.header.frame_id = ""
+    msg.joint_names = list(JOINTS if joint_names is None else joint_names)
+    point = JointTrajectoryPoint()
+    point.positions = [float(v) for v in target]
+    if velocities is not None:
+        point.velocities = [float(v) for v in velocities]
+    point.time_from_start.sec = int(time_sec)
+    point.time_from_start.nanosec = 0
+    msg.points = [point]
+    topic_pub.publish(msg)
+
+
+def wait_idle(timeout=45.0):
+    assert wait_until(
+        lambda: motion_status().state in ("IDLE", "READY"),
+        timeout,
+        message="IDLE после движения из /motion/joint_trajectory",
+    ), (motion_status().state, motion_status().code, motion_status().message)
+
+
+q0 = wait_joints_stable()
+drive0 = int(motion_status().drive_command_count)
+
+# 1. Одна точка (как в JSON пользователя): трактуется как суставная цель через планировщик Motion Manager.
+target1 = nudge(q0)
+publish_single(target1, time_sec=4)
+assert wait_until(
+    lambda: int(motion_status().drive_command_count) > drive0,
+    35.0,
+    message="реальная команда приводу после одноточечной цели",
+), (motion_status().state, motion_status().code, motion_status().message)
+wait_idle()
+assert wait_until(
+    lambda: joint_drift(target1, joints()) < 0.08,
+    20.0,
+    message="достижение суставной цели",
+), (target1, joints())
+q1 = wait_joints_stable()
+drive1 = int(motion_status().drive_command_count)
+
+# 2. Явная траектория из трёх точек (положения и время, без скоростей/ускорений).
+target2 = nudge(q1, delta=-0.05)
+msg = JointTrajectory()
+msg.header.frame_id = ""
+msg.joint_names = list(JOINTS)
+for time_value, values in (
+    (0.0, list(q1)),
+    (1.0, [(a + b) / 2.0 for a, b in zip(q1, target2)]),
+    (2.0, list(target2)),
+):
+    point = JointTrajectoryPoint()
+    point.positions = [float(v) for v in values]
+    point.time_from_start.sec = int(time_value)
+    msg.points.append(point)
+topic_pub.publish(msg)
+assert wait_until(
+    lambda: int(motion_status().drive_command_count) > drive1,
+    35.0,
+    message="реальная команда приводу после траектории",
+), (motion_status().state, motion_status().code, motion_status().message)
+wait_idle()
+assert wait_until(
+    lambda: joint_drift(target2, joints()) < 0.08,
+    20.0,
+    message="достижение конечной точки траектории",
+), (target2, joints())
+q2 = wait_joints_stable()
+drive2 = int(motion_status().drive_command_count)
+
+# 3. Одноточечная цель, совпадающая с текущим положением, не ломает планирование.
+publish_single(list(q2), time_sec=1)
+assert wait_until(
+    lambda: int(motion_status().drive_command_count) > drive2,
+    30.0,
+    message="удерживающая команда приводу для цели в текущей позе",
+), (motion_status().state, motion_status().code, motion_status().message)
+wait_idle()
+drive3 = int(motion_status().drive_command_count)
+
+# 4. Некорректный ввод отклоняется без команды приводу и движения суставов.
+bad_short = JointTrajectory()
+bad_short.joint_names = list(JOINTS[:6])
+point = JointTrajectoryPoint()
+point.positions = [0.0] * 6
+point.time_from_start.sec = 1
+bad_short.points = [point]
+topic_pub.publish(bad_short)
+publish_single(target2, time_sec=1, velocities=[0.5] * 7)
+time.sleep(1.0)
+assert int(motion_status().drive_command_count) == drive3, "Некорректный ввод отправил команду приводу"
+assert joint_drift(q2, joints()) < 0.01, "Некорректный ввод сдвинул суставы"
+
+# 5. В LOCKED топик не исполняется, счётчик не растёт, суставы не двигаются.
+lock_res = control("lock", "проверка топика в LOCKED")
+assert lock_res.success and lock_res.status.state == "LOCKED"
+q_locked = joints()
+drive_locked = int(motion_status().drive_command_count)
+publish_single(nudge(q_locked), time_sec=4)
+time.sleep(1.2)
+assert int(motion_status().drive_command_count) == drive_locked, (
+    "Топик /motion/joint_trajectory отправил команду приводу в LOCKED"
+)
+assert joint_drift(q_locked, joints()) < 0.01, "Суставы сдвинулись в LOCKED"
+assert motion_status().state == "LOCKED"
+unlock = control("unlock", "снятие блокировки после проверки топика")
+assert unlock.success and unlock.status.state == "IDLE"
+print(json.dumps({
+    "topic": "ok",
+    "drive_before": drive0,
+    "drive_after_goal": drive1,
+    "drive_after_trajectory": drive2,
+    "drive_after_hold": drive3,
+    "locked_drive": drive_locked,
+    "q_targets": [target1[0], target2[0]],
+    "q_reached": [q2[0]],
+}, ensure_ascii=False))
+""",
+        timeout=200,
+    )
+    assert data["topic"] == "ok"
+    assert data["drive_after_goal"] > data["drive_before"]
+    assert data["drive_after_trajectory"] > data["drive_after_goal"]
+    assert data["drive_after_hold"] > data["drive_after_trajectory"]
+    log_text = motion_session.log_text()
+    assert "/motion/joint_trajectory отклонена" in log_text, (
+        "Отказ топика должен попадать в журнал Motion Manager с русской причиной"
+    )
+    assert "INVALID_REQUEST" in log_text and "MOTION_LOCKED" in log_text, (
+        "Журнал должен содержать коды отказа INVALID_REQUEST и MOTION_LOCKED"
+    )
+
+
 def test_states_and_sequence_external_action_races(motion_session: MotionSession) -> None:
     """«Состояния» и профиль 08: гонка плана/Servo и sequence/внешнего action."""
     data = _run_probe(

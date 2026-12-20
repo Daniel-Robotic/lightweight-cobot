@@ -111,6 +111,12 @@ def make_motion_nodes(settings, moveit_configs, robot_description: str, use_sim_
             "stop_velocity_tolerance": 0.05,
             "stop_timeout": 5.0,
             "plan_start_tolerance": 0.02,
+            "joint_trajectory_pipeline": "pilz_industrial_motion_planner",
+            "joint_trajectory_planner": "PTP",
+            "joint_trajectory_velocity_scale": 0.3,
+            "joint_trajectory_acceleration_scale": 0.3,
+            "joint_trajectory_planning_time": 2.0,
+            "joint_trajectory_smooth_ruckig": True,
         }],
     )
 

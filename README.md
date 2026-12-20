@@ -135,6 +135,108 @@ cobot run --real
 | `cobot update` | Обновление проекта и переустановка CLI |
 | `cobot --help` | Полный список доступных команд |
 
+## REST API /api/v1
+
+В симуляции `cobot run local --simulate` запускает Motion Manager (`motion_manager:=true`) и REST API на `http://127.0.0.1:8007` (адрес и порт задаются в `web.host` и `web.port`). Все величины заданы в SI: метры, радианы, секунды. Ориентация TCP задаётся углами KUKA ABC (ZYX: A — рыскание, B — тангаж, C — крен) в радианах. Для пространственных целей обязателен `frame_id` (`base_link` или `world`). В каждом запросе движения обязательны явные `pipeline` и `planner`; автовыбор запрещён. Рабочие идентификаторы этого проекта: `pilz_industrial_motion_planner/PTP`, `pilz_industrial_motion_planner/LIN`, `pilz_industrial_motion_planner/CIRC`, `pilz_industrial_motion_planner/SEQUENCE`, `ompl/RRTConnect`, `chomp/CHOMP`, `stomp/STOMP`. Актуальный список — `GET /api/v1/planners` или `GET /api/v1/planners/pipelines`; полная схема — `/openapi.json` и `/docs`.
+
+```bash
+BASE=http://127.0.0.1:8007
+```
+
+### Состояние, суставы, поза и планировщики
+
+```bash
+curl -s "$BASE/api/v1/system/health"
+curl -s "$BASE/api/v1/motion/status"
+curl -s "$BASE/api/v1/robot/joints"
+curl -s "$BASE/api/v1/robot/pose?frame_id=base_link"
+curl -s "$BASE/api/v1/planners/pipelines"
+```
+
+### Суставное движение
+
+Обязательные поля: `joints` (семь положений `joint1…joint7` в радианах в фиксированном порядке), `pipeline`, `planner`, `mode`. Масштабы `velocity_scale` и `acceleration_scale` задаются в диапазоне `(0, 1]`. Пример ниже планирует и исполняет движение к рабочей позе `work`:
+
+```bash
+curl -s -X POST "$BASE/api/v1/motion/joints" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "joints": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
+    "pipeline": "pilz_industrial_motion_planner",
+    "planner": "PTP",
+    "velocity_scale": 0.2,
+    "acceleration_scale": 0.1,
+    "mode": "plan_and_execute"
+  }'
+```
+
+Ответ HTTP 202: `{"task_id":"task-...","state":"queued"}`. Для `mode: "plan_only"` робот не двигается, а в результате сохраняются `plan_id` и `trajectory_id`; для `mode: "plan_and_execute"` движение исполняется только Motion Manager.
+
+### Декартова поза TCP
+
+`target` содержит `x`, `y`, `z` в метрах и `a`, `b`, `c` — KUKA ABC (ZYX) в радианах; `frame_id` обязателен. Пример проверяет достижимость позы планировщиком OMPL без движения (`plan_only`):
+
+```bash
+curl -s -X POST "$BASE/api/v1/motion/pose" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "target": {"x": 0.05, "y": 0.0, "z": 1.2, "a": 0.0, "b": 0.0, "c": 0.0},
+    "frame_id": "base_link",
+    "pipeline": "ompl",
+    "planner": "RRTConnect",
+    "velocity_scale": 0.2,
+    "acceleration_scale": 0.1,
+    "mode": "plan_only"
+  }'
+```
+
+Для линейного движения к достижимой позе используйте `pipeline: "pilz_industrial_motion_planner"` и `planner: "LIN"`, для обхода препятствий — `ompl/RRTConnect`.
+
+### Ожидание задачи
+
+`POST /api/v1/motion/*` возвращает HTTP 202 с `task_id`; это постановка в очередь, а не завершение движения. Опрашивайте задачу и читайте отдельный результат:
+
+```bash
+TASK_ID=task-0123456789ab
+curl -s "$BASE/api/v1/tasks/$TASK_ID"
+curl -s "$BASE/api/v1/tasks/$TASK_ID/result"
+```
+
+Состояния задачи: `queued`, `running`, `stopping`, `cancel_requested`, затем терминальные `succeeded`, `failed` или `canceled`. Пока задача не завершена, `/result` возвращает HTTP 409 `TASK_NOT_FINISHED`. После `succeeded` в результате есть `plan_id` и `trajectory_id`; при `failed` — машинный `code` и русское `message`.
+
+### Останов и блокировка
+
+```bash
+curl -s -X POST "$BASE/api/v1/motion/stop" -H 'Content-Type: application/json' -d '{"reason": "Останов оператором"}'
+curl -s -X POST "$BASE/api/v1/motion/stop-and-lock" -H 'Content-Type: application/json' -d '{"reason": "Блокировка движения"}'
+curl -s -X POST "$BASE/api/v1/motion/reset" -H 'Content-Type: application/json' -d '{"reason": "Снятие блокировки после проверки"}'
+```
+
+`stop` выполняет контролируемый останов, `stop-and-lock` переводит Motion Manager в `LOCKED`, а `reset` снимает `LOCKED`/`FAULT` только после проверки контроллеров и покоя. В состоянии `LOCKED` любые запросы движения, включая MoveIt и топик Foxglove, отклоняются с русской причиной.
+
+## MoveIt, RViz и Foxglove
+
+В симуляции `cobot run local --simulate` (а также при явном `motion_manager:=true`) контроллер `iiwa_arm_controller` находится в изолированном домене привода. MoveIt `MoveItSimpleControllerManager` настроен в `src/iiwa_config/config/moveit/moveit_controllers.yaml` на высокоуровневый action `control_msgs/action/FollowJointTrajectory` с именем `/motion/follow_joint_trajectory`. Поэтому `/move_action` (Plan & Execute в RViz) и `/execute_trajectory` (Execute в RViz) работают через Motion Manager: цель проходит проверки владения, блокировки, лимитов, старта, сцены, коллизий и инструмента, а команда уходит контроллеру только через единый внутренний шлюз. Отмена цели и останов идут через контролируемый останов. Для профиля без Motion Manager (физический FRI и симуляция с `motion_manager:=false`) сохранён прямой профиль `moveit_controllers_direct.yaml`.
+
+Низкоуровневый топик `/iiwa_arm_controller/joint_trajectory` и прямой action `/iiwa_arm_controller/follow_joint_trajectory` намеренно отсутствуют в публичном графе: публикация в старый топик из Foxglove ничего не двигает, потому что у него нет подписчика, а контроллер изолирован. Это инвариант единоличного владения движением Motion Manager.
+
+Для управления из Foxglove Studio подключитесь к `ws://127.0.0.1:8765` (порт `foxglove.port`) и публикуйте сообщение типа `trajectory_msgs/msg/JointTrajectory` в высокоуровневый топик Motion Manager `/motion/joint_trajectory`. Одна точка трактуется как суставная цель: Motion Manager планирует её штатным планировщиком (`pilz_industrial_motion_planner/PTP` с Ruckig и проверками лимитов, старта, сцены и коллизий) и исполняет через шлюз. `time_from_start` одной точки проверяется на неотрицательность и конечность, но фактическую длительность задаёт планировщик. Точный формат JSON одной точки (позиции в радианах):
+
+```json
+{
+  "header": {"frame_id": "", "stamp": {"sec": 0, "nanosec": 0}},
+  "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"],
+  "points": [
+    {
+      "positions": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
+      "time_from_start": {"sec": 4, "nanosec": 0}
+    }
+  ]
+}
+```
+
+Если нужно задать явную траекторию, опубликуйте не менее двух точек с строго возрастающим `time_from_start`; первая точка должна совпадать с текущим положением суставов, а положение каждой точки содержит семь значений `joint1…joint7` в радианах. Траектория проходит проверки структуры, времени, лимитов, старта, сцены и коллизий (`/planning/trajectory_validate`) и исполняется только через Motion Manager. Для траектории без `velocities`/`accelerations` время между точками должно укладываться в безопасные оценки скорости и ускорения, иначе запрос отклоняется с русской причиной. Непустые `velocities`/`accelerations` в одноточечном сообщении отклоняются. Отказы и блокировка не двигают робота; причина пишется в журнал Motion Manager строкой `Траектория /motion/joint_trajectory отклонена [КОД]: причина`, а состояние доступно в `/motion/state`.
+
 ## Документация локально
 
 Для локального просмотра необходим Docker.

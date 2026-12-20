@@ -1969,6 +1969,14 @@ class MotionManager(Node):
         self.declare_parameter("controlled_stop_profile_path", "")
         self.declare_parameter("stop_trace_dir", "")
         self.declare_parameter("kinematics_path", "")
+        self.declare_parameter(
+            "joint_trajectory_pipeline", "pilz_industrial_motion_planner"
+        )
+        self.declare_parameter("joint_trajectory_planner", "PTP")
+        self.declare_parameter("joint_trajectory_velocity_scale", 0.3)
+        self.declare_parameter("joint_trajectory_acceleration_scale", 0.3)
+        self.declare_parameter("joint_trajectory_planning_time", 2.0)
+        self.declare_parameter("joint_trajectory_smooth_ruckig", True)
 
         self._planning_group = str(self.get_parameter("planning_group").value)
         self._pose_link = str(self.get_parameter("pose_link").value)
@@ -1978,6 +1986,24 @@ class MotionManager(Node):
         self._tools_path = str(self.get_parameter("tools_path").value)
         self._srdf_path = str(self.get_parameter("srdf_path").value)
         self._kinematics_path = str(self.get_parameter("kinematics_path").value)
+        self._joint_trajectory_pipeline = str(
+            self.get_parameter("joint_trajectory_pipeline").value or ""
+        ).strip()
+        self._joint_trajectory_planner = str(
+            self.get_parameter("joint_trajectory_planner").value or ""
+        ).strip()
+        self._joint_trajectory_velocity_scale = float(
+            self.get_parameter("joint_trajectory_velocity_scale").value
+        )
+        self._joint_trajectory_acceleration_scale = float(
+            self.get_parameter("joint_trajectory_acceleration_scale").value
+        )
+        self._joint_trajectory_planning_time = float(
+            self.get_parameter("joint_trajectory_planning_time").value
+        )
+        self._joint_trajectory_smooth_ruckig = bool(
+            self.get_parameter("joint_trajectory_smooth_ruckig").value
+        )
         self._tool_active_xacro_path = str(
             self.get_parameter("tool_active_xacro_path").value
         )
@@ -2166,6 +2192,13 @@ class MotionManager(Node):
             lambda msg: self._on_standard_servo("pose", msg),
             qos_state, callback_group=self._cb_group,
         )
+        self._joint_trajectory_topic_sub = self.create_subscription(
+            JointTrajectory,
+            "/motion/joint_trajectory",
+            self._on_joint_trajectory_topic,
+            qos_state,
+            callback_group=self._cb_group,
+        )
 
         self._setup_servers()
 
@@ -2292,6 +2325,15 @@ class MotionManager(Node):
             callback_group=cb,
             goal_callback=lambda _: GoalResponse.ACCEPT,
             cancel_callback=self._on_action_cancel,
+        )
+        ActionServer(
+            self,
+            FollowJointTrajectory,
+            "/motion/follow_joint_trajectory",
+            self._execute_follow_joint_trajectory_action,
+            callback_group=cb,
+            goal_callback=lambda _: GoalResponse.ACCEPT,
+            cancel_callback=self._on_follow_joint_trajectory_cancel,
         )
 
     def _load_joint_limits(self) -> dict[str, tuple[float, float]]:
@@ -2735,7 +2777,10 @@ class MotionManager(Node):
                 )
         index = {name: idx for idx, name in enumerate(names)}
         rows: list[list[float]] = []
+        times: list[float] = []
         previous_time = None
+        has_velocities = False
+        has_accelerations = False
         for point_index, point in enumerate(jt.points):
             positions = list(point.positions)
             if len(positions) != 7:
@@ -2774,18 +2819,74 @@ class MotionManager(Node):
                         f"Точка {point_index} траектории содержит нечисловое поле {field_name}",
                         [],
                     )
+            if len(list(point.velocities)) > 0:
+                has_velocities = True
+            if len(list(point.accelerations)) > 0:
+                has_accelerations = True
             point_time = (
                 float(point.time_from_start.sec) + float(point.time_from_start.nanosec) * 1e-9
             )
-            if previous_time is not None and point_time + 1e-9 < previous_time:
+            if not math.isfinite(point_time) or point_time < 0.0:
                 return (
                     False,
                     MotionCode.INVALID_PLAN,
-                    f"Время точки {point_index} траектории убывает",
+                    f"Время точки {point_index} траектории должно быть неотрицательным конечным числом",
+                    [],
+                )
+            if previous_time is not None and point_time <= previous_time + 1e-9:
+                return (
+                    False,
+                    MotionCode.INVALID_PLAN,
+                    (
+                        f"Время точки {point_index} траектории должно строго возрастать: "
+                        f"{point_time:.6f} с <= {previous_time:.6f} с"
+                    ),
                     [],
                 )
             previous_time = point_time
+            times.append(point_time)
             rows.append(ordered)
+        if not has_velocities and not has_accelerations:
+            limits = self._trajectory_limits
+            for point_index in range(1, len(rows)):
+                dt = times[point_index] - times[point_index - 1]
+                if dt <= 1e-6:
+                    return (
+                        False,
+                        MotionCode.INVALID_PLAN,
+                        f"Интервал времени перед точкой {point_index} траектории слишком мал",
+                        [],
+                    )
+                for joint_index, name in enumerate(_JOINT_NAMES):
+                    delta = abs(rows[point_index][joint_index] - rows[point_index - 1][joint_index])
+                    if delta <= 1e-9:
+                        continue
+                    average_velocity = delta / dt
+                    velocity_limit = 0.8 * float(limits["max_velocity"][joint_index])
+                    if average_velocity > velocity_limit:
+                        return (
+                            False,
+                            MotionCode.INVALID_PLAN,
+                            (
+                                f"Траектория без скоростей превышает лимит {name}: средняя скорость "
+                                f"{average_velocity:.3f} рад/с > {velocity_limit:.3f} рад/с; "
+                                "увеличьте время между точками или задайте velocities/accelerations"
+                            ),
+                            [],
+                        )
+                    acceleration_limit = 0.8 * float(limits["max_acceleration"][joint_index])
+                    estimated_acceleration = 6.0 * delta / (dt * dt)
+                    if estimated_acceleration > acceleration_limit:
+                        return (
+                            False,
+                            MotionCode.INVALID_PLAN,
+                            (
+                                f"Траектория без ускорений превышает лимит {name}: оценка ускорения "
+                                f"{estimated_acceleration:.3f} рад/с^2 > {acceleration_limit:.3f} рад/с^2; "
+                                "увеличьте время между точками или задайте velocities/accelerations"
+                            ),
+                            [],
+                        )
         return True, MotionCode.OK, "Траектория проверена", rows
 
     # ------------------------------------------------------------------
@@ -5276,6 +5377,16 @@ class MotionManager(Node):
         goal_type = str(request.goal.type or "").strip().lower()
         trajectory = None
         if goal_type == "trajectory":
+            if len(request.goal.trajectory.joint_trajectory.points) < 2:
+                return (
+                    None,
+                    MotionCode.INVALID_PLAN,
+                    "Траектория должна содержать минимум две точки: начальную и целевую",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             ok, code, message, _rows = self._validate_trajectory(request.goal.trajectory)
             if not ok:
                 return None, MotionCode.INVALID_REQUEST, message, None, None, None, None
@@ -5402,6 +5513,40 @@ class MotionManager(Node):
         ok, code, message, rows = self._validate_trajectory(trajectory)
         if not ok:
             return None, code, message, candidate, None, None, None
+        if goal_type != "trajectory" and len(trajectory.joint_trajectory.points) == 1:
+            # План из одной точки означает совпадение цели со стартом: добавляем
+            # удерживающую вторую точку, чтобы контроллер получил корректную цель.
+            first = copy.deepcopy(trajectory.joint_trajectory.points[0])
+            first.velocities = [0.0] * 7
+            first.accelerations = [0.0] * 7
+            first.time_from_start.sec = 0
+            first.time_from_start.nanosec = 0
+            hold = copy.deepcopy(first)
+            hold.time_from_start.sec = 0
+            hold.time_from_start.nanosec = 100_000_000
+            trajectory = copy.deepcopy(trajectory)
+            trajectory.joint_trajectory.points = [first, hold]
+            if candidate is not None:
+                candidate.trajectory = copy.deepcopy(trajectory)
+            rows = [list(rows[0]), list(rows[0])] if rows else rows
+        if goal_type == "trajectory":
+            spatial_ok, spatial_code, spatial_message, _index = (
+                self._validate_trajectory_message_spatial(trajectory, snapshot)
+            )
+            if not spatial_ok:
+                if isinstance(candidate, PlanCandidate):
+                    candidate.success = False
+                    candidate.code = spatial_code
+                    candidate.message = spatial_message
+                return (
+                    None,
+                    spatial_code,
+                    spatial_message,
+                    candidate,
+                    None,
+                    None,
+                    None,
+                )
         start_joints = rows[0] if rows else (self.current_joints() or [0.0] * 7)
         if request.has_start_state:
             try:
@@ -6501,14 +6646,14 @@ class MotionManager(Node):
         record.has_accelerations = bool(data.has_accelerations)
         return record
 
-    def _trajectory_validate_spatial(
+    def _validate_trajectory_message_spatial(
         self,
-        data: trajectory_store.TrajectoryData,
+        trajectory: RobotTrajectory,
         snapshot,
     ) -> tuple[bool, str, str, int]:
-        """Проверяет структуру, лимиты и коллизии траектории в planning_native."""
+        """Проверяет траекторию по лимитам и коллизиям снимка сцены в planning_native."""
         request = ValidateTrajectory.Request()
-        request.trajectory = trajectory_store.to_robot_trajectory(data)
+        request.trajectory = copy.deepcopy(trajectory)
         request.planning_scene = copy.deepcopy(snapshot.scene)
         request.group_name = self._planning_group
         response, error = self._call_service_sync(
@@ -6532,6 +6677,16 @@ class MotionManager(Node):
                 index = int(response.collision_index)
             return False, code, message, index
         return True, MotionCode.OK, str(response.message or "Траектория проверена"), 0
+
+    def _trajectory_validate_spatial(
+        self,
+        data: trajectory_store.TrajectoryData,
+        snapshot,
+    ) -> tuple[bool, str, str, int]:
+        """Проверяет структуру, лимиты и коллизии траектории в planning_native."""
+        return self._validate_trajectory_message_spatial(
+            trajectory_store.to_robot_trajectory(data), snapshot
+        )
 
     def _trajectory_recheck(self, record: TrajectoryRecord) -> tuple[bool, str, str, object]:
         """Повторно проверяет старт, структуру, лимиты, сцену, коллизии и отпечаток."""
@@ -7988,6 +8143,264 @@ class MotionManager(Node):
             daemon=True,
         ).start()
         return CancelResponse.ACCEPT
+
+    def _execute_follow_joint_trajectory_action(self, goal_handle):
+        """Action-сервер /motion/follow_joint_trajectory для MoveIt без прямого доступа к JTC."""
+        request = goal_handle.request
+        result = FollowJointTrajectory.Result()
+        result.error_code = int(FollowJointTrajectory.Result.INVALID_GOAL)
+        result.error_string = "Цель FollowJointTrajectory не выполнена Motion Manager"
+        motion = MotionRequest()
+        motion.mode = "plan_and_execute"
+        motion.source = "ros_action:follow_joint_trajectory"
+        motion.timeout = 15.0
+        motion.goal.type = "trajectory"
+        motion.goal.trajectory.joint_trajectory = copy.deepcopy(request.trajectory)
+        try:
+            outcome = self._submit_request(motion)
+        except Exception as exc:
+            message = f"Внутренняя ошибка Motion Manager при исполнении цели MoveIt: {exc}"
+            result.error_string = message
+            self.get_logger().error(message)
+            goal_handle.abort()
+            return result
+        if bool(outcome.get("success")):
+            result.error_code = int(FollowJointTrajectory.Result.SUCCESSFUL)
+            result.error_string = ""
+            goal_handle.succeed()
+            return result
+        result.error_code = int(FollowJointTrajectory.Result.INVALID_GOAL)
+        result.error_string = str(
+            outcome.get("message") or "Motion Manager отклонил цель FollowJointTrajectory"
+        )
+        cancel_requested = bool(getattr(goal_handle, "is_cancel_requested", False))
+        if cancel_requested or str(outcome.get("code") or "") == MotionCode.CANCELED:
+            goal_handle.canceled()
+        else:
+            goal_handle.abort()
+        return result
+
+    def _on_follow_joint_trajectory_cancel(self, goal_handle):
+        """Отмена цели MoveIt проходит через единый контролируемый останов."""
+        threading.Thread(
+            target=self._request_stop,
+            args=(
+                "stop",
+                "Отмена цели MoveIt FollowJointTrajectory: контролируемый останов",
+                MotionCode.CANCELED,
+            ),
+            daemon=True,
+        ).start()
+        return CancelResponse.ACCEPT
+
+    def _log_joint_trajectory_topic_rejection(self, code: str, message: str) -> None:
+        """Публикует понятную русскую причину отказа входа /motion/joint_trajectory."""
+        self._recent_rejection = {"code": str(code), "message": str(message)}
+        self.get_logger().error(
+            f"Траектория /motion/joint_trajectory отклонена [{code}]: {message}"
+        )
+
+    def _build_joint_trajectory_topic_request(self, msg: JointTrajectory):
+        """Проверяет сообщение /motion/joint_trajectory и строит MotionRequest.
+
+        Одна точка трактуется как суставная цель: Motion Manager планирует её
+        штатным планировщиком с проверкой лимитов, старта, сцены и коллизий.
+        Две и более точек задают явную траекторию с проверкой времени, лимитов,
+        скоростей/ускорений при наличии и коллизий по снимку сцены.
+        """
+        names = [str(name) for name in msg.joint_names]
+        if (
+            len(names) != len(_JOINT_NAMES)
+            or len(set(names)) != len(names)
+            or set(names) != set(_JOINT_NAMES)
+        ):
+            return (
+                None,
+                MotionCode.INVALID_REQUEST,
+                (
+                    "Список joint_names должен содержать ровно семь уникальных имён "
+                    f"joint1…joint7; получено: {names}"
+                ),
+            )
+        points = list(msg.points)
+        if not points:
+            return (
+                None,
+                MotionCode.INVALID_REQUEST,
+                "Сообщение /motion/joint_trajectory не содержит точек",
+            )
+        index = {name: position for position, name in enumerate(names)}
+        ordered_positions: list[list[float]] = []
+        ordered_velocities: list[list[float]] = []
+        ordered_accelerations: list[list[float]] = []
+        ordered_effort: list[list[float]] = []
+        times: list[float] = []
+        has_velocities = False
+        has_accelerations = False
+        for point_index, point in enumerate(points):
+            positions = list(point.positions)
+            if len(positions) != len(_JOINT_NAMES) or not all(
+                math.isfinite(float(value)) for value in positions
+            ):
+                return (
+                    None,
+                    MotionCode.INVALID_REQUEST,
+                    (
+                        f"Точка {point_index} должна содержать семь конечных положений "
+                        f"joint1…joint7 в радианах; получено {len(positions)}"
+                    ),
+                )
+            ordered_positions.append(
+                [float(positions[index[name]]) for name in _JOINT_NAMES]
+            )
+            for field_name, store, flag_name in (
+                ("velocities", ordered_velocities, "velocities"),
+                ("accelerations", ordered_accelerations, "accelerations"),
+                ("effort", ordered_effort, "effort"),
+            ):
+                values = list(getattr(point, field_name))
+                if values and len(values) != len(_JOINT_NAMES):
+                    return (
+                        None,
+                        MotionCode.INVALID_REQUEST,
+                        (
+                            f"Точка {point_index} содержит {len(values)} значений {field_name} "
+                            "вместо семи"
+                        ),
+                    )
+                if values and not all(math.isfinite(float(value)) for value in values):
+                    return (
+                        None,
+                        MotionCode.INVALID_REQUEST,
+                        f"Точка {point_index} содержит нечисловое значение {field_name}",
+                    )
+                ordered = (
+                    [float(values[index[name]]) for name in _JOINT_NAMES]
+                    if values
+                    else []
+                )
+                store.append(ordered)
+                if values and flag_name == "velocities":
+                    has_velocities = True
+                if values and flag_name == "accelerations":
+                    has_accelerations = True
+            time_value = (
+                float(point.time_from_start.sec)
+                + float(point.time_from_start.nanosec) * 1e-9
+            )
+            if not math.isfinite(time_value) or time_value < 0.0:
+                return (
+                    None,
+                    MotionCode.INVALID_REQUEST,
+                    (
+                        f"Время time_from_start точки {point_index} должно быть "
+                        "неотрицательным конечным числом в секундах"
+                    ),
+                )
+            if times and time_value <= times[-1] + 1e-9:
+                return (
+                    None,
+                    MotionCode.INVALID_REQUEST,
+                    (
+                        f"Время точек траектории должно строго возрастать: точка {point_index} "
+                        f"({time_value:.6f} с) не позже предыдущей ({times[-1]:.6f} с)"
+                    ),
+                )
+            times.append(time_value)
+
+        if len(points) == 1:
+            velocities = ordered_velocities[0] if ordered_velocities else []
+            accelerations = ordered_accelerations[0] if ordered_accelerations else []
+            if any(abs(value) > 1e-9 for value in velocities) or any(
+                abs(value) > 1e-9 for value in accelerations
+            ):
+                return (
+                    None,
+                    MotionCode.INVALID_REQUEST,
+                    (
+                        "Одноточечная траектория трактуется как суставная цель и требует "
+                        "нулевых скоростей и ускорений; задайте не менее двух точек "
+                        "для явной траектории"
+                    ),
+                )
+            request = MotionRequest()
+            request.mode = "plan_and_execute"
+            request.pipeline = self._joint_trajectory_pipeline
+            request.planner_id = self._joint_trajectory_planner
+            request.speed = float(self._joint_trajectory_velocity_scale)
+            request.accel_scale = float(self._joint_trajectory_acceleration_scale)
+            request.planning_time = float(self._joint_trajectory_planning_time)
+            request.timeout = max(float(self._joint_trajectory_planning_time), 15.0)
+            request.smooth_ruckig = bool(self._joint_trajectory_smooth_ruckig)
+            request.source = "ros_topic:motion/joint_trajectory:goal"
+            request.goal.type = "joints"
+            request.goal.joints = [float(value) for value in ordered_positions[0]]
+            return request, MotionCode.OK, ""
+
+        request = MotionRequest()
+        request.mode = "plan_and_execute"
+        request.source = "ros_topic:motion/joint_trajectory:trajectory"
+        request.timeout = 15.0
+        request.goal.type = "trajectory"
+        joint_trajectory = request.goal.trajectory.joint_trajectory
+        joint_trajectory.header = copy.deepcopy(msg.header)
+        joint_trajectory.joint_names = list(_JOINT_NAMES)
+        for point_index in range(len(points)):
+            item = JointTrajectoryPoint()
+            item.positions = [float(v) for v in ordered_positions[point_index]]
+            if ordered_velocities[point_index]:
+                item.velocities = [
+                    float(v) for v in ordered_velocities[point_index]
+                ]
+            if ordered_accelerations[point_index]:
+                item.accelerations = [
+                    float(v) for v in ordered_accelerations[point_index]
+                ]
+            if ordered_effort[point_index]:
+                item.effort = [float(v) for v in ordered_effort[point_index]]
+            seconds = float(times[point_index])
+            whole = int(math.floor(seconds))
+            item.time_from_start.sec = whole
+            item.time_from_start.nanosec = int(round((seconds - whole) * 1e9))
+            if item.time_from_start.nanosec >= 1_000_000_000:
+                item.time_from_start.sec += 1
+                item.time_from_start.nanosec -= 1_000_000_000
+            joint_trajectory.points.append(item)
+        return request, MotionCode.OK, ""
+
+    def _submit_joint_trajectory_topic_request(self, request: MotionRequest) -> None:
+        """Исполняет проверенный запрос топика в фоне через единый _submit_request."""
+        try:
+            outcome = self._submit_request(request)
+        except Exception as exc:
+            self._log_joint_trajectory_topic_rejection(
+                MotionCode.INVALID_REQUEST,
+                f"Внутренняя ошибка обработки траектории: {exc}",
+            )
+            return
+        if bool(outcome.get("success")):
+            self.get_logger().info(
+                "Траектория /motion/joint_trajectory выполнена: "
+                f"{outcome.get('message')} (задача {outcome.get('task_id')})"
+            )
+            return
+        self._log_joint_trajectory_topic_rejection(
+            str(outcome.get("code") or MotionCode.INVALID_REQUEST),
+            str(outcome.get("message") or "Motion Manager отклонил траекторию"),
+        )
+
+    def _on_joint_trajectory_topic(self, msg: JointTrajectory) -> None:
+        """Публичный вход Foxglove /motion/joint_trajectory через Motion Manager."""
+        request, code, message = self._build_joint_trajectory_topic_request(msg)
+        if request is None:
+            self._log_joint_trajectory_topic_rejection(code, message)
+            return
+        threading.Thread(
+            target=self._submit_joint_trajectory_topic_request,
+            args=(request,),
+            daemon=True,
+            name="motion_joint_trajectory_topic",
+        ).start()
 
     def _handle_named(self, request: MoveToNamedPose.Request, response: MoveToNamedPose.Response):
         """Сервис /cobot/move_to_named через единый Motion Manager."""

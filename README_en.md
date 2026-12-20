@@ -135,6 +135,108 @@ RViz is available in this mode; Gazebo GUI is not. See the [ServerFriRos2](doc/l
 | `cobot update` | Update the project and reinstall the CLI |
 | `cobot --help` | Show every available command |
 
+## REST API /api/v1
+
+In simulation, `cobot run local --simulate` starts Motion Manager (`motion_manager:=true`) and the REST API on `http://127.0.0.1:8007` (configured by `web.host` and `web.port`). All quantities are in SI units: metres, radians, seconds. TCP orientation uses KUKA ABC (ZYX: A — yaw, B — pitch, C — roll) in radians. Spatial goals require `frame_id` (`base_link` or `world`). Every motion request requires explicit `pipeline` and `planner`; automatic selection is forbidden. Valid IDs in this project are `pilz_industrial_motion_planner/PTP`, `pilz_industrial_motion_planner/LIN`, `pilz_industrial_motion_planner/CIRC`, `pilz_industrial_motion_planner/SEQUENCE`, `ompl/RRTConnect`, `chomp/CHOMP`, and `stomp/STOMP`. Query `GET /api/v1/planners` or `GET /api/v1/planners/pipelines` for the current list; the full schema is at `/openapi.json` and `/docs`.
+
+```bash
+BASE=http://127.0.0.1:8007
+```
+
+### State, joints, pose and planners
+
+```bash
+curl -s "$BASE/api/v1/system/health"
+curl -s "$BASE/api/v1/motion/status"
+curl -s "$BASE/api/v1/robot/joints"
+curl -s "$BASE/api/v1/robot/pose?frame_id=base_link"
+curl -s "$BASE/api/v1/planners/pipelines"
+```
+
+### Joint motion
+
+Required fields: `joints` (seven `joint1…joint7` positions in radians in fixed order), `pipeline`, `planner`, and `mode`. `velocity_scale` and `acceleration_scale` are in `(0, 1]`. The example plans and executes motion to the `work` configuration:
+
+```bash
+curl -s -X POST "$BASE/api/v1/motion/joints" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "joints": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
+    "pipeline": "pilz_industrial_motion_planner",
+    "planner": "PTP",
+    "velocity_scale": 0.2,
+    "acceleration_scale": 0.1,
+    "mode": "plan_and_execute"
+  }'
+```
+
+The response is HTTP 202: `{"task_id":"task-...","state":"queued"}`. With `mode: "plan_only"` the robot does not move and the result contains `plan_id` and `trajectory_id`; with `mode: "plan_and_execute"` motion is executed only by Motion Manager.
+
+### Cartesian TCP pose
+
+`target` contains `x`, `y`, `z` in metres and `a`, `b`, `c` in KUKA ABC (ZYX) radians; `frame_id` is required. The example validates reachability with OMPL without motion (`plan_only`):
+
+```bash
+curl -s -X POST "$BASE/api/v1/motion/pose" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "target": {"x": 0.05, "y": 0.0, "z": 1.2, "a": 0.0, "b": 0.0, "c": 0.0},
+    "frame_id": "base_link",
+    "pipeline": "ompl",
+    "planner": "RRTConnect",
+    "velocity_scale": 0.2,
+    "acceleration_scale": 0.1,
+    "mode": "plan_only"
+  }'
+```
+
+For a linear move to a reachable pose use `pipeline: "pilz_industrial_motion_planner"` and `planner: "LIN"`; for obstacle avoidance use `ompl/RRTConnect`.
+
+### Waiting for a task
+
+`POST /api/v1/motion/*` returns HTTP 202 with `task_id`; this means queued, not finished. Poll the task and read its separate result:
+
+```bash
+TASK_ID=task-0123456789ab
+curl -s "$BASE/api/v1/tasks/$TASK_ID"
+curl -s "$BASE/api/v1/tasks/$TASK_ID/result"
+```
+
+Task states are `queued`, `running`, `stopping`, `cancel_requested`, followed by terminal `succeeded`, `failed`, or `canceled`. Until the task finishes, `/result` returns HTTP 409 `TASK_NOT_FINISHED`. A successful result contains `plan_id` and `trajectory_id`; a failed result contains a machine `code` and a Russian `message`.
+
+### Stop and lock
+
+```bash
+curl -s -X POST "$BASE/api/v1/motion/stop" -H 'Content-Type: application/json' -d '{"reason": "Останов оператором"}'
+curl -s -X POST "$BASE/api/v1/motion/stop-and-lock" -H 'Content-Type: application/json' -d '{"reason": "Блокировка движения"}'
+curl -s -X POST "$BASE/api/v1/motion/reset" -H 'Content-Type: application/json' -d '{"reason": "Снятие блокировки после проверки"}'
+```
+
+`stop` performs a controlled stop, `stop-and-lock` enters `LOCKED`, and `reset` clears `LOCKED`/`FAULT` only after controller and rest checks. In `LOCKED`, all motion requests, including MoveIt and the Foxglove topic, are rejected with a Russian reason.
+
+## MoveIt, RViz and Foxglove
+
+In simulation, `cobot run local --simulate` (or an explicit `motion_manager:=true`) keeps `iiwa_arm_controller` inside the isolated drive domain. MoveIt `MoveItSimpleControllerManager` is configured in `src/iiwa_config/config/moveit/moveit_controllers.yaml` to use the high-level `control_msgs/action/FollowJointTrajectory` action `/motion/follow_joint_trajectory`. Therefore `/move_action` (Plan & Execute in RViz) and `/execute_trajectory` (Execute in RViz) run through Motion Manager: ownership, lock, limits, start state, scene, collisions, and tool checks are enforced, and commands reach the controller only through the internal gateway. Cancellation and stop use the controlled stop. The profile without Motion Manager (physical FRI and simulation with `motion_manager:=false`) keeps the direct `moveit_controllers_direct.yaml` profile.
+
+The low-level topic `/iiwa_arm_controller/joint_trajectory` and direct action `/iiwa_arm_controller/follow_joint_trajectory` are intentionally absent from the public graph: publishing to the old Foxglove topic does nothing because it has no subscriber, and the controller is isolated. This preserves Motion Manager's single-owner motion invariant.
+
+To control the robot from Foxglove Studio, connect to `ws://127.0.0.1:8765` (`foxglove.port`) and publish `trajectory_msgs/msg/JointTrajectory` on the high-level Motion Manager topic `/motion/joint_trajectory`. A single point is treated as a joint goal: Motion Manager plans it with its standard planner (`pilz_industrial_motion_planner/PTP` with Ruckig, limit, start, scene, and collision checks) and executes it through the gateway. The single-point `time_from_start` is checked for finite non-negative time, but the planner chooses the actual duration. Minimal single-point JSON (positions in radians):
+
+```json
+{
+  "header": {"frame_id": "", "stamp": {"sec": 0, "nanosec": 0}},
+  "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"],
+  "points": [
+    {
+      "positions": [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, 0.0],
+      "time_from_start": {"sec": 4, "nanosec": 0}
+    }
+  ]
+}
+```
+
+For an explicit trajectory, publish at least two points with strictly increasing `time_from_start`; the first point must match the current joint state, and each point must contain seven `joint1…joint7` positions in radians. The trajectory is validated for structure, timing, limits, start state, scene, and collisions (`/planning/trajectory_validate`) and is executed only through Motion Manager. For trajectories without `velocities`/`accelerations`, the interval between points must fit safe velocity and acceleration estimates; otherwise the request is rejected with a Russian reason. Non-zero `velocities`/`accelerations` in a single-point message are rejected. Rejections and lock state never move the robot; the reason is logged by Motion Manager as `Траектория /motion/joint_trajectory отклонена [КОД]: причина`, and state is available in `/motion/state`.
+
 ## Local documentation
 
 Docker is required for the local documentation server.

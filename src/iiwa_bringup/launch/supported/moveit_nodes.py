@@ -32,7 +32,18 @@ def _load_planning_profiles(settings):
     return pipelines, profiles, str(profile_path)
 
 
-def build_moveit_config(settings, robot_description, use_sim_time):
+def _controllers_config_path(settings, motion_manager_enabled: bool) -> str:
+    """Выбирает профиль контроллеров MoveIt для Motion Manager или прямого привода."""
+    configured = str(settings.controller.moveit.moveit_controllers)
+    if motion_manager_enabled:
+        return configured
+    direct = Path(configured).with_name("moveit_controllers_direct.yaml")
+    return str(direct) if direct.is_file() else configured
+
+
+def build_moveit_config(
+    settings, robot_description, use_sim_time, motion_manager_enabled: bool = False
+):
     """Общие конвейеры и описание для MoveIt и RViz."""
     # Сопоставления XACRO должны соответствовать профилю оборудования:
     # симуляция не должна получать FRI-плагин в описании робота.
@@ -57,7 +68,9 @@ def build_moveit_config(settings, robot_description, use_sim_time):
         .robot_description_kinematics(file_path=settings.controller.moveit.kinematics)
         .joint_limits(file_path=settings.controller.moveit.joint_limits)
         .pilz_cartesian_limits(file_path=settings.controller.moveit.pilz_limits)
-        .trajectory_execution(file_path=settings.controller.moveit.moveit_controllers)
+        .trajectory_execution(
+            file_path=_controllers_config_path(settings, motion_manager_enabled)
+        )
         .moveit_cpp(file_path=settings.controller.moveit.moveit_cpp)
         .to_moveit_configs()
     )
@@ -77,7 +90,9 @@ def build_moveit_config(settings, robot_description, use_sim_time):
 
 def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool, motion_manager_enabled: bool = False):
     """Возвращает (moveit_configs, [move_group, planning_native, move_to_pose_server])."""
-    moveit_configs, profile_path = build_moveit_config(settings, robot_description, use_sim_time)
+    moveit_configs, profile_path = build_moveit_config(
+        settings, robot_description, use_sim_time, motion_manager_enabled
+    )
     common_params = [
         moveit_configs.to_dict(),
         {"robot_description": robot_description},

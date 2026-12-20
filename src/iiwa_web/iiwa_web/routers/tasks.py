@@ -72,7 +72,14 @@ def tasks_list(
     "/{task_id}",
     response_model=OkResponse,
     summary="Статус задачи Motion Manager",
-    description="Возвращает состояние задачи, признак блокировки, останов и причину сбоя.",
+    description=(
+        "Опрашивайте этот маршрут после ответа HTTP 202 от POST /api/v1/motion/* или "
+        "/api/v1/trajectories/{id}/execute. Возвращает публичное состояние "
+        "queued/running/stopping/cancel_requested/succeeded/failed/canceled, "
+        "raw_state, code, русскую причину message/reason, plan_id, trajectory_id, "
+        "признак locked, stop_confirmed и флаг result_available. Когда состояние "
+        "терминальное, читайте отдельный результат в GET /api/v1/tasks/{task_id}/result."
+    ),
 )
 def tasks_get(task_id: str):
     """Статус задачи Motion Manager."""
@@ -91,8 +98,11 @@ def tasks_get(task_id: str):
     response_model=OkResponse,
     summary="Результат задачи Motion Manager",
     description=(
-        "Возвращает отдельный результат завершённой задачи: trajectory_id плана, "
-        "series_id серии, кандидатов параллельного планирования или причину сбоя."
+        "Возвращает отдельный результат завершённой задачи: state, code, русское "
+        "message, plan_id, trajectory_id плана, mode/source, series_id серии "
+        "бенчмарка, кандидатов параллельного планирования или причину сбоя. Пока "
+        "задача в queued/running/cancel_requested/stopping, возвращается HTTP 409 "
+        "TASK_NOT_FINISHED; после succeeded/failed/canceled — HTTP 200."
     ),
 )
 def tasks_result(task_id: str):
