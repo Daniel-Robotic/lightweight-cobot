@@ -791,6 +791,31 @@ def test_setup_ros_adds_repository_before_installing_ros_packages() -> None:
     ), "rosdep init должен выполняться только при отсутствии уже созданного списка"
 
 
+def test_colcon_script_disables_nounset_around_ros_setup_source() -> None:
+    """colcon.sh обязан отключать set -u на время source setup.bash ROS 2."""
+    colcon_script = REPO / "scripts" / "ci" / "colcon.sh"
+    assert colcon_script.is_file(), f"Нет скрипта сборки colcon: {colcon_script}"
+    lines = [
+        line.strip()
+        for line in colcon_script.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    source_indexes = [
+        index
+        for index, line in enumerate(lines)
+        if re.match(r"^(source|\.)\s+", line)
+        and ("setup.bash" in line or "SETUP_FILE" in line)
+    ]
+    assert source_indexes, "colcon.sh не подключает setup.bash ROS 2"
+    for index in source_indexes:
+        assert any(
+            line in ("set +u", "set +o nounset") for line in lines[:index]
+        ), "colcon.sh подключает setup.bash при включённом set -u"
+        assert any(
+            line in ("set -u", "set -o nounset") for line in lines[index + 1 :]
+        ), "colcon.sh не возвращает set -u после source setup.bash"
+
+
 def test_intentional_failure_script_confirms_failure_with_pytest(tmp_path: Path) -> None:
     """С установленным pytest намеренно падающий тест подтверждается с кодом 0."""
     report_path = tmp_path / "intentional-failure" / "report.json"

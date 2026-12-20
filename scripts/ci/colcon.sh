@@ -12,8 +12,13 @@ if [[ ! -f "$SETUP_FILE" ]]; then
     echo "Ошибка: не найдено окружение ROS 2 ${ROS_DISTRO}: ${SETUP_FILE}" >&2
     exit 1
 fi
+# Штатный setup.bash ROS 2 Jazzy обращается к неопределённым переменным
+# (например AMENT_TRACE_SETUP_FILES), поэтому source выполняем без -u,
+# а затем возвращаем строгий режим.
+set +u
 # shellcheck disable=SC1090
 source "$SETUP_FILE"
+set -u
 
 if ! command -v colcon >/dev/null 2>&1; then
     echo "Ошибка: команда colcon не найдена в окружении ROS 2 ${ROS_DISTRO}." >&2
