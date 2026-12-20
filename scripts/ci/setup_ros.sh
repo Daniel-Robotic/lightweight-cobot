@@ -44,6 +44,13 @@ if [[ ! -f /opt/ros/jazzy/setup.bash ]]; then
     exit 1
 fi
 
+# На Ubuntu 24.04 apt-пакеты (например python3-typing-extensions) не имеют
+# pip RECORD, и rosdep install -U падает при попытке их удалить. Предварительная
+# глобальная установка от root с --ignore-installed создаёт RECORD для этих
+# пакетов; выполняется и при повторном запуске, когда ROS уже установлен.
+$SUDO pip3 install --break-system-packages --ignore-installed \
+    "fastapi>=0.100.0" "starlette>=0.27.0" fastmcp
+
 python3 -m pip install --quiet --break-system-packages \
     pyyaml pytest httpx websockets rich ruamel.yaml
 echo "Окружение проверок готово: ROS 2 Jazzy и Python-зависимости установлены."

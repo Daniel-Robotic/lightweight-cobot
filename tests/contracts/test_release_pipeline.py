@@ -816,6 +816,56 @@ def test_colcon_script_disables_nounset_around_ros_setup_source() -> None:
         ), "colcon.sh не возвращает set -u после source setup.bash"
 
 
+def test_setup_ros_preinstalls_root_pip_packages_for_rosdep() -> None:
+    """setup_ros.sh создаёт pip RECORD для fastapi/starlette/fastmcp от root."""
+    assert SETUP_ROS_SCRIPT.is_file(), f"Нет скрипта подготовки ROS: {SETUP_ROS_SCRIPT}"
+    text = SETUP_ROS_SCRIPT.read_text(encoding="utf-8")
+    commands = _shell_commands(text)
+    preinstalls = [
+        command
+        for command in commands
+        if re.search(r"\bpip3?\s+install\b", command)
+        and "--ignore-installed" in command
+    ]
+    assert preinstalls, (
+        "setup_ros.sh не выполняет предустановку pip-пакетов с --ignore-installed "
+        "перед rosdep install"
+    )
+    for command in preinstalls:
+        assert re.match(
+            r"^(?:\$SUDO|sudo)\s+(?:python3\s+-m\s+)?pip3?\s+install\b",
+            command,
+        ), f"Предустановка pip-пакетов должна выполняться от root: {command}"
+        assert "--break-system-packages" in command, (
+            f"Нет --break-system-packages в предустановке pip-пакетов: {command}"
+        )
+        for package, constraint in (
+            ("fastapi", ">=0.100.0"),
+            ("starlette", ">=0.27.0"),
+            ("fastmcp", None),
+        ):
+            assert package in command, (
+                f"В предустановке pip-пакетов нет {package}: {command}"
+            )
+            if constraint is not None:
+                assert constraint in command, (
+                    f"Для {package} не указано ограничение {constraint}: {command}"
+                )
+    top_level = [
+        line
+        for line in text.splitlines()
+        if not line.startswith((" ", "\t"))
+        and re.match(
+            r"^(?:\$SUDO|sudo)\s+(?:python3\s+-m\s+)?pip3?\s+install\b",
+            line,
+        )
+    ]
+    assert top_level, (
+        "Предустановка pip-пакетов должна выполняться вне ветки if/else, "
+        "чтобы работать и при повторном запуске с уже установленным ROS"
+    )
+
+
 def test_colcon_script_enables_pip_break_system_packages_for_rosdep() -> None:
     """rosdep install в colcon.sh получает PIP_BREAK_SYSTEM_PACKAGES=1."""
     colcon_script = REPO / "scripts" / "ci" / "colcon.sh"
