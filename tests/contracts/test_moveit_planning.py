@@ -753,6 +753,12 @@ def test_planner_registry_and_installed_profiles(
     assert set(ompl_cfg["iiwa_arm"]["planner_configs"]) == configured_planners, (
         "Группа iiwa_arm должна перечислять все настроенные алгоритмы OMPL"
     )
+    spars_two = ompl_cfg["planner_configs"].get("SPARStwo") or {}
+    assert spars_two.get("type") == "geometric::SPARStwo", spars_two
+    assert float(spars_two.get("sparse_delta_fraction", 0.0)) >= 0.5, (
+        "Для 7DOF профиль SPARStwo должен задавать sparse_delta_fraction >= 0.5: "
+        "иначе при planning_time=3 с возможен стохастический PLANNING_FAILED"
+    )
 
     data = _run_probe(
         planning_session,

@@ -141,7 +141,10 @@ planner_configs:
   SPARStwo:
     type: geometric::SPARStwo
     stretch_factor: 3.0
-    sparse_delta_fraction: 0.25
+    # Для 7-суставной группы дефолтный 0.25 оставляет разреженную видимость
+    # слишком узкой: при бюджете 3 с стохастический SPARStwo изредка не
+    # успевает соединить старт и цель. 0.5 ускоряет связность роадмапа.
+    sparse_delta_fraction: 0.5
     dense_delta_fraction: 0.001
     max_failures: 5000
   LazyRRT:
