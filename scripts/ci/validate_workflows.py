@@ -307,6 +307,89 @@ def _validate_common_jobs(path: Path, workflow: Dict[str, Any]) -> None:
             raise ValidationError(f"steps задания {job_name} в {path} должны быть списком.")
 
 
+def _validate_publish_conditional_secrets(
+    path: Path, workflow: Dict[str, Any], publish: Dict[str, Any]
+) -> None:
+    env = publish.get("env")
+    if not isinstance(env, dict):
+        raise ValidationError(
+            f"В {path} у publish нет job-level env с секретами Docker Hub."
+        )
+    expected_env = {
+        "DOCKERHUB_USERNAME": "secrets.DOCKERHUB_USERNAME",
+        "DOCKERHUB_TOKEN": "secrets.DOCKERHUB_TOKEN",
+    }
+    for key, secret in expected_env.items():
+        value = str(env.get(key, ""))
+        if not re.fullmatch(
+            r"\$\{\{\s*" + re.escape(secret) + r"\s*\}\}", value
+        ):
+            raise ValidationError(
+                f"В {path} publish.env.{key} должен ссылаться на {secret}: {value!r}"
+            )
+    steps = [step for step in (publish.get("steps") or []) if isinstance(step, dict)]
+
+    def _guarded(func) -> bool:
+        for step in steps:
+            if not func(step):
+                continue
+            condition = str(step.get("if", ""))
+            has_username = re.search(
+                r"env\.DOCKERHUB_USERNAME\s*!=\s*''", condition
+            )
+            has_token = re.search(r"env\.DOCKERHUB_TOKEN\s*!=\s*''", condition)
+            if not (has_username and has_token):
+                return False
+        return True
+
+    def _uses_prefix(step: Dict[str, Any], prefix: str) -> bool:
+        return str(step.get("uses", "")).startswith(prefix)
+
+    guards = {
+        "скачивание образов": lambda step: _uses_prefix(
+            step, "actions/download-artifact@"
+        )
+        and str(step.get("with", {}).get("name", "")) == "build-images",
+        "вход в реестры": lambda step: "docker login" in str(step.get("run", "")),
+        "установка crane": lambda step: "crane" in str(step.get("run", ""))
+        and "go-containerregistry" in str(step.get("run", "")),
+        "публикация pipeline.py publish": lambda step: "scripts/ci/pipeline.py"
+        in str(step.get("run", ""))
+        and "publish" in str(step.get("run", "")),
+    }
+    for label, predicate in guards.items():
+        matched = [step for step in steps if predicate(step)]
+        if not matched:
+            raise ValidationError(
+                f"В {path} publish не найден шаг «{label}»."
+            )
+        if not _guarded(predicate):
+            raise ValidationError(
+                f"В {path} шаг «{label}» в publish должен иметь условие "
+                "env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''."
+            )
+
+    notice_found = False
+    for step in steps:
+        run = str(step.get("run", ""))
+        if "::notice" not in run and "::warning" not in run:
+            continue
+        condition = str(step.get("if", ""))
+        if (
+            re.search(r"env\.DOCKERHUB_USERNAME\s*==\s*''", condition)
+            and re.search(r"env\.DOCKERHUB_TOKEN\s*==\s*''", condition)
+            and ("Пропущ" in run or "пропущ" in run)
+            and ("секрет" in run.lower())
+        ):
+            notice_found = True
+            break
+    if not notice_found:
+        raise ValidationError(
+            f"В {path} publish нет notice/warning о пропуске публикации без "
+            "секретов Docker Hub."
+        )
+
+
 def _validate_github_release(path: Path, workflow: Dict[str, Any]) -> None:
     _validate_release_events(path, workflow)
     _validate_common_jobs(path, workflow)
@@ -389,6 +472,7 @@ def _validate_github_release(path: Path, workflow: Dict[str, Any]) -> None:
         raise ValidationError(
             f"В {path} секреты указаны на уровне всего workflow."
         )
+    _validate_publish_conditional_secrets(path, workflow, publish)
 
 
 def _validate_gitverse(path: Path, workflow: Dict[str, Any]) -> None:

@@ -692,6 +692,91 @@ def _installs_pytest_before_intentional_failure(steps: list[Any]) -> bool:
     return False
 
 
+def test_publish_skips_without_dockerhub_secrets_and_guards_registry_steps() -> None:
+    """Без секретов Docker Hub публикация пропускается без входа в реестры."""
+    github = _load_workflow(GITHUB_WORKFLOW)
+    jobs = github.get("jobs")
+    assert isinstance(jobs, dict), "Нет заданий в workflow GitHub"
+    publish = jobs.get("publish")
+    assert isinstance(publish, dict), "Нет задания publish в workflow GitHub"
+    publish_env = publish.get("env")
+    assert isinstance(publish_env, dict), (
+        "В publish не задан job-level env с секретами Docker Hub"
+    )
+    assert publish_env.get("DOCKERHUB_USERNAME") == (
+        "${{ secrets.DOCKERHUB_USERNAME }}"
+    ), f"Неверный publish.env.DOCKERHUB_USERNAME: {publish_env}"
+    assert publish_env.get("DOCKERHUB_TOKEN") == "${{ secrets.DOCKERHUB_TOKEN }}", (
+        f"Неверный publish.env.DOCKERHUB_TOKEN: {publish_env}"
+    )
+    top_env = github.get("env")
+    assert not _contains_registry_secret(top_env), (
+        "Секреты Docker Hub не должны задаваться в env на уровне всего workflow"
+    )
+    steps = [
+        step for step in (publish.get("steps") or []) if isinstance(step, dict)
+    ]
+
+    def _has_dockerhub_guard(step: dict[str, Any]) -> bool:
+        for pattern in (
+            r"env\.DOCKERHUB_USERNAME\s*!=\s*''",
+            r"env\.DOCKERHUB_TOKEN\s*!=\s*''",
+        ):
+            if not re.search(pattern, str(step.get("if", ""))):
+                return False
+        return True
+
+    guarded_steps: list[str] = []
+    for step in steps:
+        uses = str(step.get("uses", ""))
+        run = str(step.get("run", ""))
+        is_download = (
+            uses.startswith("actions/download-artifact@")
+            and str((step.get("with") or {}).get("name", "")) == "build-images"
+        )
+        is_login = "docker login" in run
+        is_crane = "crane" in run and "go-containerregistry" in run
+        is_publish = "scripts/ci/pipeline.py" in run and "publish" in run
+        if is_download or is_login or is_crane or is_publish:
+            assert _has_dockerhub_guard(step), (
+                "Шаг публикации должен пропускаться без секретов Docker Hub "
+                f"(env.DOCKERHUB_USERNAME/TOKEN не пустые): {step.get('name')}"
+            )
+            guarded_steps.append(str(step.get("name", "")))
+    assert len(guarded_steps) >= 5, (
+        f"Не найдены все шаги публикации для проверки условия: {guarded_steps}"
+    )
+
+    notices = []
+    for step in steps:
+        run = str(step.get("run", ""))
+        if "::notice" not in run and "::warning" not in run:
+            continue
+        condition = str(step.get("if", ""))
+        if (
+            re.search(r"env\.DOCKERHUB_USERNAME\s*==\s*''", condition)
+            and re.search(r"env\.DOCKERHUB_TOKEN\s*==\s*''", condition)
+            and ("Пропущ" in run or "пропущ" in run)
+            and "секрет" in run.lower()
+        ):
+            notices.append(step)
+    assert notices, (
+        "При отсутствии секретов Docker Hub в publish должно быть "
+        "notice/warning о пропуске публикации"
+    )
+
+    status_uploads = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        and str((step.get("with") or {}).get("name", "")) == "publication-status"
+    ]
+    assert status_uploads, "В publish нет загрузки статуса публикации"
+    assert "always()" in str(status_uploads[0].get("if", "")), (
+        "Загрузка статуса публикации должна выполняться с if: always()"
+    )
+
+
 def test_workflows_pin_ubuntu_24_04_and_install_pytest_for_intentional_failure() -> None:
     """CI закреплён за Ubuntu 24.04, а намеренный отказ ставит pytest заранее."""
     for path in (GITHUB_WORKFLOW, DOCS_WORKFLOW, GITVERSE_WORKFLOW):

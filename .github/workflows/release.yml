@@ -238,6 +238,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     concurrency:
       group: publish-${{ github.ref }}
       cancel-in-progress: true
@@ -245,7 +248,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Публикация пропущена из-за отсутствия секретов Docker Hub
+        if: env.DOCKERHUB_USERNAME == '' || env.DOCKERHUB_TOKEN == ''
+        run: |
+          echo "::notice title=Публикация пропущена::Секреты DOCKERHUB_USERNAME и DOCKERHUB_TOKEN не заданы — вход в Docker Hub и GHCR, скачивание образов и публикация пропущены."
+
       - name: Установить crane для переноса OCI-манифеста
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         run: |
           set -euo pipefail
           curl -fsSL https://github.com/google/go-containerregistry/releases/download/v0.21.2/go-containerregistry_Linux_x86_64.tar.gz \
@@ -253,23 +262,24 @@ jobs:
           crane version
 
       - name: Скачать собранные образы
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         uses: actions/download-artifact@v4
         with:
           name: build-images
           path: dist/images
 
       - name: Вход в Docker Hub
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         run: printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
 
       - name: Вход в GHCR
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Опубликовать один манифест и сверить digest
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         env:
           REPO_IS_FORK: ${{ github.event.repository.fork }}
         run: |
@@ -285,7 +295,7 @@ jobs:
           python3 scripts/ci/pipeline.py "${args[@]}"
 
       - name: Загрузить статус публикации
-        if: always()
+        if: always() && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         uses: actions/upload-artifact@v4
         with:
           name: publication-status
