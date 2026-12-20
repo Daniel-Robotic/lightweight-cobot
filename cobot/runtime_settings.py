@@ -6,11 +6,39 @@ CLI передаёт временные переопределения режи�
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
-from iiwa_utils import setting_loader
-from iiwa_utils.setting_loader import Settings
+if TYPE_CHECKING:
+    from iiwa_utils.setting_loader import Settings
+
+
+def _load_setting_loader():
+    """Импортирует загрузчик настроек из окружения ROS или исходников проекта.
+
+    CLI устанавливается редактируемо и должен открывать справку и базовые
+    команды без предварительного source install/setup.bash. Если пакет
+    iiwa_utils ещё не виден в PYTHONPATH, используем его исходники рядом с
+    репозиторием.
+    """
+    try:
+        from iiwa_utils import setting_loader
+
+        return setting_loader
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"iiwa_utils", "iiwa_utils.setting_loader"}:
+            raise
+        source_root = Path(__file__).resolve().parent.parent / "src" / "iiwa_utils"
+        if (source_root / "iiwa_utils" / "setting_loader.py").is_file():
+            sys.path.insert(0, str(source_root))
+            from iiwa_utils import setting_loader
+
+            return setting_loader
+        raise RuntimeError(
+            "Не найден модуль iiwa_utils. Соберите workspace и выполните "
+            "source install/setup.bash либо запустите cobot local-setup."
+        ) from exc
 
 
 def cli_overrides(
@@ -42,6 +70,7 @@ def resolve_settings(
     """Возвращает эффективные настройки с учётом CLI-переопределений."""
     combined: Dict[str, Any] = dict(overrides or {})
     combined.update(cli_overrides(mode=mode, backend=backend, viewer=viewer))
+    setting_loader = _load_setting_loader()
     return setting_loader.build_settings(
         str(settings_path),
         check_files=check_files,

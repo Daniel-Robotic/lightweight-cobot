@@ -838,6 +838,25 @@ def test_commands_registered_and_basic_service_commands_work(
     )
 
 
+def test_help_works_without_activated_workspace(
+    cli_ctx: CliContext, tmp_path: Path
+) -> None:
+    """Справка cobot работает без source install/setup.bash и PYTHONPATH workspace."""
+    config = _write_config(tmp_path, foxglove_enabled=False)
+    env = _env(cli_ctx, tmp_path, config)
+    install_root = str(cli_ctx.install)
+    env["PYTHONPATH"] = os.pathsep.join(
+        entry
+        for entry in env.get("PYTHONPATH", "").split(os.pathsep)
+        if entry and install_root not in entry
+    )
+    result = _run_cli(env, "-h")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Traceback" not in (result.stdout + result.stderr)
+    for command in REQUIRED_COMMANDS:
+        assert command in result.stdout, f"Команда {command} отсутствует в --help"
+
+
 def test_commands_doctor_detects_busy_port_and_missing_component(
     cli_ctx: CliContext, tmp_path: Path
 ) -> None:

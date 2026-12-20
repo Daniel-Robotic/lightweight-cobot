@@ -9,6 +9,7 @@ setup(
     install_requires=[
         "rich",
         "ruamel.yaml",
+        "PyYAML",
     ],
     entry_points={
         "console_scripts": [
