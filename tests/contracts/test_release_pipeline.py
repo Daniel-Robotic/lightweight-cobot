@@ -816,6 +816,42 @@ def test_colcon_script_disables_nounset_around_ros_setup_source() -> None:
         ), "colcon.sh не возвращает set -u после source setup.bash"
 
 
+def test_colcon_script_enables_pip_break_system_packages_for_rosdep() -> None:
+    """rosdep install в colcon.sh получает PIP_BREAK_SYSTEM_PACKAGES=1."""
+    colcon_script = REPO / "scripts" / "ci" / "colcon.sh"
+    assert colcon_script.is_file(), f"Нет скрипта сборки colcon: {colcon_script}"
+    lines = [
+        line.strip()
+        for line in colcon_script.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    install_indexes = [
+        index
+        for index, line in enumerate(lines)
+        if re.search(r"\brosdep\s+install\b", line)
+    ]
+    assert install_indexes, "colcon.sh не вызывает rosdep install"
+    for index in install_indexes:
+        install_line = lines[index]
+        inline = re.search(
+            r"(?:^|\s)PIP_BREAK_SYSTEM_PACKAGES=[\"']?1[\"']?\s+"
+            r"(?:\S+\s+)*rosdep\s+install\b",
+            install_line,
+        )
+        exported = any(
+            re.fullmatch(
+                r"export\s+PIP_BREAK_SYSTEM_PACKAGES=[\"']?1[\"']?",
+                line,
+            )
+            for line in lines[:index]
+        )
+        assert inline or exported, (
+            "colcon.sh вызывает rosdep install без PIP_BREAK_SYSTEM_PACKAGES=1 "
+            "в окружении (нужен export или inline-присваивание до rosdep): "
+            f"{install_line}"
+        )
+
+
 def test_intentional_failure_script_confirms_failure_with_pytest(tmp_path: Path) -> None:
     """С установленным pytest намеренно падающий тест подтверждается с кодом 0."""
     report_path = tmp_path / "intentional-failure" / "report.json"

@@ -38,6 +38,9 @@ if command -v rosdep >/dev/null 2>&1; then
     if [[ -f "${ROOT_DIR}/rosdep.yaml" ]]; then
         echo "Локальный rosdep.yaml: ${ROOT_DIR}/rosdep.yaml"
     fi
+    # Ubuntu 24.04 system Python помечен PEP 668: rosdep ставит pip-пакеты
+    # через pip, которому нужно разрешить установку в системные пакеты.
+    export PIP_BREAK_SYSTEM_PACKAGES=1
     echo "Установка ROS-зависимостей пакетов через rosdep..."
     rosdep install --from-paths src --ignore-src -r -y --rosdistro "${ROS_DISTRO}"
 fi
