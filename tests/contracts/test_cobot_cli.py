@@ -857,6 +857,25 @@ def test_help_works_without_activated_workspace(
         assert command in result.stdout, f"Команда {command} отсутствует в --help"
 
 
+def test_doctor_resolves_settings_without_activated_workspace(
+    cli_ctx: CliContext, tmp_path: Path
+) -> None:
+    """doctor находит пакеты pkg:// в install проекта без source install/setup.bash."""
+    config = _write_config(tmp_path, foxglove_enabled=False)
+    env = _env(cli_ctx, tmp_path, config)
+    install_root = str(cli_ctx.install)
+    for var in ("PYTHONPATH", "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH"):
+        env[var] = os.pathsep.join(
+            entry
+            for entry in env.get(var, "").split(os.pathsep)
+            if entry and install_root not in entry
+        )
+    env["COBOT_WORKSPACE_INSTALL"] = install_root
+    result = _run_cli(env, "doctor", "--settings", str(config))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Пакет 'iiwa_config'" not in (result.stdout + result.stderr)
+
+
 def test_commands_doctor_detects_busy_port_and_missing_component(
     cli_ctx: CliContext, tmp_path: Path
 ) -> None:

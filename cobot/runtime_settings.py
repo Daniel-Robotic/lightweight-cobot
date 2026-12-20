@@ -6,12 +6,50 @@ CLI передаёт временные переопределения режи�
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
 if TYPE_CHECKING:
     from iiwa_utils.setting_loader import Settings
+
+
+def _ensure_workspace_ament_prefixes() -> None:
+    """Добавляет префиксы установленного workspace в AMENT_PREFIX_PATH.
+
+    При запуске установленного CLI без source install/setup.bash ament_index
+    не видит локальные пакеты (iiwa_config и др.). Находим их префиксы в
+    каталоге install проекта и добавляем в начало пути поиска, сохраняя
+    существующие префиксы ROS.
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    roots = []
+    override = os.environ.get("COBOT_WORKSPACE_INSTALL", "").strip()
+    if override:
+        roots.append(Path(override))
+    roots.append(project_root / "install")
+    prefixes = []
+    for install_root in roots:
+        if not install_root.is_dir():
+            continue
+        for entry in sorted(install_root.iterdir()):
+            if (
+                entry.is_dir()
+                and (entry / "share" / "ament_index" / "resource_index" / "packages").is_dir()
+            ):
+                value = str(entry)
+                if value not in prefixes:
+                    prefixes.append(value)
+    if not prefixes:
+        return
+    current = [
+        part
+        for part in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep)
+        if part
+    ]
+    updated = prefixes + [part for part in current if part not in prefixes]
+    os.environ["AMENT_PREFIX_PATH"] = os.pathsep.join(updated)
 
 
 def _load_setting_loader():
@@ -22,6 +60,7 @@ def _load_setting_loader():
     iiwa_utils ещё не виден в PYTHONPATH, используем его исходники рядом с
     репозиторием.
     """
+    _ensure_workspace_ament_prefixes()
     try:
         from iiwa_utils import setting_loader
 
