@@ -18,6 +18,7 @@
   <depend>moveit_planners_ompl</depend>
   <depend>pilz_industrial_motion_planner</depend>
   <depend>moveit_planners_chomp</depend>
+  <depend>moveit_planners_stomp</depend>
   <depend>moveit_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>action_msgs</depend>

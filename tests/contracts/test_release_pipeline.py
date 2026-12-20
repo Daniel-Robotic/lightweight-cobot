@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -1019,6 +1020,33 @@ def test_workflow_checks_restore_executable_bits_after_download() -> None:
             f"Job checks в {path} не восстанавливает executable-биты "
             "скачанного workspace после download-artifact"
         )
+
+
+def test_manifests_declare_moveit_stomp_planner() -> None:
+    """Манифесты объявляют moveit_planners_stomp для STOMP-плагина MoveIt."""
+    manifests = sorted((REPO / "src").glob("*/package.xml"))
+    assert manifests, "Не найдены package.xml пакетов"
+    declared: dict[str, set[str]] = {}
+    for manifest in manifests:
+        root = ET.parse(manifest).getroot()
+        deps = {
+            node.text.strip()
+            for tag in ("depend", "build_depend", "exec_depend")
+            for node in root.findall(tag)
+            if node.text
+        }
+        declared[root.findtext("name", manifest.parent.name)] = deps
+        if "moveit_planners_chomp" in deps:
+            assert "moveit_planners_stomp" in deps, (
+                f"В {manifest} объявлен moveit_planners_chomp, но нет "
+                "moveit_planners_stomp: STOMP-плагин пропадёт на чистом runner"
+            )
+    assert "moveit_planners_stomp" in declared.get("iiwa_config", set()), (
+        "iiwa_config/package.xml должен объявлять moveit_planners_stomp"
+    )
+    assert "moveit_planners_stomp" in declared.get("iiwa_planning", set()), (
+        "iiwa_planning/package.xml должен объявлять moveit_planners_stomp"
+    )
 
 
 def test_setup_ros_installs_check_python_dependencies_globally() -> None:
