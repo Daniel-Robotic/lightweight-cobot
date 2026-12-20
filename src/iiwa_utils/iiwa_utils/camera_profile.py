@@ -25,7 +25,7 @@ class CameraProfileError(ValueError):
 class CameraMount:
     """Крепление камеры: статическая модель мира или звено робота."""
 
-    kind: str  # "world" | "link"
+    kind: str  # тип крепления: "world" | "link"
     model: str
     link: str
     parent_link: str

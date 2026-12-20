@@ -67,7 +67,7 @@ RESOURCE_OWNERS = {
         "paths": [
             "iiwa_utils/setting_loader.py",
             "iiwa_utils/converter.py",
-            "iiwa_utils/camera_config.py",
+            "iiwa_utils/camera_profile.py",
         ],
     },
 }
@@ -318,14 +318,14 @@ settings = setting_loader.build_settings(str(setting_path), check_files=True)
 resolved = {
     "settings": str(setting_path),
     "description": settings.robot.description,
-    "world": settings.digital_twin.webots.world,
+    "world": settings.digital_twin.gazebo.world,
     "rviz": settings.digital_twin.rviz.config,
     "controller_path": settings.controller.controller_path,
     "srdf": settings.controller.moveit.srdf,
     "endpoints": settings.web.endpoints,
     "joint_limits": settings.web.joint_limits,
     "utils_file": iiwa_utils.__file__,
-    "camera": settings.digital_twin.webots.cameras[0],
+    "camera": settings.digital_twin.gazebo.cameras[0],
 }
 print(json.dumps({
     "shares": shares,
@@ -420,9 +420,12 @@ print(json.dumps({
     )
     assert {path.name for path in installed_launches} == {
         "iiwa.launch.py",
-        "__protospawner.launch.py",
         "controllers.launch.py",
     }, f"Неожиданный набор установленных launch-файлов: {sorted(installed_names)}"
+    assert not any(
+        "webots" in name.lower() or "protospawner" in name.lower()
+        for name in installed_names
+    ), f"В установленный share вернулись launch-файлы Webots: {sorted(installed_names)}"
 
     # pycache не должен устанавливаться вместе с launch-файлами.
     for pycache in shares["iiwa_bringup"].rglob("__pycache__"):
@@ -442,7 +445,7 @@ def test_iiwa_utils_library_modules_do_not_import_executable_nodes() -> None:
         "setting_loader.py",
         "converter.py",
         "tool_manager.py",
-        "camera_config.py",
+        "camera_profile.py",
     ]
     forbidden_prefixes = (
         "rclpy",
@@ -1039,11 +1042,10 @@ def test_new_code_comments_docstrings_and_interface_descriptions_are_russian() -
     """Комментарии, docstring и описания изменённых интерфейсов — на русском."""
     cyrillic = re.compile(r"[А-Яа-яЁё]")
     # Технические директивы линтеров не являются прозой и сохраняют формат.
-    directive = re.compile(r"^(noqa|type:|pragma:|TODO:)\b", re.IGNORECASE)
+    directive = re.compile(r"^(noqa\b|type:|pragma:|TODO:)", re.IGNORECASE)
 
     python_files = [
         SRC / "iiwa_bringup" / "launch" / "iiwa.launch.py",
-        SRC / "iiwa_bringup" / "launch" / "__protospawner.launch.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "controllers.launch.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "moveit_nodes.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "optional_nodes.py",
@@ -1052,8 +1054,7 @@ def test_new_code_comments_docstrings_and_interface_descriptions_are_russian() -
         SRC / "iiwa_bringup" / "scripts" / "simulation_watchdog.py",
         SRC / "iiwa_utils" / "iiwa_utils" / "setting_loader.py",
         SRC / "iiwa_utils" / "iiwa_utils" / "converter.py",
-        SRC / "iiwa_utils" / "iiwa_utils" / "camera_config.py",
-        SRC / "iiwa_utils" / "iiwa_utils" / "camera_spawner.py",
+        SRC / "iiwa_utils" / "iiwa_utils" / "camera_profile.py",
         SRC / "iiwa_utils" / "iiwa_utils" / "tool_manager.py",
     ]
     for path in python_files:
@@ -1080,17 +1081,22 @@ def test_new_code_comments_docstrings_and_interface_descriptions_are_russian() -
             )
 
     # Новый библиотечный модуль камер полностью документирован по-русски.
-    camera_module = SRC / "iiwa_utils" / "iiwa_utils" / "camera_config.py"
+    camera_module = SRC / "iiwa_utils" / "iiwa_utils" / "camera_profile.py"
     tree = ast.parse(camera_module.read_text(encoding="utf-8"))
-    assert ast.get_docstring(tree), "У модуля camera_config нет docstring"
+    assert ast.get_docstring(tree), "У модуля camera_profile нет docstring"
     for node in tree.body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name.startswith("_"):
                 continue
             doc = ast.get_docstring(node)
             assert doc and cyrillic.search(doc), (
-                f"Публичный элемент camera_config.{node.name} должен иметь русский docstring"
+                f"Публичный элемент camera_profile.{node.name} должен иметь русский docstring"
             )
+    # Заменённые Webots-модули iiwa_utils не должны возвращаться в пакет.
+    for deleted in ("camera_spawner.py", "object_spawner.py", "camera_config.py"):
+        assert not (SRC / "iiwa_utils" / "iiwa_utils" / deleted).exists(), (
+            f"В iiwa_utils вернулся заменённый Webots-модуль: {deleted}"
+        )
 
     interface_files = list((SRC / "iiwa_msgs" / "action").glob("*.action")) + list(
         (SRC / "iiwa_msgs" / "srv").glob("*.srv")

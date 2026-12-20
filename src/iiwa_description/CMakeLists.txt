@@ -9,7 +9,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 
 install(
-  DIRECTORY gazebo meshes resource worlds urdf
+  DIRECTORY gazebo meshes resource urdf
   DESTINATION share/${PROJECT_NAME}
 )
 

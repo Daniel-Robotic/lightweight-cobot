@@ -15,12 +15,6 @@ setup(
     zip_safe=True,
     maintainer='daniel',
     maintainer_email='grabardm@ml-dev.ru',
-    description='cobot system utilities: configuration loading, object and camera spawning in Webots, geometric data conversion, test motion sequences',
+    description='cobot system utilities: configuration loading, URDF/XACRO processing, geometric data conversion',
     license='Apache-2.0',
-    entry_points={
-        'console_scripts': [
-            "object_spawner = iiwa_utils.object_spawner:main",
-            "camera_spawner = iiwa_utils.camera_spawner:main",
-        ],
-    },
 )

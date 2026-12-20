@@ -11,7 +11,7 @@ LABEL org.opencontainers.image.revision="${REVISION}" \
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
 
-# Базовый физический профиль без Gazebo и Webots: ros2_control, MoveIt 2,
+# Базовый физический профиль без Gazebo: ros2_control, MoveIt 2,
 # API /api/v1, общие библиотеки X11/OpenGL для GUI и внеэкранного рендера.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-${ROS_DISTRO}-ros2-control \

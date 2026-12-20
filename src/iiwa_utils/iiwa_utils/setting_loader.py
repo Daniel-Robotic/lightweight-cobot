@@ -2,14 +2,13 @@
 
 Все ошибки настройки выбрасываются как SettingsError с устойчивым машинным
 кодом в поле code и русским описанием причины в тексте сообщения.
-Поддерживаются вложенные профили по ссылкам, приоритет CLI выше корневого
-файла и профиля, а также адаптер устаревшего раздела digital_twin.webots.
+Поддерживаются вложенные профили по ссылкам и приоритет CLI выше корневого
+файла и профиля.
 """
 
 import copy
 import math
 import os
-import warnings
 from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
@@ -112,11 +111,6 @@ class DigitalTwinCfg:
     gazebo: GazeboCfg
     rviz: RvizCfg
 
-    @property
-    def webots(self) -> GazeboCfg:
-        """Совместимый псевдоним Gazebo для текущего запуска Webots до этапа 03."""
-        return self.gazebo
-
 
 @dataclass(frozen=True)
 class MoveitCfg:
@@ -208,11 +202,6 @@ class Settings:
     tool: ToolCfg
     web: WebCfg
     foxglove: FoxgloveCfg
-
-    @property
-    def migration_hints(self) -> Tuple[str, ...]:
-        """Подсказки миграции, собранные при загрузке устаревшего профиля."""
-        return tuple(getattr(self, "_migration_hints", ()))
 
     def to_dict(self) -> Dict[str, Any]:
         """Преобразует настройки во вложенный словарь."""
@@ -677,50 +666,6 @@ def _apply_overrides(
     return result
 
 
-def _adapt_legacy_profile(raw: Dict[str, Any]) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
-    """Преобразует устаревший digital_twin.webots в digital_twin.gazebo."""
-    data = _deep_copy_value(raw)
-    digital_twin = data.get("digital_twin")
-    if not isinstance(digital_twin, dict) or "webots" not in digital_twin:
-        return data, ()
-
-    webots_raw = digital_twin.pop("webots")
-    hints: List[str] = []
-    if not isinstance(digital_twin.get("gazebo"), dict):
-        if not isinstance(webots_raw, dict):
-            raise SettingsError(
-                SettingsErrorCode.INVALID_VALUE,
-                "Устаревшая настройка 'digital_twin.webots' должна быть словарём",
-            )
-        gazebo: Dict[str, Any] = {}
-        if "world" in webots_raw:
-            gazebo["world"] = webots_raw["world"]
-        pose: Dict[str, Any] = {}
-        if "transform" in webots_raw:
-            pose["position"] = webots_raw["transform"]
-        if "rotation" in webots_raw:
-            pose["orientation"] = webots_raw["rotation"]
-        if pose:
-            gazebo["pose"] = pose
-        if "cameras" in webots_raw:
-            gazebo["cameras"] = webots_raw["cameras"]
-        digital_twin["gazebo"] = gazebo
-        hint = (
-            "Профиль настроек использует устаревший раздел 'digital_twin.webots'; "
-            "он преобразован адаптером в 'digital_twin.gazebo'. "
-            "Выполните миграцию на ключи digital_twin.gazebo: world, pose, cameras."
-        )
-    else:
-        hint = (
-            "Профиль настроек содержит устаревший раздел 'digital_twin.webots'; "
-            "он проигнорирован, используется 'digital_twin.gazebo'. "
-            "Удалите устаревший раздел и перенесите значения в digital_twin.gazebo."
-        )
-    hints.append(hint)
-    warnings.warn(hint, UserWarning, stacklevel=3)
-    return data, tuple(hints)
-
-
 # Значения web по умолчанию
 _WEB_DEFAULTS: Dict[str, Any] = {
     "enabled": False,
@@ -1004,7 +949,6 @@ def build_settings(
     settings_dir = os.path.dirname(settings_path)
 
     raw = _load_profile_mapping(settings_path, ())
-    raw, migration_hints = _adapt_legacy_profile(raw)
     raw = _apply_overrides(raw, overrides)
 
     # Секция физического робота
@@ -1241,8 +1185,6 @@ def build_settings(
         web=web,
         foxglove=foxglove,
     )
-    if migration_hints:
-        object.__setattr__(settings, "_migration_hints", migration_hints)
 
     if check_files:
         for index, entry in enumerate(settings.digital_twin.gazebo.camera_entries):
