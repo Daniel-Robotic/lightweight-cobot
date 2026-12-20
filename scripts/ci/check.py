@@ -41,7 +41,7 @@ SUITES: Dict[str, List[str]] = {
         "tests/contracts/test_moveit_planning.py::test_parallel_candidates_timeout_and_isolation",
         "tests/contracts/test_planning_benchmarks.py",
     ],
-    "browser": ["tests/contracts/test_browser_viewer.py"],
+    "native": ["tests/contracts/test_native_viewers.py", "tests/contracts/test_camera_demand.py"],
     "release-pipeline": ["tests/contracts/test_release_pipeline.py"],
 }
 

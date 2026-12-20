@@ -80,7 +80,6 @@ def test_emergency_feedback_loss_during_stop_faults_without_hang(
         name="emergency",
         artifacts=artifacts,
         viewer="headless",
-        viz_port=0,
         timeout=35.0,
     )
     api = harness.ApiServer(api_port)

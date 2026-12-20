@@ -9,15 +9,18 @@ from typing import Optional
 from cobot import process, ui
 
 
-def _resolve_log() -> Optional[Path]:
+def _resolve_log(window=None) -> Optional[Path]:
     """Возвращает путь к журналу текущего либо последнего экземпляра."""
     state = process.read_instance_state()
     if state is not None:
         log_file = state.get("log_file")
+        if window and log_file:
+            log_file = Path(log_file).with_suffix(f".{window}.log")
         if log_file and Path(str(log_file)).is_file():
             return Path(str(log_file))
     directory = process.log_dir()
-    files = sorted(directory.glob("*.log"), key=lambda path: path.stat().st_mtime, reverse=True)
+    files = sorted((p for p in directory.glob(f"*.{window}.log" if window else "*.log")
+                    if window or len(p.suffixes) == 1), key=lambda path: path.stat().st_mtime, reverse=True)
     return files[0] if files else None
 
 
@@ -32,12 +35,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="сколько последних строк показать (по умолчанию 200)",
     )
     parser.add_argument("--path", action="store_true", help="показать только путь к журналу")
+    parser.add_argument("--window", choices=("gazebo", "rviz"), help="журнал выбранного окна")
     parser.set_defaults(func=run)
 
 
 def run(args: argparse.Namespace) -> None:
     """Точка входа команды logs."""
-    path = _resolve_log()
+    path = _resolve_log(args.window)
     if path is None:
         ui.info("Журнал экземпляра пока не создан.")
         return

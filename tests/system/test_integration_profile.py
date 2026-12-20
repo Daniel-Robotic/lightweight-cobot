@@ -2,7 +2,7 @@
 
 Один изолированный запуск покрывает модель, семь осей, контроллеры, TF,
 MoveIt и матрицу алгоритмов, две RGB-D камеры, REST API, настоящий браузер
-Chrome и CLI; затем проходит путь plan_only → execute → stop →
+CLI; затем проходит путь plan_only → execute → stop →
 stop-and-lock → reset и сброс часов/мира. Результаты и кадры сохраняются
 в отдельный каталог артефактов запуска.
 """
@@ -252,7 +252,7 @@ def _check_cli(workdir: Path, setting: Path) -> Dict[str, Any]:
     """Проверяет реальные команды CLI без заглушек запуска."""
     state_dir = workdir / "cli_state"
     state_dir.mkdir(parents=True, exist_ok=True)
-    extra = {"COBOT_STATE_DIR": str(state_dir), "COBOT_NO_BROWSER": "1"}
+    extra = {"COBOT_STATE_DIR": str(state_dir)}
     version = harness.run_cli(["version"], workdir=workdir, extra_env=extra, timeout=30.0)
     assert version.returncode == 0, version.stdout + version.stderr
     assert "версия" in (version.stdout + version.stderr).lower(), (
@@ -277,41 +277,27 @@ def _check_cli(workdir: Path, setting: Path) -> Dict[str, Any]:
     return {"version": version.stdout.strip(), "status": status_data, "doctor_ok": True}
 
 
-def _copy_failure_frame(browser: harness.BrowserSession, artifacts: Path, reason: str) -> None:
-    """Сохраняет кадр браузера при отказе интеграционной проверки."""
-    try:
-        browser.screenshot(artifacts / "failure_frames" / "integration-browser.png")
-        (artifacts / "failure_frames" / "reason.txt").write_text(reason, encoding="utf-8")
-    except Exception:
-        pass
-
-
 def test_full_integration_covers_components_and_artifacts(tmp_path: Path) -> None:
-    """Сквозная проверка: модель, оси, контроллеры, TF, MoveIt, камеры, REST, браузер, CLI."""
+    """Сквозная проверка: модель, оси, контроллеры, TF, MoveIt, камеры, REST, CLI."""
     artifacts = harness.artifact_root(tmp_path)
     workdir = tmp_path / "integration-work"
     workdir.mkdir(parents=True, exist_ok=True)
     api_port = harness.free_port()
-    viz_port = harness.free_port()
     setting = harness.write_setting(
-        workdir / "setting.yaml", web_port=api_port, viewer="web", cameras=True
+        workdir / "setting.yaml", web_port=api_port, viewer="headless", cameras=True
     )
 
     cli_result = _check_cli(workdir, setting)
-    gz_launch_root = harness.ensure_gz_launch_root(workdir)
 
     launch = harness.LaunchSession(
         setting,
         workdir / "runtime",
         name="integration",
         artifacts=artifacts,
-        viewer="web",
-        viz_port=viz_port,
+        viewer="headless",
         timeout=45.0,
-        gz_launch_root=gz_launch_root,
     )
     api = harness.ApiServer(api_port)
-    browser: harness.BrowserSession | None = None
     algorithms: List[Dict[str, Any]] = []
     stop_scenarios: List[Dict[str, Any]] = []
     checks: Dict[str, Any] = {"cli": cli_result}
@@ -320,7 +306,6 @@ def test_full_integration_covers_components_and_artifacts(tmp_path: Path) -> Non
         log = launch.wait_ready(timeout=85.0)
         assert "IIWAHardwareInterface" not in log, "В симуляции обнаружен FRI-плагин"
         ready_data = api.wait_ready(timeout=70.0)
-        harness.wait_viz_ready(viz_port, timeout=50.0)
 
         # REST: OpenAPI и состояние системы.
         openapi = api.get("/openapi.json", timeout=5.0)
@@ -444,30 +429,15 @@ def test_full_integration_covers_components_and_artifacts(tmp_path: Path) -> Non
         cameras_data = _check_two_rgbd_streams(api, timeout=30.0)
         checks["cameras"] = cameras_data
 
-        # Настоящий браузер без DISPLAY: сцена, русский интерфейс и кадр.
-        browser = harness.BrowserSession(
-            f"http://127.0.0.1:{viz_port}/",
-            workdir / "chrome_profile",
-            artifacts / "ros_logs" / "integration-chrome.log",
-        )
-        browser.start(timeout=25.0)
-        browser.wait_until(
-            lambda state: isinstance(state, dict)
-            and state.get("connection") == "connected"
-            and state.get("models", {}).get("robot_loaded")
-            and state.get("models", {}).get("patron_loaded")
-            and state.get("models", {}).get("table_loaded"),
-            timeout=45.0,
-            message="загрузка сцены робота, стола и patron в Chrome",
-        )
-        body = str(browser.eval("document.body.innerText"))
-        assert "Робот" in body and "Стол" in body, (
-            f"В интерфейсе нет русского описания сцены: {body[:800]}"
-        )
-        assert "Связь установлена" in body, f"Нет признака связи в сцене: {body[:800]}"
-        assert "Инструмент patron" in body, f"Нет инструмента patron в сцене: {body[:800]}"
-        browser.screenshot(artifacts / "screenshots" / "integration-browser.png")
-        checks["browser"] = {"connected": True, "screenshot": "screenshots/integration-browser.png"}
+        assert harness.port_is_free("127.0.0.1", 8008)
+        shots = artifacts / "screenshots"
+        shots.mkdir(exist_ok=True, parents=True)
+        for camera in ("d455_hand", "d455_top"):
+            frame = _fetch_camera_stream(api, camera, "rgb")
+            png = base64.b64decode(frame["data"], validate=True)
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            (shots / f"{camera}.png").write_bytes(png)
+        checks["headless"] = {"scene_port_free": True}
 
         # Путь plan_only → execute.
         _wait_idle_unlocked(api)
@@ -681,8 +651,6 @@ def test_full_integration_covers_components_and_artifacts(tmp_path: Path) -> Non
             },
         )
     except BaseException as exc:
-        if browser is not None:
-            _copy_failure_frame(browser, artifacts, repr(exc))
         harness.save_contribution(
             artifacts,
             "integration-failure",
@@ -696,14 +664,9 @@ def test_full_integration_covers_components_and_artifacts(tmp_path: Path) -> Non
         )
         raise
     finally:
-        if browser is not None:
-            browser.close()
         api.close()
         remaining = launch.stop()
     assert not remaining, f"После интеграционного запуска остались процессы: {remaining}"
     assert harness.wait_port_free("127.0.0.1", api_port, timeout=5.0), (
         f"Порт API {api_port} не освобождён после остановки"
-    )
-    assert harness.wait_port_free("127.0.0.1", viz_port, timeout=5.0), (
-        f"Порт сцены {viz_port} не освобождён после остановки"
     )

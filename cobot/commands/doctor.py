@@ -57,35 +57,22 @@ def _check_components(settings, viewer: str, mode: str) -> List[_ISSUE]:
                 "Отсутствует компонент docker (Docker не найден в PATH).",
                 "Установите Docker и выполните cobot docker-setup.",
             ))
-    if viewer == "web" and mode == "simulation":
-        try:
-            import importlib.util
-
-            if importlib.util.find_spec("iiwa_visualization") is None and not (
-                inst.PROJECT_DIR / "src" / "iiwa_visualization"
-            ).is_dir():
-                issues.append((
-                    "Отсутствует компонент сцены браузера iiwa_visualization (этап 13).",
-                    "Выполните cobot rebuild и убедитесь, что пакет iiwa_visualization установлен.",
-                ))
-        except Exception:
-            pass
-    if viewer == "gui" and not inst.display_available():
+    if settings.runtime.rviz and backend == "local" and not shutil.which("rviz2"):
+        issues.append(("RViz не найден.", "Установите ros-jazzy-rviz2."))
+    if (viewer == "gui" or settings.runtime.rviz) and not inst.display_available():
         issues.append((
             "Для режима gui не найден графический дисплей (DISPLAY/WAYLAND_DISPLAY).",
-            "Задайте DISPLAY или используйте режим --web либо --headless.",
+            "Задайте DISPLAY или используйте --headless.",
         ))
     return issues
 
 
 def _check_ports(settings, viewer: str, mode: str) -> List[_ISSUE]:
-    """Проверяет занятость портов web, сцены браузера и Foxglove."""
+    """Проверяет занятость портов API и Foxglove."""
     issues: List[_ISSUE] = []
     checks = []
     if settings.web.enabled:
         checks.append(("web", settings.web.host, settings.web.port, "web.port"))
-    if viewer == "web" and mode == "simulation" and settings.web.enabled:
-        checks.append(("сцена браузера", "0.0.0.0", inst.visualization_port(settings), "visualization.server.port"))
     if settings.foxglove.enabled:
         checks.append(
             ("foxglove", settings.foxglove.address, settings.foxglove.port, "foxglove.port")

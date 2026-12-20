@@ -1,7 +1,6 @@
 """Изолированный стенд этапа 16 для интеграционного и аварийного сценариев.
 
-Стенд запускает реальную симуляцию Gazebo, iiwa_web /api/v1, iiwa_visualization
-и настоящий headless Chrome без DISPLAY, с уникальными ROS_DOMAIN_ID и
+Стенд запускает реальную симуляцию Gazebo и iiwa_web без DISPLAY с уникальными ROS_DOMAIN_ID и
 GZ_PARTITION, и сохраняет журналы и снимки в каталог артефактов запуска.
 """
 
@@ -31,7 +30,6 @@ from websockets.sync.client import connect as ws_connect
 
 REPO = Path(__file__).resolve().parents[2]
 READY_MARKER = "Готовность симуляции Gazebo подтверждена"
-CHROME = "/usr/bin/google-chrome"
 
 
 def free_port() -> int:
@@ -93,71 +91,6 @@ def workspace_setup_script() -> str:
         )
     lines.append(f"source {shlex.quote(str(install_setup))}")
     return "\n".join(lines)
-
-
-def _gz_launch_root_valid(root: Path) -> bool:
-    """Проверяет наличие исполняемого файла и плагина gz-launch."""
-    return (
-        (root / "lib" / "gz" / "launch7" / "gz-launch").is_file()
-        and (
-            root
-            / "lib"
-            / "gz-launch-7"
-            / "plugins"
-            / "libgz-launch-websocket-server.so"
-        ).is_file()
-    )
-
-
-def ensure_gz_launch_root(workdir: Path) -> Path:
-    """Находит или извлекает официальный пакет gz_launch_vendor для сцены."""
-    explicit = os.environ.get("IIWA_GZ_LAUNCH_ROOT", "").strip()
-    candidates = [Path(explicit)] if explicit else []
-    candidates.extend(
-        [
-            Path("/opt/ros/jazzy/opt/gz_launch_vendor"),
-            Path("/opt/ros/jazzy/opt/gz_launch7_vendor"),
-        ]
-    )
-    for candidate in candidates:
-        if candidate and _gz_launch_root_valid(candidate):
-            return candidate
-
-    cache = Path(workdir) / "gz_launch_vendor"
-    cache.mkdir(parents=True, exist_ok=True)
-    download = subprocess.run(
-        ["apt-get", "download", "ros-jazzy-gz-launch-vendor"],
-        cwd=str(cache),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=240.0,
-    )
-    if download.returncode != 0:
-        raise AssertionError(
-            "Не удалось получить официальный ros-jazzy-gz-launch-vendor для "
-            "реального браузерного сценария. Установите пакет или задайте "
-            "IIWA_GZ_LAUNCH_ROOT.\n"
-            f"stdout:\n{download.stdout}\nstderr:\n{download.stderr}"
-        )
-    debs = sorted(cache.glob("ros-jazzy-gz-launch-vendor_*.deb"))
-    assert debs, "apt-get download не создал deb-пакет gz-launch-vendor"
-    extract = cache / "extract"
-    if not extract.is_dir():
-        unpacked = subprocess.run(
-            ["dpkg-deb", "-x", str(debs[0]), str(extract)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=120.0,
-        )
-        assert unpacked.returncode == 0, unpacked.stderr
-    root = extract / "opt" / "ros" / "jazzy" / "opt" / "gz_launch_vendor"
-    assert _gz_launch_root_valid(root), (
-        f"В распакованном gz_launch_vendor нет websocket-плагина: {root}"
-    )
-    return root
 
 
 def clean_runtime_env(workdir: Path, home: Path) -> Dict[str, str]:
@@ -307,7 +240,7 @@ def write_setting(
     target: Path,
     *,
     web_port: int,
-    viewer: str = "web",
+    viewer: str = "headless",
     web_enabled: bool = True,
     cameras: bool = True,
     world: Optional[str] = None,
@@ -467,18 +400,15 @@ class LaunchSession:
         *,
         name: str,
         artifacts: Path,
-        viewer: str = "web",
-        viz_port: int = 0,
+        viewer: str = "headless",
         timeout: float = 45.0,
         extra_args: str = "",
-        gz_launch_root: Optional[Path] = None,
     ) -> None:
         self.setting = Path(setting)
         self.workdir = Path(workdir)
         self.name = name
         self.artifacts = Path(artifacts)
         self.viewer = viewer
-        self.viz_port = int(viz_port)
         self.log_path = self.artifacts / "ros_logs" / f"{name}-launch.log"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.home = self.workdir / "home"
@@ -499,8 +429,6 @@ class LaunchSession:
                 "ROS_HOME": str(self.workdir / "ros_home"),
             }
         )
-        if gz_launch_root is not None:
-            self.env["IIWA_GZ_LAUNCH_ROOT"] = str(gz_launch_root)
         launch_args = (
             f"setting:={shlex.quote(str(self.setting))} "
             "runtime_mode:=simulation runtime_backend:=local "
@@ -509,13 +437,6 @@ class LaunchSession:
             "motion_manager:=true "
             f"motion_drive_domain:={self.drive_domain} "
         )
-        if viewer == "web":
-            launch_args += (
-                "visualization:=true visualization_host:=127.0.0.1 "
-                f"visualization_port:={self.viz_port} "
-            )
-        else:
-            launch_args += "visualization:=false "
         if extra_args:
             launch_args += extra_args + " "
         script = (
@@ -571,219 +492,6 @@ class LaunchSession:
         except Exception:
             pass
         return wait_no_marker_pids(self.partition, timeout=8.0)
-
-
-class BrowserSession:
-    """Настоящий headless Chrome через CDP без DISPLAY."""
-
-    def __init__(self, url: str, profile_dir: Path, log_path: Path) -> None:
-        self.url = url
-        self.profile_dir = Path(profile_dir)
-        self.log_path = Path(log_path)
-        self.port = free_port()
-        self.proc: Optional[subprocess.Popen] = None
-        self.log_handle: Any = None
-        self.ws: Any = None
-        self.counter = 0
-        self.env: Dict[str, str] = {}
-        self.chrome_tmp: Optional[Path] = None
-
-    def start(self, timeout: float = 25.0) -> None:
-        """Запускает Chrome без DISPLAY и подключается по CDP."""
-        assert Path(CHROME).is_file(), f"Не найден браузер {CHROME}"
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self.chrome_tmp = Path(tempfile.mkdtemp(prefix="cobot16-chrome-", dir="/tmp"))
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in ("DISPLAY", "WAYLAND_DISPLAY")
-        }
-        env["HOME"] = str(self.profile_dir)
-        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
-        # Короткий путь TMPDIR нужен для Unix-сокета SingletonSocket Chrome.
-        env["TMPDIR"] = str(self.chrome_tmp)
-        env["TMP"] = str(self.chrome_tmp)
-        env["TEMP"] = str(self.chrome_tmp)
-        self.env = dict(env)
-        self.log_handle = open(self.log_path, "w", encoding="utf-8")
-        self.proc = subprocess.Popen(
-            [
-                CHROME,
-                "--headless=new",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--use-angle=swiftshader",
-                "--enable-unsafe-swiftshader",
-                "--ignore-gpu-blocklist",
-                "--window-size=1280,800",
-                "--hide-scrollbars",
-                f"--remote-debugging-port={self.port}",
-                "--remote-allow-origins=*",
-                f"--user-data-dir={self.profile_dir}",
-                self.url,
-            ],
-            env=env,
-            stdout=self.log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            text=True,
-        )
-        deadline = time.monotonic() + timeout
-        page = None
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                text = self.log_path.read_text(encoding="utf-8", errors="replace")
-                raise AssertionError(
-                    f"Chrome завершился до подключения CDP.\n{text[-3000:]}"
-                )
-            try:
-                response = httpx.get(
-                    f"http://127.0.0.1:{self.port}/json/list", timeout=1.0
-                )
-                pages = [
-                    item
-                    for item in response.json()
-                    if item.get("type") == "page"
-                    and str(item.get("url", "")).startswith("http://127.0.0.1")
-                ]
-                if pages:
-                    page = pages[0]
-                    break
-            except Exception:
-                pass
-            time.sleep(0.2)
-        assert page is not None, "Chrome не создал страницу для подключения CDP"
-        ws_url = str(page["webSocketDebuggerUrl"]).replace("localhost", "127.0.0.1")
-        self.ws = ws_connect(ws_url, max_size=32 * 1024 * 1024)
-        self._call("Page.enable")
-        self._call("Runtime.enable")
-        self._call("Page.navigate", {"url": self.url})
-
-    def _call(
-        self,
-        method: str,
-        params: Optional[Dict[str, Any]] = None,
-        timeout: float = 20.0,
-    ) -> Dict[str, Any]:
-        assert self.ws is not None, "CDP ещё не подключён"
-        self.counter += 1
-        request_id = self.counter
-        self.ws.send(
-            json.dumps({"id": request_id, "method": method, "params": params or {}})
-        )
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            try:
-                raw = self.ws.recv(timeout=remaining)
-            except TimeoutError as exc:
-                raise AssertionError(f"CDP {method} не ответил за {timeout} с") from exc
-            message = json.loads(raw)
-            if message.get("id") == request_id:
-                if "error" in message:
-                    raise AssertionError(f"Ошибка CDP {method}: {message['error']}")
-                return message.get("result", {})
-        raise AssertionError(f"CDP {method} не получил ответ за {timeout} с")
-
-    def eval(self, expression: str, timeout: float = 20.0) -> Any:
-        """Выполняет JavaScript на странице."""
-        result = self._call(
-            "Runtime.evaluate",
-            {
-                "expression": expression,
-                "returnByValue": True,
-                "awaitPromise": True,
-                "userGesture": True,
-            },
-            timeout=timeout,
-        )
-        if result.get("exceptionDetails"):
-            details = result["exceptionDetails"]
-            raise AssertionError(
-                "Ошибка JavaScript в браузере: "
-                + str(details.get("exception", {}).get("description") or details.get("text"))
-            )
-        return result.get("result", {}).get("value")
-
-    def state(self) -> Dict[str, Any]:
-        return self.eval(
-            "(() => { if (!window.__viewer || !window.__viewer.getState) return null;"
-            " return window.__viewer.getState(); })()"
-        )
-
-    def wait_until(
-        self,
-        predicate: Callable[[Any], bool],
-        *,
-        timeout: float = 35.0,
-        interval: float = 0.2,
-        message: str = "условие браузера",
-    ) -> Any:
-        def check() -> Any:
-            value = self.state()
-            try:
-                return value if predicate(value) else None
-            except Exception:
-                return None
-
-        return wait_until(
-            check, timeout=timeout, interval=interval, message=message
-        )
-
-    def screenshot(self, path: Path) -> Path:
-        """Сохраняет кадр страницы в PNG через CDP."""
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        result = self._call(
-            "Page.captureScreenshot", {"format": "png", "fromSurface": True}
-        )
-        data = result.get("data")
-        assert data, "CDP не вернул данные кадра"
-        path.write_bytes(base64.b64decode(data))
-        return path
-
-    def close(self) -> None:
-        """Закрывает WebSocket и Chrome."""
-        if self.ws is not None:
-            try:
-                self.ws.close()
-            except Exception:
-                pass
-            self.ws = None
-        if self.proc is not None:
-            terminate_group(self.proc, timeout=5.0)
-            self.proc = None
-        if self.log_handle is not None:
-            try:
-                self.log_handle.close()
-            except Exception:
-                pass
-            self.log_handle = None
-        if self.chrome_tmp is not None:
-            shutil.rmtree(self.chrome_tmp, ignore_errors=True)
-            self.chrome_tmp = None
-
-
-def wait_viz_ready(viz_port: int, timeout: float = 45.0) -> Dict[str, Any]:
-    """Ждёт готовности локального сервера сцены Gzweb."""
-
-    def check() -> Optional[Dict[str, Any]]:
-        response = httpx.get(
-            f"http://127.0.0.1:{viz_port}/viewer/health", timeout=1.0
-        )
-        if response.status_code != 200:
-            return None
-        data = response.json()
-        if data.get("ok") and data.get("gz_launch", {}).get("ready"):
-            return data
-        return None
-
-    return wait_until(
-        check,
-        timeout=timeout,
-        interval=0.2,
-        message="готовность сервера сцены iiwa_visualization",
-    )
 
 
 def switch_helper_script() -> str:

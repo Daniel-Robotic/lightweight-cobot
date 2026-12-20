@@ -13,7 +13,8 @@ robot:
 runtime:
   mode: "simulation"   # simulation | real
   backend: "local"     # local | docker
-  viewer: "web"        # web | gui | headless
+  viewer: "headless"   # gui — Gazebo GUI; headless — без Gazebo GUI
+  rviz: false          # Независимое окно RViz
 
 digital_twin:
   gazebo:
@@ -91,53 +92,3 @@ foxglove:
   include_hidden: false # Показывать клиенту скрытые топики и сервисы (начинаются с _)
   asset_uri_allowlist: ['^package://(?:[-\w%]+/)*[-\w%.]+\.(?:dae|fbx|glb|gltf|jpeg|jpg|mtl|obj|png|stl|tif|tiff|urdf|webp|xacro)$'] # Regex-список URI вида package://..., из которых bridge разрешает отдавать файлы-ассеты (URDF, mesh и т.п.)
   ignore_unresponsive_param_nodes: true # Не падать, если нода не отвечает на запросы параметров (защита от зависания при старте)
-
-visualization:
-  # Конфигурация интерактивной сцены в браузере (iiwa_visualization, этап 13).
-  # Клиент использует Gzweb SceneManager и WebSocket gz-launch. Мост к gz-launch
-  # работает только на чтение сцены (protos, topics-types, worlds, scene, sub,
-  # asset); управление миром и объектами идёт через /api/v1 этапа 12.
-  server:
-    host: "0.0.0.0"
-    port: 8008
-
-  gzweb:
-    # Порт плагина websocket_server из gz-launch; 0 — выбрать свободный.
-    gz_launch_port: 0
-    # Каталог установленного gz_launch_vendor; пусто — стандартный поиск.
-    gz_launch_root: ""
-    # Режим только чтения сцены: управляющие операции и сервисы запрещены.
-    read_only: true
-    allowed_operations:
-      - protos
-      - topics-types
-      - worlds
-      - scene
-      - sub
-      - unsub
-      - throttle
-      - asset
-    # Разрешённые топики чтения сцены (шаблоны fnmatch).
-    allowed_topics:
-      - "/world/*/scene/info"
-      - "/world/*/dynamic_pose/info"
-      - "/world/*/pose/info"
-    # Локальные корни ресурсов; наружу за пределы этих каталогов мост не выходит.
-    asset_roots:
-      - "pkg://iiwa_description"
-      - "pkg://iiwa_config"
-
-  ui:
-    # Команд движения манипулятора из интерфейса нет.
-    motion_commands: false
-    # Период опроса состояния симуляции и камер, мс.
-    status_poll_ms: 700
-    # Период обновления списка траекторий для предпросмотра, мс.
-    trajectory_poll_ms: 2500
-    # Частота подключения к /api/v1/ws/cameras/{id}/{stream}, мс.
-    camera_reconnect_ms: 800
-
-  gzweb_library:
-    name: "gzweb"
-    version: "3.0.2"
-    gz_launch_version: "7.1.2"

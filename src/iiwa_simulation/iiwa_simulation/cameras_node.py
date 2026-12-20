@@ -39,7 +39,7 @@ R_FLOAT32 = 13
 
 def _qos_default() -> QoSProfile:
     """QoS публикации сенсорных потоков с малой очередью."""
-    return QoSProfile(depth=2, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
+    return QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
 
 
 def _stamp_from_gz(header: Any) -> Tuple[int, int]:
@@ -72,7 +72,7 @@ class CameraRuntime:
         self._points_enabled = bool(config.get("points_enabled", True))
         self._enabled = True
         self._lock = threading.RLock()
-        self._gz_subscribed = False
+        self._gz_active: set[str] = set()
         self._last_rgb_stamp: Optional[float] = None
         self._last_depth_stamp: Optional[float] = None
         self._last_intrinsics = self._default_intrinsics()
@@ -84,7 +84,7 @@ class CameraRuntime:
         }
         with self._lock:
             self._create_publishers_locked()
-            self._subscribe_locked()
+            self._sync_demand_locked()
 
     @property
     def enabled(self) -> bool:
@@ -140,26 +140,69 @@ class CameraRuntime:
         for kind in list(self._publishers):
             self._destroy_publisher_locked(kind)
 
-    def _subscribe_locked(self) -> None:
-        """Подписывается на gz-transport топики сенсора камеры."""
-        if self._gz_subscribed:
+    def _subscribed_count(self, kind: str) -> int:
+        """Возвращает число ROS-подписчиков потока камеры."""
+        publisher = self._publishers.get(kind)
+        if publisher is None:
+            return 0
+        return int(publisher.get_subscription_count())
+
+    def _subscribe_gz_locked(self, key: str) -> None:
+        """Подписывает gz-transport на поток сенсора при наличии спроса."""
+        if key in self._gz_active:
             return
         gz_node = self._node.gz_node
-        gz_node.subscribe(GzImage, self._gz_topics["rgb"], self._on_gz_rgb)
-        gz_node.subscribe(GzImage, self._gz_topics["depth"], self._on_gz_depth)
-        gz_node.subscribe(GzCameraInfo, self._gz_topics["info"], self._on_gz_info)
-        self._gz_subscribed = True
+        if key == "rgb":
+            gz_node.subscribe(GzImage, self._gz_topics[key], self._on_gz_rgb)
+            self._last_rgb_stamp = None
+        elif key == "depth":
+            gz_node.subscribe(GzImage, self._gz_topics[key], self._on_gz_depth)
+            self._last_depth_stamp = None
+        else:
+            gz_node.subscribe(GzCameraInfo, self._gz_topics[key], self._on_gz_info)
+        self._gz_active.add(key)
+
+    def _unsubscribe_gz_locked(self, key: str) -> None:
+        """Отписывает gz-transport от потока сенсора без спроса."""
+        if key not in self._gz_active:
+            return
+        try:
+            self._node.gz_node.unsubscribe(self._gz_topics[key])
+        except Exception:
+            pass
+        self._gz_active.discard(key)
+
+    def _sync_demand_locked(self) -> None:
+        """Приводит подписки gz-transport в соответствие спросу ROS-потребителей.
+
+        Gazebo рендерит сенсор только при наличии подписчика на его поток,
+        поэтому без подписчиков RGB, глубины, CameraInfo и точек подписки
+        снимаются, а при появлении первого потребителя восстанавливаются.
+        """
+        if not self._enabled:
+            self._unsubscribe_locked()
+            return
+        need_points = (
+            self._points_enabled and self._subscribed_count("points") > 0
+        )
+        need_depth = self._subscribed_count("depth") > 0
+        need_rgb = self._subscribed_count("rgb") > 0
+        need_info = self._subscribed_count("info") > 0
+        demands = {
+            "rgb": need_rgb,
+            "depth": need_depth or need_points,
+            "info": need_info or need_points,
+        }
+        for key, needed in demands.items():
+            if needed:
+                self._subscribe_gz_locked(key)
+            else:
+                self._unsubscribe_gz_locked(key)
 
     def _unsubscribe_locked(self) -> None:
         """Отписывается от gz-transport, чтобы Gazebo не рендерил сенсор."""
-        if not self._gz_subscribed:
-            return
-        for topic in self._gz_topics.values():
-            try:
-                self._node.gz_node.unsubscribe(topic)
-            except Exception:
-                pass
-        self._gz_subscribed = False
+        for key in list(self._gz_active):
+            self._unsubscribe_gz_locked(key)
 
     def set_enabled(self, enabled: bool) -> None:
         """Включает или выключает камеру вместе со всеми потоками."""
@@ -169,7 +212,7 @@ class CameraRuntime:
                 self._last_rgb_stamp = None
                 self._last_depth_stamp = None
                 self._create_publishers_locked()
-                self._subscribe_locked()
+                self._sync_demand_locked()
             else:
                 self._unsubscribe_locked()
                 self._destroy_all_publishers_locked()
@@ -188,6 +231,7 @@ class CameraRuntime:
                         )
                 else:
                     self._destroy_publisher_locked("points")
+                self._sync_demand_locked()
 
     def _should_publish(self, last: Optional[float], current: float, rate: float) -> bool:
         """Прореживает поток по симуляционным меткам времени."""
@@ -203,7 +247,8 @@ class CameraRuntime:
         """Публикует RGB-кадр в sensor_msgs/Image (rgb8)."""
         try:
             with self._lock:
-                if not self._enabled or "rgb" not in self._publishers:
+                rgb_pub = self._publishers.get("rgb")
+                if not self._enabled or rgb_pub is None or not rgb_pub.get_subscription_count():
                     return
                 fmt = int(msg.pixel_format_type)
                 if fmt != RGB_INT8:
@@ -236,7 +281,7 @@ class CameraRuntime:
                 out.is_bigendian = 0
                 out.step = width * 3
                 out.data = data
-                self._publishers["rgb"].publish(out)
+                rgb_pub.publish(out)
         except Exception as exc:  # pragma: no cover - защита потока gz-transport
             self._node.get_logger().error(
                 f"Камера '{self.id}': ошибка публикации RGB: {exc}"
@@ -291,7 +336,19 @@ class CameraRuntime:
         """Публикует 32FC1-глубину в метрах и опционально PointCloud2."""
         try:
             with self._lock:
-                if not self._enabled or "depth" not in self._publishers:
+                if not self._enabled:
+                    return
+                depth_pub = self._publishers.get("depth")
+                points_pub = self._publishers.get("points")
+                need_points = bool(
+                    self._points_enabled
+                    and points_pub is not None
+                    and points_pub.get_subscription_count()
+                )
+                need_depth = bool(
+                    depth_pub is not None and depth_pub.get_subscription_count()
+                )
+                if not need_points and not need_depth:
                     return
                 sec, nsec = _stamp_from_gz(msg.header)
                 stamp_sec = _stamp_seconds(sec, nsec)
@@ -303,19 +360,20 @@ class CameraRuntime:
                 self._last_depth_stamp = stamp_sec
                 height, width = depth.shape
 
-                depth_msg = Image()
-                depth_msg.header.stamp.sec = sec
-                depth_msg.header.stamp.nanosec = nsec
-                depth_msg.header.frame_id = self.optical_frame
-                depth_msg.height = height
-                depth_msg.width = width
-                depth_msg.encoding = "32FC1"
-                depth_msg.is_bigendian = 0
-                depth_msg.step = width * 4
-                depth_msg.data = depth.tobytes(order="C")
-                self._publishers["depth"].publish(depth_msg)
+                if need_depth:
+                    depth_msg = Image()
+                    depth_msg.header.stamp.sec = sec
+                    depth_msg.header.stamp.nanosec = nsec
+                    depth_msg.header.frame_id = self.optical_frame
+                    depth_msg.height = height
+                    depth_msg.width = width
+                    depth_msg.encoding = "32FC1"
+                    depth_msg.is_bigendian = 0
+                    depth_msg.step = width * 4
+                    depth_msg.data = depth.tobytes(order="C")
+                    depth_pub.publish(depth_msg)
 
-                if self._points_enabled and "points" in self._publishers:
+                if need_points:
                     points = self._compute_points(depth)
                     cloud = PointCloud2()
                     cloud.header.stamp.sec = sec
@@ -340,7 +398,7 @@ class CameraRuntime:
                     cloud.point_step = 12
                     cloud.row_step = width * 12
                     cloud.data = points.tobytes(order="C")
-                    self._publishers["points"].publish(cloud)
+                    points_pub.publish(cloud)
         except Exception as exc:  # pragma: no cover - защита потока gz-transport
             self._node.get_logger().error(
                 f"Камера '{self.id}': ошибка публикации глубины/облака: {exc}"
@@ -350,7 +408,8 @@ class CameraRuntime:
         """Публикует CameraInfo с frame_id = optical_frame из профиля."""
         try:
             with self._lock:
-                if not self._enabled or "info" not in self._publishers:
+                info_pub = self._publishers.get("info")
+                if not self._enabled or info_pub is None:
                     return
                 sec, nsec = _stamp_from_gz(msg.header)
                 width = int(msg.width) or self._width
@@ -374,6 +433,8 @@ class CameraRuntime:
                 r = [float(v) for v in msg.rectification_matrix]
                 if len(r) != 9:
                     r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                if not info_pub.get_subscription_count():
+                    return
                 out = CameraInfo()
                 out.header.stamp.sec = sec
                 out.header.stamp.nanosec = nsec
@@ -385,7 +446,7 @@ class CameraRuntime:
                 out.k = k
                 out.r = r
                 out.p = p
-                self._publishers["info"].publish(out)
+                info_pub.publish(out)
         except Exception as exc:  # pragma: no cover - защита потока gz-transport
             self._node.get_logger().error(
                 f"Камера '{self.id}': ошибка публикации CameraInfo: {exc}"
@@ -447,7 +508,19 @@ class CamerasNode(Node):
             self.get_logger().warning("Активные камеры в профиле не заданы.")
         self.create_service(ControlCamera, "/cameras/control", self._handle_control)
         self._tf_timer = self.create_timer(0.5, self._publish_static_tf)
+        self._demand_timer = self.create_timer(0.1, self._update_demands)
         self._world_transforms = world_transforms
+
+    def _update_demands(self) -> None:
+        """Синхронизирует подписки gz-transport с активными ROS-подписчиками."""
+        for camera in list(self._cameras.values()):
+            try:
+                with camera._lock:
+                    camera._sync_demand_locked()
+            except Exception as exc:  # pragma: no cover - защита таймера
+                self.get_logger().warning(
+                    f"Камера '{camera.id}': ошибка обновления спроса: {exc}"
+                )
 
     def _publish_static_tf(self) -> None:
         """Повторно публикует статические TF верхних камер с текущим временем."""

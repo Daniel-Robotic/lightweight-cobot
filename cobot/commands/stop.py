@@ -4,12 +4,14 @@
 API /api/v1/motion/stop и ожидается подтверждение stop_confirmed. При отказе
 или недоступности подтверждения команда не сообщает об успехе и не завершает
 процессы. После подтверждения завершаются только процессы, сигналы, порты и
-адрес браузера, записанные за этим экземпляром.
+окна, записанные за этим экземпляром. Параллельные stop сериализуются
+блокировкой, поэтому повторный вызов видит уже очищенное состояние.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -129,8 +131,8 @@ def _cleanup_instance(state: Dict[str, Any]) -> None:
     process.remove_instance_state(instance_id or None)
 
 
-def stop_running(timeout: Optional[float] = None, *, quiet: bool = False) -> int:
-    """Останавливает текущий принадлежащий экземпляр; возвращает код выхода."""
+def _stop_running_locked(timeout: Optional[float], *, quiet: bool) -> int:
+    """Останавливает принадлежащий экземпляр под блокировкой."""
     state = process.read_instance_state()
     if state is None:
         if not quiet:
@@ -140,7 +142,9 @@ def stop_running(timeout: Optional[float] = None, *, quiet: bool = False) -> int
     instance_id = str(state.get("instance_id", ""))
     pid = int(state.get("pid", 0) or 0)
     owned = process.process_is_owned(pid, state.get("starttime"), instance_id)
+    from cobot.commands.windows import close_all
     if not owned:
+        close_all(state)
         # Повторный stop или устаревшая запись: чужие процессы не затрагиваются.
         _cleanup_instance(state)
         if not quiet:
@@ -164,6 +168,7 @@ def stop_running(timeout: Optional[float] = None, *, quiet: bool = False) -> int
         if not quiet:
             ui.info(f"Останов движения подтверждён: {reason}")
 
+    close_all(state)
     container = state.get("container") or ""
     process_kind = str(state.get("process_kind", ""))
     container_stopped = False
@@ -204,6 +209,18 @@ def stop_running(timeout: Optional[float] = None, *, quiet: bool = False) -> int
     if not quiet:
         done(True, "Экземпляр остановлен")
     return 0
+
+
+def stop_running(timeout: Optional[float] = None, *, quiet: bool = False) -> int:
+    """Останавливает текущий принадлежащий экземпляр; возвращает код выхода."""
+    lock_path = process.state_root() / "stop.lock"
+    try:
+        lock_handle = lock_path.open("a")
+    except OSError:
+        return _stop_running_locked(timeout, quiet=quiet)
+    with lock_handle as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _stop_running_locked(timeout, quiet=quiet)
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:

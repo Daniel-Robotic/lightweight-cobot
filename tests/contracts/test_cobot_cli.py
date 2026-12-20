@@ -5,7 +5,7 @@
 - «Без вопросов»: при закрытом stdin выбирается docker --simulate --headless
   --no-cameras; нет запроса ввода, дисплея, окон, браузера и камер; файл
   настроек остаётся прежним. Отдельно проверяется запуск по умолчанию
-  (симуляция local/web) и headless без отключения камер.
+  (симуляция local/headless) и headless без отключения камер.
 - «Режимы»: конфиг с реальным режимом без явного --real отклоняется до старта
   и без подключения к FRI; взаимоисключающие ключи отклоняются до старта;
   три режима визуализации для local и docker проходят через тестовый адаптер;
@@ -47,6 +47,8 @@ REQUIRED_COMMANDS = [
     "docker-setup",
     "robot-setup",
     "run",
+    "gazebo",
+    "rviz",
     "stop",
     "restart",
     "status",
@@ -283,7 +285,6 @@ def _write_config(tmp_path: Path, **options: Any) -> Path:
     data["web"]["enabled"] = bool(options.get("web_enabled", True))
     data["web"]["port"] = int(options.get("web_port", _free_port()))
     data["web"]["host"] = "127.0.0.1"
-    data["visualization"]["server"]["port"] = _free_port()
     data["foxglove"]["enabled"] = bool(options.get("foxglove_enabled", False))
     data["foxglove"]["port"] = int(options.get("foxglove_port", _free_port()))
     if "cameras_enabled" in options:
@@ -392,6 +393,16 @@ def _finish(proc: subprocess.Popen[str], timeout: float = 15.0) -> tuple[int, st
     return proc.returncode, out or ""
 
 
+def _wait_exit_or_kill(proc: subprocess.Popen[str], timeout: float = 3.0) -> None:
+    """Даёт CLI завершиться после stop, иначе принудительно завершает."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 def _wait_dead(pid: int, timeout: float = 8.0) -> None:
     """Ждёт исчезновения процесса из таблицы процессов."""
     deadline = time.monotonic() + timeout
@@ -487,11 +498,7 @@ def test_no_questions_closed_stdin_docker_headless_no_cameras(
         assert req["viewer"] == "headless"
         assert req["cameras"] == [], "Камеры должны быть отключены ключом --no-cameras"
         assert req["rviz"] is False, "Headless не должен запускать окна RViz"
-        assert req["visualization"]["enabled"] is False, (
-            "Headless не должен запускать браузерную сцену"
-        )
-        assert not req["browser"]["url"], "Headless не должен иметь адрес браузера"
-        assert req["browser"]["should_open"] is False
+        assert not {"visualization", "browser"} & req.keys()
         assert req["effective_settings"]["runtime"]["viewer"] == "headless"
         assert req["effective_settings"]["runtime"]["backend"] == "docker"
         assert req["effective_settings"]["runtime"]["mode"] == "simulation"
@@ -518,10 +525,10 @@ def test_no_questions_closed_stdin_docker_headless_no_cameras(
         assert config.read_bytes() == before, "Файл настроек изменился при запуске"
 
 
-def test_no_questions_default_is_local_web_and_headless_keeps_cameras(
+def test_no_questions_default_is_local_headless_and_headless_keeps_cameras(
     cli_ctx: CliContext, tmp_path: Path
 ) -> None:
-    """По умолчанию симуляция local/web; headless не отключает камеры сам."""
+    """По умолчанию симуляция local/headless; headless не отключает камеры сам."""
     adapter = _write_adapter(tmp_path)
     config = _write_config(tmp_path, cameras_enabled=True)
     before = config.read_bytes()
@@ -544,19 +551,14 @@ def test_no_questions_default_is_local_web_and_headless_keeps_cameras(
         req = _read_record(record)["request"]
         assert req["backend"] == "local"
         assert req["mode"] == "simulation"
-        assert req["viewer"] == "web"
+        assert req["viewer"] == "headless"
         assert len(req["cameras"]) == 2, "По умолчанию обе камеры включены"
-        assert req["visualization"]["enabled"] is True
-        assert req["browser"]["should_open"] is True
-        assert req["browser"]["url"], "Web-режим должен иметь адрес браузера"
-        visualization = yaml.safe_load(before)["visualization"]
-        assert req["effective_settings"]["visualization"] == visualization
-        assert req["browser"]["url"] == f"http://127.0.0.1:{visualization['server']['port']}/"
+        assert not {"visualization", "browser"} & req.keys()
+        assert "visualization" not in req["effective_settings"]
         stop = _run_cli(env, "stop")
         assert stop.returncode == 0, stop.stdout + stop.stderr
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        _wait_exit_or_kill(proc)
         run_rc, run_out = _finish(proc)
         assert run_rc == 0, f"run завершился с кодом {run_rc}:\n{run_out}"
         assert "Как запустить" not in run_out and "Что запустить" not in run_out
@@ -582,15 +584,13 @@ def test_no_questions_default_is_local_web_and_headless_keeps_cameras(
         assert req2["viewer"] == "headless"
         assert len(req2["cameras"]) == 2, "Headless не отключает камеры"
         assert req2["rviz"] is False
-        assert req2["visualization"]["enabled"] is False
-        assert not req2["browser"]["url"]
+        assert not {"visualization", "browser"} & req2.keys()
         assert data2["env"]["DISPLAY"] is None
         assert data2["env"]["WAYLAND_DISPLAY"] is None
         stop2 = _run_cli(env2, "stop")
         assert stop2.returncode == 0, stop2.stdout + stop2.stderr
     finally:
-        if proc2.poll() is None:
-            proc2.kill()
+        _wait_exit_or_kill(proc2)
         run_rc2, run_out2 = _finish(proc2)
         assert run_rc2 == 0, f"run завершился с кодом {run_rc2}:\n{run_out2}"
         assert config.read_bytes() == before
@@ -655,18 +655,18 @@ def test_modes_real_config_requires_explicit_confirmation_and_conflicts_rejected
         stop = _run_cli(env, "stop")
         assert stop.returncode == 0, stop.stdout + stop.stderr
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        _wait_exit_or_kill(proc)
         run_rc, run_out = _finish(proc)
         assert run_rc == 0, f"run завершился с кодом {run_rc}:\n{run_out}"
 
 
 @pytest.mark.parametrize("backend", ["local", "docker"])
-@pytest.mark.parametrize("viewer", ["web", "gui", "headless"])
-def test_modes_three_viewers_for_two_backends_via_adapter(
-    cli_ctx: CliContext, tmp_path: Path, backend: str, viewer: str
+@pytest.mark.parametrize("viewer", ["gui", "rviz", "both", "headless"])
+@pytest.mark.parametrize("api", [True, False])
+def test_modes_four_viewers_for_two_backends_via_adapter(
+    cli_ctx: CliContext, tmp_path: Path, backend: str, viewer: str, api: bool
 ) -> None:
-    """Три режима визуализации для local и docker проходят через адаптер."""
+    """Четыре режима визуализации для local и docker проходят через адаптер."""
     adapter = _write_adapter(tmp_path)
     config = _write_config(tmp_path, cameras_enabled=True)
     before = config.read_bytes()
@@ -684,12 +684,9 @@ def test_modes_three_viewers_for_two_backends_via_adapter(
         ready=ready,
     )
     args = ["run", backend, "--simulate"]
-    if viewer == "web":
-        args.append("--web")
-    elif viewer == "gui":
-        args.extend(["--gui", "--rviz"])
-    else:
-        args.append("--headless")
+    args.extend(["--gui", "--rviz"] if viewer == "both" else ["--" + viewer])
+    if not api:
+        args.append("--no-api")
 
     proc = _start_cli(env, *args)
     try:
@@ -698,23 +695,17 @@ def test_modes_three_viewers_for_two_backends_via_adapter(
         req = data["request"]
         assert req["backend"] == backend
         assert req["mode"] == "simulation"
-        assert req["viewer"] == viewer
+        assert req["viewer"] == ("gui" if viewer in ("gui", "both") else "headless")
         assert len(req["cameras"]) == 2, f"{tag}: камеры не должны отключаться автоматически"
-        assert req["visualization"]["enabled"] is (viewer == "web")
-        assert req["browser"]["should_open"] is (viewer == "web")
-        assert bool(req["browser"]["url"]) is (viewer == "web")
-        if viewer == "gui":
-            assert req["rviz"] is True
-            assert data["env"]["DISPLAY"] == ":99", "GUI-режим должен сохранять DISPLAY"
-        else:
-            assert req["rviz"] is False
-            assert data["env"]["DISPLAY"] is None, f"{tag}: DISPLAY не должен передаваться"
-            assert data["env"]["WAYLAND_DISPLAY"] is None
+        assert not {"visualization", "browser"} & req.keys()
+        assert req["rviz"] is (viewer in ("rviz", "both"))
+        assert req["web"]["enabled"] is api
+        assert data["env"]["DISPLAY"] is None
+        assert data["env"]["WAYLAND_DISPLAY"] is None
         stop = _run_cli(env, "stop")
         assert stop.returncode == 0, stop.stdout + stop.stderr
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        _wait_exit_or_kill(proc)
         run_rc, run_out = _finish(proc)
         assert run_rc == 0, f"{tag}: run завершился с кодом {run_rc}:\n{run_out}"
         assert config.read_bytes() == before, f"{tag}: файл настроек изменился"
@@ -773,7 +764,7 @@ def test_modes_interactive_menu_asks_all_questions_and_keeps_config(
         # обе камеры, RViz, Foxglove.
         # tty.setraw сбрасывает ранний ввод: ждём вопроса и готовности терминала.
         deadline = time.monotonic() + 15.0
-        for prompt in ("Среда", "Режим", "Визуализац", "API", "камер", "Включить RViz", "Foxglove"):
+        for prompt in ("Среда", "Режим", "Включить Gazebo", "API", "камер", "Включить RViz", "Foxglove"):
             while prompt not in "".join(chunks) or termios.tcgetattr(master)[3] & termios.ICANON:
                 assert proc.poll() is None and time.monotonic() < deadline, (
                     f"Не дождались вопроса {prompt!r}:\n{''.join(chunks)[-1200:]}"
@@ -785,7 +776,7 @@ def test_modes_interactive_menu_asks_all_questions_and_keeps_config(
         req = data["request"]
         assert req["backend"] == "local"
         assert req["mode"] == "simulation"
-        assert req["viewer"] == "web"
+        assert req["viewer"] == "headless"
         assert req["web"]["enabled"] is True
         assert len(req["cameras"]) == 2
         assert req["rviz"] is False
@@ -793,8 +784,7 @@ def test_modes_interactive_menu_asks_all_questions_and_keeps_config(
         stop = _run_cli(env, "stop")
         assert stop.returncode == 0, stop.stdout + stop.stderr
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        _wait_exit_or_kill(proc)
         proc.wait(timeout=8.0)
         try:
             os.close(master)
@@ -802,9 +792,44 @@ def test_modes_interactive_menu_asks_all_questions_and_keeps_config(
             pass
         thread.join(timeout=2.0)
     output = "".join(chunks)
-    for fragment in ("Среда", "Режим", "Визуализац", "API", "камер", "RViz", "Foxglove"):
+    for fragment in ("Среда", "Режим", "Включить Gazebo", "API", "камер", "RViz", "Foxglove"):
         assert fragment in output, f"В меню --interactive нет вопроса про {fragment!r}:\n{output}"
     assert config.read_bytes() == before, "Интерактивный запуск изменил файл настроек"
+
+
+def test_modes_missing_display_rejected_before_start(
+    cli_ctx: CliContext, tmp_path: Path
+) -> None:
+    """Явные окна без DISPLAY/WAYLAND_DISPLAY отклоняются до запуска сервера."""
+    adapter = _write_adapter(tmp_path)
+    config = _write_config(tmp_path, foxglove_enabled=False)
+    record = tmp_path / "display-record.json"
+    ready = tmp_path / "display-ready"
+    env = _env(cli_ctx, tmp_path, config, adapter, record=record, ready=ready)
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    for flag in ("--gui", "--rviz"):
+        result = _run_cli(env, "run", "local", "--simulate", flag, timeout=20.0)
+        assert result.returncode != 0, f"{flag} без дисплея должен быть отклонён"
+        text = result.stdout + result.stderr
+        assert CYRILLIC.search(text), f"Нет русской причины отказа:\n{text}"
+        assert "дисплей" in text.lower(), f"Нет подсказки о дисплее:\n{text}"
+        assert "--headless" in text, f"Нет подсказки про --headless:\n{text}"
+        assert not record.exists() and not ready.exists(), (
+            f"{flag} без дисплея не должен запускать сервер"
+        )
+    headless = _start_cli(env, "run", "local", "--simulate", "--headless")
+    try:
+        _wait_file(ready, timeout=15.0)
+        req = _read_record(record)["request"]
+        assert req["viewer"] == "headless" and req["rviz"] is False
+        stop = _run_cli(env, "stop")
+        assert stop.returncode == 0, stop.stdout + stop.stderr
+    finally:
+        if headless.poll() is None:
+            headless.kill()
+        rc, out = _finish(headless)
+        assert rc == 0, out
 
 
 # ---------------------------------------------------------------------------
@@ -948,7 +973,7 @@ def test_commands_stop_waits_motion_confirmation_and_cleans_only_own_resources(
         adapter,
         "docker",
         "--simulate",
-        "--web",
+        "--headless",
         extra={"ADAPTER_STOP_LOG": str(stop_log)},
     )
     record = _read_record(record_path)
@@ -964,7 +989,8 @@ def test_commands_stop_waits_motion_confirmation_and_cleans_only_own_resources(
     assert status_data["pid"] == record["pid"]
     assert status_data["backend"] == "docker"
     assert status_data["ports"]["web"] == port
-    assert status_data["browser_url"]
+    assert "browser_url" not in status_data
+    assert not any(w["open"] for w in status_data["windows"].values())
 
     # Журнал экземпляра доступен до и после остановки.
     logs_before = _run_cli(env, "logs")

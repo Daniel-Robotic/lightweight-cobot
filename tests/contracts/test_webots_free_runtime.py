@@ -69,7 +69,6 @@ PROJECT_PACKAGES = (
     "iiwa_web",
     "iiwa_simulation",
     "iiwa_bringup",
-    "iiwa_visualization",
 )
 REMOVED_LEGACY_PATHS = (
     "scripts/install_webots.sh",
@@ -897,7 +896,6 @@ shares = {
         "iiwa_planning",
         "iiwa_simulation",
         "iiwa_utils",
-        "iiwa_visualization",
         "iiwa_web",
     )
 }

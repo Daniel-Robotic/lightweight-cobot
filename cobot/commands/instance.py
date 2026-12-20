@@ -40,19 +40,27 @@ def display_available() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def visualization_port(settings: Any) -> int:
-    """Возвращает порт сцены из эффективных настроек запуска."""
-    return int(settings.visualization.get("server", {}).get("port", 8008))
-
-
 def settings_to_yaml_text(settings: Any) -> str:
-    """Сериализует эффективные настройки без служебного поля camera_entries."""
+    """Сериализует эффективные настройки без служебного поля camera_entries.
+
+    Камеры записываются словарями с сохранением независимого points_enabled,
+    чтобы временный файл launch не терял отключение облака точек.
+    """
     data: Dict[str, Any] = settings.to_dict()
     digital_twin = data.get("digital_twin")
     if isinstance(digital_twin, dict):
         gazebo = digital_twin.get("gazebo")
         if isinstance(gazebo, dict):
             gazebo.pop("camera_entries", None)
+            entries = list(settings.digital_twin.gazebo.camera_entries)
+            if entries:
+                cameras = []
+                for entry in entries:
+                    item: Dict[str, Any] = {"path": str(entry.path), "enabled": True}
+                    if getattr(entry, "points_enabled", None) is not None:
+                        item["points_enabled"] = bool(entry.points_enabled)
+                    cameras.append(item)
+                gazebo["cameras"] = cameras
     return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
 
 

@@ -34,7 +34,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "-p",
         dest="profile",
         default=None,
-        help="профиль проверок: settings, state, cli, ros, browser, container, "
+        help="профиль проверок: settings, state, cli, ros, native, container, "
         "robustness, emergency, integration, all или contract",
     )
     parser.add_argument(

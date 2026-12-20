@@ -5,7 +5,7 @@
 - «Сквозная проверка»: из чистого окружения дважды запускается профиль
   интеграции; оба запуска завершаются без осиротевших узлов, артефакты
   каждого доступны отдельно и содержат JUnit, ROS-логи, версию, матрицу
-  алгоритмов, сценарии торможения и кадры браузера.
+  алгоритмов, сценарии торможения и кадры обеих камер.
 - «Полнота»: намеренное удаление результата зарегистрированного алгоритма
   или обязательной проверки торможения завершает проверку ошибкой с именем
   пропущенного случая.
@@ -39,7 +39,7 @@ REQUIRED_PROFILES = [
     "state",
     "cli",
     "ros",
-    "browser",
+    "native",
     "container",
     "robustness",
     "emergency",
@@ -135,7 +135,6 @@ def _clean_env(
         "PYTHONIOENCODING": "utf-8",
         "PYTHONPATH": os.pathsep.join(python_paths),
         "COBOT_STATE_DIR": str(state),
-        "COBOT_NO_BROWSER": "1",
     }
     for key in (
         "LD_LIBRARY_PATH",
@@ -418,9 +417,8 @@ def test_integration_profile_twice_from_clean_env_without_orphans_and_separate_a
         ), f"В ROS-логах нет журналов запуска: {ros_files[:10]}"
 
         screenshots = run_dir / "screenshots"
-        assert screenshots.is_dir() and any(screenshots.glob("*.png")), (
-            f"В запуске {index} нет снимка реального браузера"
-        )
+        for camera in ("d455_hand", "d455_top"):
+            assert (screenshots / f"{camera}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert (run_dir / "failure_frames").is_dir(), "Нет каталога кадров отказа"
 
         # Вывод CLI указывает отдельный каталог артефактов и отчёт.

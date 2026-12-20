@@ -21,9 +21,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def run(args: argparse.Namespace) -> None:
     """Сначала останавливает принадлежащий экземпляр, затем запускает новый."""
+    run_command._validate_flags(args)
     ui.header("Перезапуск экземпляра")
     state = process.read_instance_state()
     if isinstance(state, dict) and isinstance(state.get("saved"), dict):
+        args.settings = args.settings or state.get("config_path")
         args._restore = dict(state["saved"])
     code = stop_command.stop_running(quiet=False)
     if code != 0:

@@ -151,7 +151,7 @@ jobs:
           - planner-ompl
           - planner-pilz
           - planner-other
-          - browser
+          - native
     steps:
       - name: Checkout
         uses: actions/checkout@v4

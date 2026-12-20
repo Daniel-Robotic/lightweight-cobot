@@ -1,4 +1,4 @@
-"""Состояние экземпляра проекта: процессы, порты, режим и адрес браузера."""
+"""Состояние экземпляра проекта: процессы, порты, режим и окна."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 from typing import Any, Dict
 
 from cobot import process, ui
+from cobot.commands import windows
 
 
 def _status_data() -> Dict[str, Any]:
@@ -37,7 +38,13 @@ def _status_data() -> Dict[str, Any]:
         "container": state.get("container"),
         "ports": state.get("ports") or {},
         "api": state.get("api") or {},
-        "browser_url": state.get("browser_url"),
+        "requested": state.get("requested", {}),
+        "windows": windows.status(state),
+        "domain": state.get("domain"),
+        "partition": state.get("partition"),
+        "world": state.get("world"),
+        "resources": state.get("resources"),
+        "image": state.get("image"),
         "signals": state.get("signals") or [],
         "log_file": state.get("log_file"),
         "effective_settings": state.get("effective_settings"),
@@ -70,8 +77,18 @@ def run(args: argparse.Namespace) -> None:
     if ports:
         port_text = ", ".join(f"{name}={port}" for name, port in ports.items())
         ui.info(f"  Порты:         {port_text}")
-    if data.get("browser_url"):
-        ui.info(f"  Браузер:       {data.get('browser_url')}")
+    if data.get("partition"):
+        ui.info(f"  Раздел Gazebo: {data.get('partition')}")
+    if data.get("domain"):
+        ui.info(f"  ROS_DOMAIN_ID: {data.get('domain')}")
+    if data.get("world"):
+        ui.info(f"  Мир:           {data.get('world')}")
+    if data.get("resources"):
+        ui.info(f"  Ресурсы GZ:    {data.get('resources')}")
+    for kind, window in data["windows"].items():
+        requested = "автозапуск" if data["requested"].get(kind) else "вручную"
+        detail = "открыто" if window["open"] else window.get("error") or "закрыто"
+        ui.info(f"  {kind} ({requested}): {detail}")
     if data.get("signals"):
         ui.info(f"  Сигналы:       {', '.join(data['signals'])}")
     if data.get("log_file"):

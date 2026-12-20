@@ -6,14 +6,14 @@
   lwc с Gazebo; базовый образ без Gazebo и Webots, с MoveIt и API, метки OCI
   revision/version соответствуют рабочей копии; симуляционный образ содержит
   Gazebo и пакеты симуляции.
-- «Рендеринг»: контейнер без DISPLAY и GPU для web и headless; web показывает
-  сцену в браузере на клиенте, headless не открывает окон, оба профиля дают
-  два свежих RGB-D потока; проверяются read-only настройки, проброс портов,
-  сигналы и очистка только собственных контейнеров.
+- «Рендеринг»: контейнер без DISPLAY и GPU в headless-профиле не открывает
+  окон, отдаёт два свежих RGB-D потока и не публикует порт сцены 8008;
+  проверяются read-only настройки, проброс портов API, сигналы и очистка
+  только собственных контейнеров.
 - «Версии»: устаревшая ревизия в метке образа отклоняется CLI с русским
   объяснением и предложением получить или пересобрать нужный образ; смена
   YAML настроек подходящего образа не требует сборки.
-- Отдельно проверяются профили local/docker × web/gui/headless и протокол
+- Отдельно проверяются профили local/docker × gui/rviz/both/headless и протокол
   CPU/GPU (NVIDIA, Intel, AMD, CPU).
 """
 
@@ -39,15 +39,14 @@ from typing import Any, Optional
 import httpx
 import pytest
 import yaml
-from websockets.sync.client import connect as ws_connect
 
 
 REPO = Path(__file__).resolve().parents[2]
 CYRILLIC = re.compile(r"[А-Яа-яЁё]")
-BASE_IMAGE = "lwc-local:lwc-jazzy"
-SIM_IMAGE = "lwc-local:lwc-gazebo-jazzy"
+PREFIX = os.environ.get("COBOT_TEST_IMAGE_PREFIX", "lwc-local")
+BASE_IMAGE = f"{PREFIX}:lwc-jazzy"
+SIM_IMAGE = f"{PREFIX}:lwc-gazebo-jazzy"
 READY_MARKER = "Готовность симуляции Gazebo подтверждена"
-CHROME = "/usr/bin/google-chrome"
 
 
 @dataclass(frozen=True)
@@ -179,51 +178,6 @@ def cli_env() -> dict[str, str]:
     return env
 
 
-@pytest.fixture(scope="session")
-def gz_launch_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Находит или распаковывает официальный gz_launch_vendor для локального web."""
-    candidates = [
-        Path("/opt/ros/jazzy/opt/gz_launch_vendor"),
-        Path("/opt/ros/jazzy/opt/gz_launch7_vendor"),
-    ]
-    for candidate in candidates:
-        executable = candidate / "lib" / "gz" / "launch7" / "gz-launch"
-        plugin = candidate / "lib" / "gz-launch-7" / "plugins" / "libgz-launch-websocket-server.so"
-        if executable.is_file() and plugin.is_file():
-            return candidate
-    tmp = tmp_path_factory.mktemp("gz_launch_vendor")
-    download = subprocess.run(
-        ["apt-get", "download", "ros-jazzy-gz-launch-vendor"],
-        cwd=tmp,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=180.0,
-    )
-    assert download.returncode == 0, (
-        "Не удалось скачать ros-jazzy-gz-launch-vendor для локального web-профиля.\n"
-        f"stdout:\n{download.stdout}\nstderr:\n{download.stderr}"
-    )
-    debs = sorted(tmp.glob("ros-jazzy-gz-launch-vendor_*.deb"))
-    assert debs, "apt-get download не создал deb-пакет gz-launch-vendor"
-    extract = tmp / "extract"
-    unpacked = subprocess.run(
-        ["dpkg-deb", "-x", str(debs[0]), str(extract)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=120.0,
-    )
-    assert unpacked.returncode == 0, unpacked.stderr
-    root = extract / "opt" / "ros" / "jazzy" / "opt" / "gz_launch_vendor"
-    executable = root / "lib" / "gz" / "launch7" / "gz-launch"
-    plugin = root / "lib" / "gz-launch-7" / "plugins" / "libgz-launch-websocket-server.so"
-    assert executable.is_file() and plugin.is_file(), (
-        f"В распакованном gz_launch_vendor нет websocket-плагина: {root}"
-    )
-    return root
-
-
 def _images_built_correctly(revision: str, version: str) -> bool:
     """Проверяет, что оба образа уже собраны из текущей ревизии и версии."""
     expected = {
@@ -266,6 +220,8 @@ def images(cli_env: dict[str, str], tmp_path_factory: pytest.TempPathFactory) ->
                     "-m",
                     "cobot.cli",
                     "docker-setup",
+                    "--prefix",
+                    PREFIX,
                     "--source",
                     "build",
                     "--variant",
@@ -351,7 +307,7 @@ def _cli_env(
     env = dict(base_env)
     env["COBOT_STATE_DIR"] = str(tmp_path / "state")
     env["COBOT_SETTINGS"] = str(config)
-    env["COBOT_NO_BROWSER"] = "1"
+    env["COBOT_DOCKER_IMAGE"] = SIM_IMAGE
     if no_display:
         env.pop("DISPLAY", None)
         env.pop("WAYLAND_DISPLAY", None)
@@ -641,177 +597,6 @@ def _wait_container_absent(name: str, timeout: float = 20.0) -> None:
     raise AssertionError(f"Контейнер {name} остался после остановки")
 
 
-class _Browser:
-    """Минимальный клиент headless Chrome по CDP для проверки сцены."""
-
-    def __init__(self, url: str, profile_dir: Path, log_path: Path) -> None:
-        self.url = url
-        self.profile_dir = profile_dir
-        self.log_path = log_path
-        self.port = _free_port()
-        self.proc: Optional[subprocess.Popen[str]] = None
-        self.log_handle: Any = None
-        self.ws: Any = None
-        self.counter = 0
-
-    def start(self, timeout: float = 20.0) -> None:
-        """Запускает Chrome без DISPLAY и подключается к странице."""
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
-        env["HOME"] = str(self.profile_dir)
-        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
-        self.log_handle = open(self.log_path, "w", encoding="utf-8")
-        self.proc = subprocess.Popen(
-            [
-                CHROME,
-                "--headless=new",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--use-angle=swiftshader",
-                "--enable-unsafe-swiftshader",
-                "--ignore-gpu-blocklist",
-                "--window-size=1280,800",
-                f"--remote-debugging-port={self.port}",
-                "--remote-allow-origins=*",
-                f"--user-data-dir={self.profile_dir}",
-                self.url,
-            ],
-            env=env,
-            stdout=self.log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            text=True,
-        )
-        deadline = time.monotonic() + timeout
-        page = None
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise AssertionError(
-                    f"Chrome завершился до подключения CDP.\n{_log_tail(self.log_path, 3000)}"
-                )
-            try:
-                response = httpx.get(f"http://127.0.0.1:{self.port}/json/list", timeout=1.0)
-                pages = [
-                    item
-                    for item in response.json()
-                    if item.get("type") == "page"
-                    and str(item.get("url", "")).startswith("http://127.0.0.1")
-                ]
-                if pages:
-                    page = pages[0]
-                    break
-            except Exception:
-                pass
-            time.sleep(0.2)
-        assert page is not None, "Chrome не создал страницу для CDP"
-        ws_url = str(page["webSocketDebuggerUrl"]).replace("localhost", "127.0.0.1")
-        self.ws = ws_connect(ws_url, max_size=16 * 1024 * 1024)
-        self._call("Page.enable")
-        self._call("Runtime.enable")
-        self._call("Page.navigate", {"url": self.url})
-
-    def _call(self, method: str, params: Optional[dict[str, Any]] = None, timeout: float = 10.0) -> dict:
-        """Вызывает метод CDP и возвращает результат."""
-        assert self.ws is not None
-        self.counter += 1
-        request_id = self.counter
-        self.ws.send(json.dumps({"id": request_id, "method": method, "params": params or {}}))
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            raw = self.ws.recv(timeout=max(0.05, deadline - time.monotonic()))
-            message = json.loads(raw)
-            if message.get("id") == request_id:
-                if "error" in message:
-                    raise AssertionError(f"Ошибка CDP {method}: {message['error']}")
-                return message.get("result", {})
-        raise AssertionError(f"CDP {method} не ответил за {timeout} с")
-
-    def eval(self, expression: str) -> Any:
-        """Выполняет JavaScript на странице."""
-        result = self._call(
-            "Runtime.evaluate",
-            {
-                "expression": expression,
-                "returnByValue": True,
-                "awaitPromise": True,
-                "userGesture": True,
-            },
-        )
-        if result.get("exceptionDetails"):
-            raise AssertionError(f"Ошибка JavaScript: {result['exceptionDetails']}")
-        return result.get("result", {}).get("value")
-
-    def close(self) -> None:
-        """Закрывает WebSocket и Chrome."""
-        if self.ws is not None:
-            try:
-                self.ws.close()
-            except Exception:
-                pass
-            self.ws = None
-        if self.proc is not None and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                self.proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self.proc.wait(timeout=3.0)
-        if self.log_handle is not None:
-            try:
-                self.log_handle.close()
-            except Exception:
-                pass
-            self.log_handle = None
-
-
-def _check_web_scene(url: str, tmp_path: Path, timeout: float = 45.0) -> str:
-    """Открывает сцену в headless Chrome и ждёт загрузки робота и patron."""
-    browser = _Browser(url, tmp_path / "chrome_profile", tmp_path / "chrome.log")
-    browser.start()
-    try:
-        deadline = time.monotonic() + timeout
-        state = None
-        while time.monotonic() < deadline:
-            state = browser.eval(
-                "(() => { if (!window.__viewer || !window.__viewer.getState) return null;"
-                " return window.__viewer.getState(); })()"
-            )
-            if (
-                isinstance(state, dict)
-                and state.get("connection") == "connected"
-                and state.get("models", {}).get("robot_loaded")
-                and state.get("models", {}).get("patron_loaded")
-            ):
-                break
-            time.sleep(0.35)
-        else:
-            raise AssertionError(
-                f"Сцена не загрузилась в браузере за {timeout:.0f} с: "
-                f"{json.dumps(state, ensure_ascii=False)[:2000]}"
-            )
-        body = str(browser.eval("document.body.innerText") or "")
-        assert CYRILLIC.search(body), "Клиент сцены не содержит русского интерфейса"
-        state = browser.eval(
-            "(() => window.__viewer && window.__viewer.getState ? window.__viewer.getState() : null)()"
-        )
-        path = tmp_path / "browser-scene.json"
-        path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        return body
-    finally:
-        browser.close()
-
-
-# ---------------------------------------------------------------------------
-# «Варианты»
-# ---------------------------------------------------------------------------
-
-
 def test_variants_base_and_sim_images_composition(images: Images) -> None:
     """Базовый образ без Gazebo/Webots с MoveIt и API; симуляционный — с Gazebo."""
     # Проверяем разнесение зависимостей package.xml.
@@ -967,8 +752,8 @@ PY
             "ros2 pkg prefix ros_gz_bridge\n"
             "ros2 pkg prefix gz_ros2_control\n"
             "ros2 pkg prefix iiwa_simulation\n"
-            "ros2 pkg prefix iiwa_visualization\n"
-            "test -x /ros2_ws/install/iiwa_visualization/lib/iiwa_visualization/iiwa_visualization_server\n"
+            "! ros2 pkg prefix iiwa_visualization\n"
+            "command -v gz && ros2 pkg prefix rviz2\n"
             "! command -v webots\n"
         ),
         timeout=120.0,
@@ -993,66 +778,14 @@ PY
 # ---------------------------------------------------------------------------
 
 
-def test_rendering_web_and_headless_without_display_and_gpu(
+def test_rendering_headless_without_display_and_gpu(
     images: Images,
     cli_env: dict[str, str],
     tmp_path: Path,
 ) -> None:
-    """Без DISPLAY и GPU: web показывает сцену клиенту, headless без окон; оба дают два свежих RGB-D потока."""
+    """Без DISPLAY и GPU: headless не открывает окон, без сцены и с двумя свежими RGB-D потоками."""
     assert not _port_occupied(8008), "Порт сцены 8008 занят перед проверкой рендеринга"
     image_id_before = _docker_inspect(images.sim)["Id"]
-
-    # --- web: внеэкранный рендер камер и сцена на клиенте в браузере ---
-    web_port = _free_port()
-    config_web = _write_config(tmp_path, name="web.yaml", web_port=web_port, cameras=True)
-    env_web = _cli_env(
-        cli_env,
-        tmp_path,
-        config_web,
-        extra={"COBOT_GPU_MODE": "cpu"},
-        no_display=True,
-    )
-    log_web = tmp_path / "web.log"
-    proc_web, handle_web = _start_cli(
-        env_web, "run", "docker", "--simulate", "--web", log_path=log_web
-    )
-    try:
-        assert _docker_inspect(images.sim)["Id"] == image_id_before
-        _wait_proc_or_http(
-            proc_web,
-            log_web,
-            f"http://127.0.0.1:{web_port}/openapi.json",
-            timeout=150.0,
-        )
-        health = httpx.get("http://127.0.0.1:8008/viewer/health", timeout=5.0)
-        assert health.status_code == 200 and health.json().get("ok") is True, health.text
-        assert health.json().get("gz_launch", {}).get("ready") is True, health.text
-        _check_web_scene("http://127.0.0.1:8008/", tmp_path)
-        streams_web = _assert_two_fresh_rgbd(web_port)
-        assert len(streams_web) == 4
-
-        state_web = _instance_state(env_web)
-        container = str(state_web["container"])
-        inspect_web = _docker_inspect(container)
-        _assert_no_display_no_gpu(inspect_web)
-        _assert_config_mount_read_only(inspect_web)
-        _assert_port_published(inspect_web, web_port)
-        _assert_port_published(inspect_web, 8008)
-        assert state_web["viewer"] == "web"
-        assert state_web["backend"] == "docker"
-
-        rc_web, stop_out = _stop_cli(env_web, proc_web, handle_web)
-        assert rc_web == 0, f"web завершился с кодом {rc_web}: {stop_out}"
-        _wait_container_absent(container)
-        assert not (Path(env_web["COBOT_STATE_DIR"]) / "instance.json").exists()
-    finally:
-        if proc_web.poll() is None:
-            proc_web.kill()
-            proc_web.wait(timeout=10.0)
-        try:
-            handle_web.close()
-        except Exception:
-            pass
 
     # --- headless: без окон и браузера, но с двумя свежими RGB-D потоками ---
     headless_port = _free_port()
@@ -1427,7 +1160,7 @@ def test_versions_stale_tag_rejected_and_config_change_without_rebuild(
 
 
 # ---------------------------------------------------------------------------
-# Профильная проверка 15: шесть реальных запусков local/docker × web/gui/headless
+# Профильная проверка 15: шесть реальных запусков local/docker × gui/rviz/both/headless
 # ---------------------------------------------------------------------------
 
 
@@ -1453,37 +1186,29 @@ def _check_gui_authorization(backend: str, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("backend", ["local", "docker"])
-@pytest.mark.parametrize("viewer", ["web", "gui", "headless"])
-def test_profile_15_six_real_runs(
+@pytest.mark.parametrize("viewer", ["gui", "rviz", "both", "headless"])
+def test_profile_15_eight_real_runs(
     images: Images,
     cli_env: dict[str, str],
-    gz_launch_root: Path,
     tmp_path: Path,
     backend: str,
     viewer: str,
 ) -> None:
-    """Шесть реальных запусков профилей local/docker × web/gui/headless."""
-    if viewer == "gui":
+    """Шесть реальных запусков профилей local/docker × gui/rviz/both/headless."""
+    if viewer != "headless":
         _check_gui_authorization(backend, tmp_path)
 
     port = _free_port()
     config = _write_config(tmp_path, name=f"{backend}-{viewer}.yaml", web_port=port, cameras=True)
-    extra: dict[str, str] = {"COBOT_GPU_MODE": "cpu" if viewer != "gui" else "auto"}
-    if backend == "local":
-        extra["IIWA_GZ_LAUNCH_ROOT"] = str(gz_launch_root)
-    no_display = viewer != "gui"
-    if viewer == "gui":
+    extra: dict[str, str] = {"COBOT_GPU_MODE": "cpu" if viewer == "headless" else "auto"}
+    no_display = viewer == "headless"
+    if viewer != "headless":
         extra["DISPLAY"] = os.environ.get("DISPLAY", ":0")
         extra["XAUTHORITY"] = os.environ.get("XAUTHORITY") or str(Path.home() / ".Xauthority")
     env = _cli_env(cli_env, tmp_path, config, extra=extra, no_display=no_display)
     log_path = tmp_path / f"{backend}-{viewer}.log"
     args = ["run", backend, "--simulate"]
-    if viewer == "web":
-        args.append("--web")
-    elif viewer == "gui":
-        args.extend(["--gui", "--rviz"])
-    else:
-        args.append("--headless")
+    args.extend(["--gui", "--rviz"] if viewer == "both" else ["--" + viewer])
 
     proc, handle = _start_cli(env, *args, log_path=log_path)
     try:
@@ -1494,27 +1219,21 @@ def test_profile_15_six_real_runs(
         assert len(streams) == 4
         state = _instance_state(env)
         assert state["backend"] == backend
-        assert state["viewer"] == viewer
+        assert state["viewer"] == ("gui" if viewer in ("gui", "both") else "headless")
         assert state["ports"]["web"] == port
-        if viewer == "web":
-            assert state["browser_url"], "Web-профиль должен иметь адрес браузера"
-            assert state["saved"]["rviz"] is False
-            health = httpx.get("http://127.0.0.1:8008/viewer/health", timeout=5.0)
-            assert health.status_code == 200 and health.json().get("ok") is True
-            assert health.json().get("gz_launch", {}).get("ready") is True
-        elif viewer == "headless":
-            assert not state.get("browser_url")
-            assert "visualization" not in (state.get("ports") or {})
-            assert state["saved"]["rviz"] is False
-        else:
-            assert state["saved"]["rviz"] is True
-            pid = int(state["pid"])
-            environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            assert any(
-                item.startswith(b"DISPLAY=") for item in environ
-            ), "GUI-процесс должен получить DISPLAY"
+        assert "browser_url" not in state and "visualization" not in state["ports"]
+        assert state["saved"]["rviz"] is (viewer in ("rviz", "both"))
+        if viewer != "headless":
+            expected = {"both": ["gazebo", "rviz"], "gui": ["gazebo"], "rviz": ["rviz"]}[viewer]
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                status = json.loads(subprocess.check_output(["cobot", "status", "--json"], env=env))
+                if all(status["windows"][k]["open"] for k in expected):
+                    break
+                time.sleep(0.5)
+            assert sorted(k for k,v in status["windows"].items() if v["open"]) == expected, status
             if backend == "docker":
-                inspect_data = _docker_inspect(state["container"])
+                inspect_data = _docker_inspect(status["windows"][expected[0]]["container"])
                 cenv = _container_env(inspect_data)
                 assert cenv.get("DISPLAY") == extra["DISPLAY"], cenv
                 assert cenv.get("XAUTHORITY"), "GUI-контейнер не получил XAUTHORITY"
@@ -1541,21 +1260,16 @@ def test_profile_15_six_real_runs(
                     timeout=10.0,
                 )
                 tree = wm.stdout + wm.stderr
-                if "rviz" in tree.lower():
+                if all(k in tree.lower() for k in expected):
                     break
                 time.sleep(0.5)
-            assert "rviz" in tree.lower(), (
-                f"В GUI-профиле {backend} не открылось окно RViz:\n{tree[-4000:]}"
-            )
-        if viewer != "gui":
-            pid = int(state["pid"])
-            environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            assert not any(
-                item.startswith((b"DISPLAY=", b"WAYLAND_DISPLAY=")) for item in environ
-            ), f"Профиль {backend}/{viewer} не должен передавать дисплей"
+            assert all(k in tree.lower() for k in expected), tree[-4000:]
+        environ = Path(f"/proc/{state['pid']}/environ").read_bytes().split(b"\0")
+        assert not any(item.startswith((b"DISPLAY=", b"WAYLAND_DISPLAY=")) for item in environ)
         if backend == "docker":
             inspect_data = _docker_inspect(state["container"])
-            if viewer != "gui":
+            assert "DISPLAY" not in _container_env(inspect_data)
+            if viewer == "headless":
                 _assert_no_display_no_gpu(inspect_data, expect_software=True)
             _assert_config_mount_read_only(inspect_data)
             _assert_port_published(inspect_data, port)
@@ -1564,7 +1278,7 @@ def test_profile_15_six_real_runs(
         assert rc == 0, f"{backend}/{viewer} завершился с кодом {rc}: {out}"
         if backend == "docker":
             _wait_container_absent(state["container"])
-        if viewer == "gui":
+        if viewer != "headless":
             xhost_after = subprocess.run(
                 ["xhost"], capture_output=True, text=True, encoding="utf-8", timeout=10.0
             )

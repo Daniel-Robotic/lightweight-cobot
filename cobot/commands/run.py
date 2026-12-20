@@ -19,7 +19,9 @@ import subprocess
 import sys
 import time
 import uuid
-import webbrowser
+import warnings
+import threading
+from cobot.commands import windows
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -62,21 +64,12 @@ def _validate_flags(args: argparse.Namespace) -> None:
             "Ключи --simulate и --real взаимоисключающие: выберите режим "
             "симуляции или явный запуск реального робота."
         )
-    viewer_flags = [
-        name
-        for name, value in (
-            ("--web", getattr(args, "web", False)),
-            ("--gui", getattr(args, "gui", False)),
-            ("--headless", getattr(args, "headless", False)),
-        )
-        if value
-    ]
-    if len(viewer_flags) > 1:
-        _fail(
-            f"Ключи {', '.join(viewer_flags)} несовместимы между собой: "
-            "выберите один режим визуализации."
-        )
-
+    if args.web:
+        _fail("Ключ --web удалён. Используйте cobot gazebo, cobot rviz или run --gui --rviz.")
+    if args.headless and (args.gui or args.rviz):
+        _fail("Ключ --headless несовместим с --gui и --rviz.")
+    if args.real and args.gui:
+        _fail("Gazebo GUI доступен только в симуляции.")
 
 def _load_base_settings(config_path: Path) -> Any:
     """Загружает и проверяет исходные настройки до любых действий."""
@@ -191,19 +184,10 @@ def _interactive_choices(
             return None
         real_confirmed = True
 
-    viewer_options = [
-        "web — сцена в браузере",
-        "gui — окна и RViz",
-        "headless — без окон и браузера",
-    ]
-    viewer_default = next(
-        (item for item in viewer_options if item.startswith(viewer + " ")),
-        viewer_options[0],
-    )
-    viewer_choice = ui.select("Визуализация:", viewer_options, viewer_default)
-    if viewer_choice is None:
-        return None
-    selected_viewer = viewer_choice.split(" ", 1)[0]
+    selected_viewer = "headless"
+    if selected_mode == "simulation" and not args.headless:
+        if ui.confirm("Включить Gazebo GUI?", default=viewer == "gui"):
+            selected_viewer = "gui"
 
     api_enabled = ui.confirm(
         "Включить API /api/v1?",
@@ -228,10 +212,8 @@ def _interactive_choices(
     else:
         ui.note("В настройках нет активных камер.")
 
-    rviz_default = bool(getattr(args, "rviz", False)) and selected_viewer != "headless"
-    rviz = ui.confirm("Включить RViz?", default=rviz_default)
-    if selected_viewer == "headless":
-        rviz = False
+    rviz_default = args.rviz or (not args.gui and settings.runtime.rviz)
+    rviz = not args.headless and ui.confirm("Включить RViz?", default=rviz_default)
 
     foxglove_enabled = ui.confirm(
         "Включить Foxglove bridge?",
@@ -267,14 +249,8 @@ def _resolve_effective_settings(
     else:
         mode = base_settings.runtime.mode
 
-    if getattr(args, "web", False):
-        viewer = "web"
-    elif getattr(args, "gui", False):
-        viewer = "gui"
-    elif getattr(args, "headless", False):
-        viewer = "headless"
-    else:
-        viewer = base_settings.runtime.viewer
+    explicit_windows = args.gui or args.rviz or args.headless
+    viewer = ("gui" if args.gui else "headless") if explicit_windows else base_settings.runtime.viewer
 
     if not getattr(args, "interactive", False):
         if mode == "real" and not getattr(args, "real", False):
@@ -286,7 +262,7 @@ def _resolve_effective_settings(
 
     original_entries = list(base_settings.digital_twin.gazebo.camera_entries)
     real_confirmed = bool(getattr(args, "real", False))
-    rviz = bool(getattr(args, "rviz", False))
+    rviz = args.rviz if explicit_windows else base_settings.runtime.rviz
     api_enabled = bool(base_settings.web.enabled)
     foxglove_enabled = bool(base_settings.foxglove.enabled)
     selected_entries = list(original_entries)
@@ -317,6 +293,9 @@ def _resolve_effective_settings(
         api_enabled = bool(restore.get("api_enabled", api_enabled))
         foxglove_enabled = bool(restore.get("foxglove_enabled", foxglove_enabled))
         rviz = bool(restore.get("rviz", rviz))
+        if viewer == "web":
+            warnings.warn("Сохранённый режим web устарел: запуск без окон. Используйте cobot gazebo или cobot rviz.")
+            viewer, rviz = "headless", False
         saved_cameras = restore.get("cameras")
         if isinstance(saved_cameras, list):
             if not saved_cameras:
@@ -355,30 +334,27 @@ def _resolve_effective_settings(
     if getattr(args, "no_cameras", False):
         selected_entries = []
 
-    if viewer == "gui" and not inst.display_available():
-        _fail(
-            "Для режима --gui не найден графический дисплей (DISPLAY или "
-            "WAYLAND_DISPLAY). Задайте дисплей, используйте --web или --headless.",
-            code=1,
-        )
+    if mode == "real" and viewer == "gui":
+        _fail("Gazebo GUI доступен только в симуляции.")
+    if args.no_api:
+        api_enabled = False
 
     overrides: Dict[str, Any] = {
         "runtime.mode": mode,
         "runtime.backend": backend,
         "runtime.viewer": viewer,
+        "runtime.rviz": rviz,
         "web.enabled": api_enabled,
         "foxglove.enabled": foxglove_enabled,
     }
     cameras_override = None
     if getattr(args, "no_cameras", False) or len(selected_entries) != len(original_entries) or getattr(args, "interactive", False):
-        cameras_override = [
-            {
-                "path": str(entry.path),
-                "enabled": True,
-                "points_enabled": bool(entry.points_enabled) if entry.points_enabled is not None else True,
-            }
-            for entry in selected_entries
-        ]
+        cameras_override = []
+        for entry in selected_entries:
+            item: Dict[str, Any] = {"path": str(entry.path), "enabled": True}
+            if getattr(entry, "points_enabled", None) is not None:
+                item["points_enabled"] = bool(entry.points_enabled)
+            cameras_override.append(item)
     if cameras_override is not None:
         overrides["digital_twin.gazebo.cameras"] = cameras_override
 
@@ -399,7 +375,7 @@ def _resolve_effective_settings(
         "viewer": viewer,
         "api_enabled": bool(settings.web.enabled),
         "foxglove_enabled": bool(settings.foxglove.enabled),
-        "rviz": bool(rviz) and viewer != "headless",
+        "rviz": bool(rviz),
         "real_confirmed": real_confirmed,
         "cameras": camera_paths,
         "saved": {
@@ -408,7 +384,7 @@ def _resolve_effective_settings(
             "viewer": viewer,
             "api_enabled": bool(settings.web.enabled),
             "foxglove_enabled": bool(settings.foxglove.enabled),
-            "rviz": bool(rviz) and viewer != "headless",
+            "rviz": bool(rviz),
             "no_cameras": not camera_paths,
             "cameras": camera_paths,
             "real_confirmed": real_confirmed,
@@ -421,10 +397,6 @@ def _check_ports(settings: Any, viewer: str, mode: str) -> None:
     services: List[tuple[str, str, int, str]] = []
     if settings.web.enabled:
         services.append(("web", settings.web.host, settings.web.port, "web.port"))
-    if viewer == "web" and mode == "simulation" and settings.web.enabled:
-        services.append(
-            ("visualization", "0.0.0.0", inst.visualization_port(settings), "visualization.server.port")
-        )
     if settings.foxglove.enabled:
         services.append(
             ("foxglove", settings.foxglove.address, settings.foxglove.port, "foxglove.port")
@@ -438,17 +410,16 @@ def _check_ports(settings: Any, viewer: str, mode: str) -> None:
             )
 
 
-def _local_command(settings: Any, effective_path: Path, rviz: bool, visualization: bool) -> str:
+def _local_command(settings: Any, effective_path: Path) -> str:
     """Формирует команду локального запуска ros2 launch."""
     ros_cmd = (
         "ros2 launch iiwa_bringup iiwa.launch.py "
         f"setting:={shlex.quote(str(effective_path))} "
         f"runtime_mode:={settings.runtime.mode} "
         f"runtime_backend:={settings.runtime.backend} "
-        f"runtime_viewer:={settings.runtime.viewer} "
+        f"runtime_viewer:=headless "
         f"motion_manager:{'=true' if settings.runtime.mode == 'simulation' else '=false'} "
-        f"rviz:{'=true' if rviz else '=false'} "
-        f"visualization:{'=true' if visualization else '=false'}"
+        "rviz:=false"
     )
     return (
         f"source {_JAZZY_DIR}/setup.bash && "
@@ -469,7 +440,7 @@ def _gui_docker_args() -> List[str]:
         _fail(
             "Для режима --gui не найден графический дисплей (DISPLAY или "
             "WAYLAND_DISPLAY). Задайте авторизованный X11/XWayland, используйте "
-            "--web или --headless.",
+            "--headless.",
             code=1,
         )
     args: List[str] = []
@@ -549,9 +520,7 @@ def _docker_command(
     instance_id: str,
     effective_path: Path,
     image: str,
-    viewer: str,
-    rviz: bool,
-    visualization: bool,
+    resource_path: str = "",
 ) -> List[str]:
     """Формирует команду запуска контейнера без host network и без глобального xhost.
 
@@ -565,10 +534,9 @@ def _docker_command(
         f"setting:={_CONFIG_IN_CONTAINER} "
         f"runtime_mode:={settings.runtime.mode} "
         f"runtime_backend:={settings.runtime.backend} "
-        f"runtime_viewer:={settings.runtime.viewer} "
+        f"runtime_viewer:=headless "
         f"motion_manager:{'=true' if settings.runtime.mode == 'simulation' else '=false'} "
-        f"rviz:{'=true' if rviz else '=false'} "
-        f"visualization:{'=true' if visualization else '=false'}"
+        "rviz:=false"
     )
     cmd = [
         "docker",
@@ -580,6 +548,10 @@ def _docker_command(
         f"cobot.instance={instance_id}",
         "--label",
         "cobot.project=lightweight-cobot",
+        "--ipc=shareable",
+        "-e", f"GZ_PARTITION=cobot-{instance_id}",
+        "-e", f"ROS_DOMAIN_ID={os.environ.get('ROS_DOMAIN_ID', '0')}",
+        *(["-e", f"GZ_SIM_RESOURCE_PATH={resource_path}"] if resource_path else []),
         "--shm-size",
         "512m",
         "--hostname",
@@ -592,9 +564,6 @@ def _docker_command(
     if settings.web.enabled:
         web_port = int(settings.web.port)
         cmd += ["-p", f"127.0.0.1:{web_port}:{web_port}"]
-    if viewer == "web" and settings.runtime.mode == "simulation" and settings.web.enabled:
-        viz_port = int(inst.visualization_port(settings))
-        cmd += ["-p", f"127.0.0.1:{viz_port}:{viz_port}"]
     if settings.foxglove.enabled:
         fox_port = int(settings.foxglove.port)
         cmd += ["-p", f"127.0.0.1:{fox_port}:{fox_port}"]
@@ -603,10 +572,7 @@ def _docker_command(
     cmd += list(gpu.get("docker_args", []))
     for key, value in (gpu.get("env") or {}).items():
         cmd += ["-e", f"{key}={value}"]
-    if viewer == "gui":
-        cmd += _gui_docker_args()
-    else:
-        cmd += ["-e", "QT_QPA_PLATFORM=offscreen"]
+    cmd += ["-e", "QT_QPA_PLATFORM=offscreen"]
     cmd += [image, "bash", "-c", ros_cmd]
     return cmd
 
@@ -641,14 +607,31 @@ def _real_preflight(backend: str, mode: str) -> None:
             )
 
 
-def _child_environment(viewer: str, instance_id: str) -> Dict[str, str]:
-    """Готовит окружение дочернего процесса с учётом режима визуализации."""
+def _child_environment(viewer: str, instance_id: str, resource_path: str = "") -> Dict[str, str]:
+    """Готовит окружение дочернего процесса без графических сокетов."""
     env = os.environ.copy()
-    if viewer != "gui":
-        env.pop("DISPLAY", None)
-        env.pop("WAYLAND_DISPLAY", None)
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    env["GZ_PARTITION"] = f"cobot-{instance_id}"
+    env.setdefault("ROS_DOMAIN_ID", "0")
     env["COBOT_INSTANCE_ID"] = instance_id
+    if resource_path:
+        existing = [
+            item
+            for item in env.get("GZ_SIM_RESOURCE_PATH", "").split(os.pathsep)
+            if item
+        ]
+        if resource_path not in existing:
+            existing.insert(0, resource_path)
+        env["GZ_SIM_RESOURCE_PATH"] = os.pathsep.join(existing)
     return env
+
+
+def _resource_path(backend: str) -> str:
+    """Возвращает путь ресурсов Gazebo для локального или контейнерного запуска."""
+    if backend == "docker":
+        return f"{_CONTAINER_WORKSPACE}/install/iiwa_description/share"
+    return str(_INSTALL_DIR / "iiwa_description" / "share")
 
 
 def _remove_instance_files(instance_id: str, inst_dir: Optional[Path] = None) -> None:
@@ -657,16 +640,6 @@ def _remove_instance_files(instance_id: str, inst_dir: Optional[Path] = None) ->
         inst_dir = process.state_root() / "instances" / instance_id
     if inst_dir.exists():
         shutil.rmtree(inst_dir, ignore_errors=True)
-
-
-def _open_browser(url: str) -> None:
-    """Пытается открыть браузер с адресом сцены, если это не запрещено окружением."""
-    if os.environ.get("COBOT_NO_BROWSER", "").strip().lower() in ("1", "true", "yes", "да"):
-        return
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
 
 
 def add_run_arguments(parser: argparse.ArgumentParser) -> None:
@@ -693,9 +666,9 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="явно подтвердить запуск реального робота через FRI",
     )
-    parser.add_argument("--web", action="store_true", help="визуализация web (сцена в браузере)")
-    parser.add_argument("--gui", action="store_true", help="визуализация с окнами и RViz")
-    parser.add_argument("--headless", action="store_true", help="без окон и браузера")
+    parser.add_argument("--web", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--gui", action="store_true", help="открыть официальный Gazebo GUI")
+    parser.add_argument("--headless", action="store_true", help="без автоматического открытия окон")
     parser.add_argument("--rviz", action="store_true", help="запустить RViz")
     parser.add_argument("--no-cameras", action="store_true", help="отключить обе камеры")
     parser.add_argument("--no-api", action="store_true", help="отключить API /api/v1")
@@ -712,6 +685,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "run",
         help="запуск симуляции Gazebo или реального робота (local или docker)",
     )
+    windows.register(subparsers)
     add_run_arguments(parser)
     parser.set_defaults(func=run)
 
@@ -729,6 +703,14 @@ def run(args: argparse.Namespace) -> None:
     rviz = resolved["rviz"]
     api_enabled = resolved["api_enabled"]
     foxglove_enabled = resolved["foxglove_enabled"]
+
+    if (viewer == "gui" or rviz) and not inst.display_available():
+        _fail(
+            "Для выбранных окон Gazebo GUI/RViz не найден графический дисплей "
+            "(DISPLAY или WAYLAND_DISPLAY). Задайте авторизованный дисплей или "
+            "используйте --headless.",
+            code=1,
+        )
 
     adapter = inst.adapter_command()
     image: Optional[str] = None
@@ -766,24 +748,14 @@ def run(args: argparse.Namespace) -> None:
     else:
         effective_path.write_text(inst.settings_to_yaml_text(settings), encoding="utf-8")
 
-    visualization_enabled = bool(
-        viewer == "web" and mode == "simulation" and api_enabled
-    )
-    viz_port = inst.visualization_port(settings)
-    browser_url = (
-        f"http://127.0.0.1:{viz_port}/"
-        if viewer == "web" and mode == "simulation" and api_enabled
-        else None
-    )
-    browser_should_open = bool(browser_url and viewer == "web")
-
     container_name = f"lwc-{instance_id}"
+    resource_path = _resource_path(backend)
     kill_fn = None
     if adapter is not None:
         command: List[str] = [*adapter, str(request_path)]
         process_kind = "adapter"
     elif backend == "local":
-        bash_command = _local_command(settings, effective_path, rviz, visualization_enabled)
+        bash_command = _local_command(settings, effective_path)
         command = ["/bin/bash", "-c", bash_command]
         process_kind = "local"
     else:
@@ -794,9 +766,7 @@ def run(args: argparse.Namespace) -> None:
             instance_id=instance_id,
             effective_path=effective_path,
             image=image,
-            viewer=viewer,
-            rviz=rviz,
-            visualization=visualization_enabled,
+            resource_path=resource_path,
         )
         process_kind = "docker"
         kill_fn = lambda: runtime.stop_container(
@@ -828,15 +798,7 @@ def run(args: argparse.Namespace) -> None:
             "enabled": bool(foxglove_enabled),
             "port": int(settings.foxglove.port),
         },
-        "visualization": {
-            "enabled": visualization_enabled,
-            "port": int(viz_port),
-        },
         "rviz": bool(rviz),
-        "browser": {
-            "url": browser_url,
-            "should_open": browser_should_open,
-        },
         "real_confirmed": bool(resolved["real_confirmed"]),
         "image": image,
         "command": command,
@@ -850,13 +812,12 @@ def run(args: argparse.Namespace) -> None:
         key: value
         for key, value in {
             "web": int(settings.web.port) if settings.web.enabled else None,
-            "visualization": int(viz_port) if visualization_enabled else None,
             "foxglove": int(settings.foxglove.port) if foxglove_enabled else None,
         }.items()
         if value is not None
     }
 
-    child_env = _child_environment(viewer, instance_id)
+    child_env = _child_environment(viewer, instance_id, resource_path)
     try:
         proc = process.spawn(
             command,
@@ -886,7 +847,6 @@ def run(args: argparse.Namespace) -> None:
         "ports": ports,
         "port_hosts": {
             "web": str(settings.web.host),
-            "visualization": "0.0.0.0",
             "foxglove": str(settings.foxglove.address),
         },
         "api": {
@@ -894,13 +854,11 @@ def run(args: argparse.Namespace) -> None:
             "host": "127.0.0.1",
             "port": int(settings.web.port),
         },
-        "browser_url": browser_url,
-        "browser_opened": bool(
-            browser_should_open
-            and process_kind != "adapter"
-            and os.environ.get("COBOT_NO_BROWSER", "").strip().lower()
-            not in ("1", "true", "yes", "да")
-        ),
+        "requested": {"gazebo": viewer == "gui", "rviz": bool(rviz)},
+        "domain": child_env["ROS_DOMAIN_ID"],
+        "partition": child_env["GZ_PARTITION"],
+        "resources": resource_path,
+        "world": windows.world_name(settings) if mode == "simulation" else None,
         "signals": ["SIGTERM", "SIGKILL"],
         "log_file": str(log_file),
         "request_file": str(request_path),
@@ -916,15 +874,15 @@ def run(args: argparse.Namespace) -> None:
     header(f"Запуск: {label} ({backend}, {viewer})")
     if str(config_path) != str(_CONFIG_PATH):
         ui.note(f"Настройки: {config_path}")
-    if browser_url:
-        ui.note(f"Сцена в браузере: {browser_url}")
     ui.note("Нажмите Ctrl-C чтобы остановить")
-    if process_kind != "adapter" and browser_should_open and browser_url:
-        _open_browser(browser_url)
+    if process_kind != "adapter":
+        for kind, requested in state["requested"].items():
+            if requested:
+                threading.Thread(target=windows.attach, args=(state, kind), daemon=True).start()
 
     rc = 0
     try:
-        with open(log_file, "w", encoding="utf-8") as log_handle:
+        with open(log_file, "a", encoding="utf-8") as log_handle:
             log_handle.write(
                 f"Экземпляр {instance_id}: {backend}, {mode}, {viewer}\n"
             )
@@ -939,6 +897,7 @@ def run(args: argparse.Namespace) -> None:
             proc.wait()
             rc = int(proc.returncode or 0)
     finally:
+        windows.close_all(state)
         if process_kind == "docker":
             runtime.stop_container(container_name, instance_id=instance_id, grace=5.0)
         process.remove_instance_state(instance_id)

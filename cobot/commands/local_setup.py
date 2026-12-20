@@ -62,22 +62,6 @@ def gazebo_installed() -> bool:
     return any(path.is_file() for path in candidates)
 
 
-def scene_installed() -> bool:
-    """Возвращает True, если собран пакет интерактивной сцены этапа 13."""
-    share_index = (
-        _PROJECT_DIR
-        / "install"
-        / "iiwa_visualization"
-        / "share"
-        / "iiwa_visualization"
-        / "web"
-        / "index.html"
-    )
-    if share_index.is_file():
-        return True
-    return (_PROJECT_DIR / "src" / "iiwa_visualization" / "iiwa_visualization" / "web" / "index.html").is_file()
-
-
 def _ros2_env() -> dict:
     """Build an environment dict with ROS2 variables sourced from setup.bash.
 
@@ -385,13 +369,6 @@ def run(args: argparse.Namespace) -> None:
             default=True,
         ):
             install_gazebo()
-    if not scene_installed():
-        ui.note(
-            "Сцена браузера этапа 13 (iiwa_visualization) собирается в составе "
-            "рабочей области; при необходимости выполните cobot rebuild."
-        )
-
-
 def register(subparsers: argparse._SubParsersAction) -> None:
     """Register the local-setup subcommand with the CLI argument parser.
     Регистрирует подкоманду local-setup в парсере аргументов командной строки.

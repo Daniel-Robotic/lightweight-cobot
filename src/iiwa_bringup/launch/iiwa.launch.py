@@ -14,13 +14,14 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
-from iiwa_utils import converter, setting_loader
+from iiwa_utils import setting_loader
+from supported.description import build_description
+from launch.actions import ExecuteProcess
 
 from supported.moveit_nodes import make_moveit_nodes
 from supported.rviz_nodes import make_rviz_nodes
 from supported.optional_nodes import (
     make_foxglove_node,
-    make_visualization_node,
     make_web_server_node,
 )
 from supported.motion_nodes import make_motion_bridge_node, make_motion_nodes
@@ -140,60 +141,9 @@ def _runtime_setup(context, *args, **kwargs):
         context, simulate
     )
 
-    joint_limits_ros2 = converter.wrap_for_ros2_params(
-        settings.controller.moveit.joint_limits,
-        "robot_description_planning",
-    )
-    kinematics_ros2 = converter.wrap_for_ros2_params(
-        settings.controller.moveit.kinematics,
-        "robot_description_kinematics",
-    )
-
-    description_path = settings.robot.description
     use_sim_time = simulate
-    active_cameras = []
-    camera_link_map = {}
-
-    if simulate:
-        # Камеры разрешаются только в симуляционном профиле; выключенные
-        # записи не создают сенсоров и публикаторов.
-        from iiwa_utils.camera_profile import (
-            inject_link_cameras_into_urdf,
-            resolve_camera_configs,
-            resolve_gazebo_link_map,
-        )
-
-        entries = list(settings.digital_twin.gazebo.camera_entries)
-        active_cameras = resolve_camera_configs(
-            [entry.path for entry in entries],
-            [entry.points_enabled for entry in entries],
-        )
-        camera_link_map = {}
-        xacro_args = {
-            "initial_positions_file": settings.controller.moveit.initial_positions,
-            "simulate": "true",
-            "controller_config": settings.controller.controller_path,
-        }
-    else:
-        xacro_args = {
-            "initial_positions_file": settings.controller.moveit.initial_positions,
-            "robot_ip": settings.robot.ip,
-            "fri_port": str(settings.robot.port),
-            "simulate": "false",
-            "joint_position_tau": str(settings.robot.joint_position_tau),
-        }
-
-    # Один XACRO и один robot_description для публикации, Gazebo и MoveIt.
-    robot_description = converter.load_robot_description(
-        model_path=description_path,
-        robot_name=settings.robot.name,
-        xacro_args=xacro_args,
-    )
-    if simulate and active_cameras:
-        robot_description = inject_link_cameras_into_urdf(
-            robot_description, active_cameras
-        )
-        camera_link_map = resolve_gazebo_link_map(robot_description, active_cameras)
+    description_path = settings.robot.description
+    robot_description, joint_limits_ros2, kinematics_ros2, active_cameras, camera_link_map = build_description(settings)
 
     # Публикация описания робота
     setup.append(Node(
@@ -259,7 +209,7 @@ def _runtime_setup(context, *args, **kwargs):
         joint_limits_ros2,
         kinematics_ros2,
         use_sim_time,
-    )
+    ) if _context_value(context, "rviz").lower() in ("1", "true", "yes", "on") else []
 
     # Опциональные сервисы
     optional_nodes = []
@@ -269,41 +219,10 @@ def _runtime_setup(context, *args, **kwargs):
     if settings.web.enabled:
         optional_nodes.append(make_web_server_node(settings, use_sim_time))
 
-    # Интерактивная сцена в браузере запускается только в симуляции при
-    # viewer=web и включённом API /api/v1 (через него идут все управляющие команды).
-    visualization_flag = _context_value(context, "visualization").strip().lower()
-    visualization_enabled = visualization_flag in ("", "true", "1", "yes", "да", "on")
-    if (
-        simulate
-        and visualization_enabled
-        and settings.runtime.viewer == "web"
-        and settings.web.enabled
-    ):
-        visualization_host = _context_value(context, "visualization_host").strip()
-        visualization_port_raw = _context_value(context, "visualization_port").strip()
-        visualization_port = 0
-        if visualization_port_raw:
-            try:
-                visualization_port = int(visualization_port_raw)
-            except ValueError as exc:
-                raise ValueError(
-                    "Некорректный порт сцены visualization_port: "
-                    f"{visualization_port_raw!r}"
-                ) from exc
-            if visualization_port <= 0 or visualization_port > 65535:
-                raise ValueError(
-                    "Порт сцены visualization_port должен быть в диапазоне [1; 65535]: "
-                    f"{visualization_port}"
-                )
-        optional_nodes.append(
-            make_visualization_node(
-                settings,
-                host=visualization_host,
-                port=visualization_port,
-                setting_path=_context_value(context, "setting"),
-                use_sim_time=False,
-            )
-        )
+    if settings.runtime.viewer == "gui":
+        if not simulate:
+            raise RuntimeError("Gazebo GUI доступен только в симуляции.")
+        optional_nodes.append(ExecuteProcess(cmd=["gz", "sim", "-g"], output="screen"))
 
     if simulate:
         # Узлы движения запускаются только после подтверждения готовности Gazebo.
@@ -374,7 +293,7 @@ def generate_launch_description():
     declare_runtime_viewer = DeclareLaunchArgument(
         name="runtime_viewer",
         default_value="",
-        description="Временное переопределение runtime.viewer: web | gui | headless",
+        description="Временное переопределение runtime.viewer: gui | headless",
     )
 
     declare_simulation_timeout = DeclareLaunchArgument(
@@ -395,24 +314,6 @@ def generate_launch_description():
         description="ROS_DOMAIN_ID внутреннего домена привода (пусто — вычисляется автоматически)",
     )
 
-    declare_visualization = DeclareLaunchArgument(
-        name="visualization",
-        default_value="true",
-        description="Запустить интерактивную сцену iiwa_visualization (в симуляции при runtime.viewer=web)",
-    )
-
-    declare_visualization_host = DeclareLaunchArgument(
-        name="visualization_host",
-        default_value="",
-        description="Адрес прослушивания сцены (пусто — из раздела visualization)",
-    )
-
-    declare_visualization_port = DeclareLaunchArgument(
-        name="visualization_port",
-        default_value="",
-        description="Порт сцены iiwa_visualization (пусто — из раздела visualization)",
-    )
-
     return LaunchDescription([
         declare_simulate,
         declare_rviz,
@@ -423,8 +324,5 @@ def generate_launch_description():
         declare_simulation_timeout,
         declare_motion_manager,
         declare_motion_drive_domain,
-        declare_visualization,
-        declare_visualization_host,
-        declare_visualization_port,
         OpaqueFunction(function=_runtime_setup),
     ])

@@ -150,8 +150,8 @@ _BLOCKS: List[_Block] = [
                    options=["simulation", "real"]),
             _Field("backend", "Среда запуска:", "local",
                    options=["local", "docker"]),
-            _Field("viewer", "Отображение:", "web",
-                   options=["web", "gui", "headless"]),
+            _Field("viewer", "Окно Gazebo:", "headless",
+                   options=["gui", "headless"]),
         ],
     ),
     _Block(

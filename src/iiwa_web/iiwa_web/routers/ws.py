@@ -257,11 +257,23 @@ async def ws_camera_stream(ws: WebSocket, camera_id: str, stream: str):
     def _on_message(message) -> None:
         loop.call_soon_threadsafe(_enqueue_latest, queue, message, state)
 
+    async def watch_disconnect():
+        while (await ws.receive())["type"] != "websocket.disconnect":
+            pass
+
     remove = bridge.add_topic_callback(topic, msg_type, _on_message, latched=False)
+    disconnect = asyncio.create_task(watch_disconnect())
+    pending = asyncio.create_task(queue.get())
     try:
         while True:
             try:
-                message = await asyncio.wait_for(queue.get(), timeout=1.0)
+                done, _ = await asyncio.wait((disconnect, pending), timeout=1.0,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if disconnect in done:
+                    break
+                if not done:
+                    raise asyncio.TimeoutError
+                message = pending.result()
             except asyncio.TimeoutError:
                 # Проверяем, не выключена ли камера или поток во время ожидания.
                 try:
@@ -290,6 +302,7 @@ async def ws_camera_stream(ws: WebSocket, camera_id: str, stream: str):
             frame["queue_dropped"] = int(state.get("dropped", 0))
             try:
                 await _send_payload(ws, frame, timeout=2.0)
+                pending = asyncio.create_task(queue.get())
             except asyncio.TimeoutError:
                 await _send_error_and_close(
                     ws,
@@ -305,10 +318,10 @@ async def ws_camera_stream(ws: WebSocket, camera_id: str, stream: str):
     except Exception:
         pass
     finally:
-        try:
-            remove()
-        except Exception:
-            pass
+        remove()
+        disconnect.cancel()
+        pending.cancel()
+        await asyncio.gather(disconnect, pending, return_exceptions=True)
 
 
 async def _servo_disconnect_stop() -> None:

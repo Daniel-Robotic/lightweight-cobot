@@ -32,8 +32,8 @@ def _load_planning_profiles(settings):
     return pipelines, profiles, str(profile_path)
 
 
-def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool, motion_manager_enabled: bool = False):
-    """Возвращает (moveit_configs, [move_group, planning_native, move_to_pose_server])."""
+def build_moveit_config(settings, robot_description, use_sim_time):
+    """Общие конвейеры и описание для MoveIt и RViz."""
     # Сопоставления XACRO должны соответствовать профилю оборудования:
     # симуляция не должна получать FRI-плагин в описании робота.
     mappings = {
@@ -71,6 +71,13 @@ def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool, moti
     # MoveItCpp/MoveItPy читает список конвейеров из planning_pipelines.pipeline_names.
     moveit_configs.moveit_cpp["planning_pipelines"] = {"pipeline_names": pipelines}
 
+    moveit_configs.robot_description = {"robot_description": robot_description}
+    return moveit_configs, profile_path
+
+
+def make_moveit_nodes(settings, robot_description: str, use_sim_time: bool, motion_manager_enabled: bool = False):
+    """Возвращает (moveit_configs, [move_group, planning_native, move_to_pose_server])."""
+    moveit_configs, profile_path = build_moveit_config(settings, robot_description, use_sim_time)
     common_params = [
         moveit_configs.to_dict(),
         {"robot_description": robot_description},

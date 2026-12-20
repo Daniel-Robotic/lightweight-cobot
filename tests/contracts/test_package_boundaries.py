@@ -34,7 +34,9 @@ RESOURCE_OWNERS = {
         "package": "iiwa_bringup",
         "paths": [
             "launch/iiwa.launch.py",
+            "launch/rviz.launch.py",
             "launch/supported/controllers.launch.py",
+            "launch/supported/description.py",
             "launch/supported/simulation_nodes.py",
         ],
     },
@@ -143,7 +145,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
         "source /opt/ros/jazzy/setup.bash\n"
         f"colcon --log-base '{log}' build "
         "--packages-select iiwa_msgs iiwa_config iiwa_description iiwa_utils "
-        "iiwa_planning iiwa_web iiwa_simulation iiwa_bringup iiwa_visualization "
+        "iiwa_planning iiwa_web iiwa_simulation iiwa_bringup "
         f"--build-base '{build}' --install-base '{install}' "
         "--mixin release --event-handlers console_direct-"
     )
@@ -304,7 +306,6 @@ from iiwa_msgs.srv import MoveToNamedPose, MoveToPose as MoveToPoseSrv
 
 packages = [
     "iiwa_bringup",
-    "iiwa_visualization",
     "iiwa_config",
     "iiwa_description",
     "iiwa_msgs",
@@ -421,6 +422,7 @@ print(json.dumps({
     )
     assert {path.name for path in installed_launches} == {
         "iiwa.launch.py",
+        "rviz.launch.py",
         "controllers.launch.py",
     }, f"Неожиданный набор установленных launch-файлов: {sorted(installed_names)}"
     assert not any(
@@ -1047,7 +1049,9 @@ def test_new_code_comments_docstrings_and_interface_descriptions_are_russian() -
 
     python_files = [
         SRC / "iiwa_bringup" / "launch" / "iiwa.launch.py",
+        SRC / "iiwa_bringup" / "launch" / "rviz.launch.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "controllers.launch.py",
+        SRC / "iiwa_bringup" / "launch" / "supported" / "description.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "moveit_nodes.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "optional_nodes.py",
         SRC / "iiwa_bringup" / "launch" / "supported" / "rviz_nodes.py",

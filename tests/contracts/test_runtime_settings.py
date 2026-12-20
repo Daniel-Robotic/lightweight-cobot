@@ -91,7 +91,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
         "source /opt/ros/jazzy/setup.bash\n"
         f"colcon --log-base '{log}' build "
         "--packages-select iiwa_msgs iiwa_config iiwa_description iiwa_utils "
-        "iiwa_planning iiwa_web iiwa_simulation iiwa_bringup iiwa_visualization "
+        "iiwa_planning iiwa_web iiwa_simulation iiwa_bringup "
         f"--build-base '{build}' --install-base '{install}' "
         "--mixin release --event-handlers console_direct-"
     )
@@ -131,7 +131,7 @@ from iiwa_utils import setting_loader as sl
 share = pathlib.Path(get_package_share_directory("iiwa_config"))
 base = yaml.safe_load((share / "config" / "setting.yaml").read_text(encoding="utf-8"))
 assert isinstance(base, dict) and "runtime" in base, "Профиль iiwa_config должен содержать runtime"
-assert "profile" not in base and "api" not in base["visualization"]
+assert "profile" not in base and "visualization" not in base
 assert base["planning"]["default_planner"] == ""
 assert {"controlled_stop", "benchmark"} <= base["controller"]["moveit"].keys()
 assert "digital_twin" in base and "gazebo" in base["digital_twin"], (
@@ -161,15 +161,15 @@ with tempfile.TemporaryDirectory() as td:
     profile_before = hashlib.sha256(profile_path.read_bytes()).hexdigest()
 
     settings_root = sl.build_settings(str(root_path), check_files=True)
-    assert settings_root.runtime.viewer == "web", "Корень должен переопределять профиль"
+    assert settings_root.runtime.viewer == "headless", "Корень должен переопределять профиль"
     assert settings_root.digital_twin.gazebo.cameras == [], "Список камер заменяется целиком"
 
     settings_cli = sl.build_settings(
         str(root_path),
         check_files=True,
-        overrides={"runtime.viewer": "headless"},
+        overrides={"runtime.viewer": "gui"},
     )
-    assert settings_cli.runtime.viewer == "headless", "CLI должен переопределять корень и профиль"
+    assert settings_cli.runtime.viewer == "gui", "CLI должен переопределять корень и профиль"
 
     after = hashlib.sha256(root_path.read_bytes()).hexdigest()
     profile_after = hashlib.sha256(profile_path.read_bytes()).hexdigest()

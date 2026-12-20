@@ -192,7 +192,6 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
             "iiwa_web",
             "iiwa_simulation",
             "iiwa_bringup",
-            "iiwa_visualization",
         ],
     )
 

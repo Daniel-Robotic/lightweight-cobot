@@ -68,10 +68,10 @@ PROFILES: Dict[str, Dict[str, Any]] = {
         ],
         "strict": False,
     },
-    "browser": {
-        "title": "Браузер и сцена",
-        "description": "Проверки интерактивной сцены Gzweb в настоящем headless Chrome.",
-        "targets": ["tests/contracts/test_browser_viewer.py"],
+    "native": {
+        "title": "Штатные окна",
+        "description": "Проверки независимых окон Gazebo и RViz.",
+        "targets": ["tests/contracts/test_native_viewers.py"],
         "strict": False,
     },
     "container": {
@@ -102,7 +102,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
         "title": "Сквозная интеграция",
         "description": (
             "Модель, семь осей, контроллеры, TF, MoveIt, две RGB-D камеры, REST, "
-            "реальный браузер, CLI и аварийный сценарий с полным отчётом."
+            "CLI и аварийный сценарий с полным отчётом."
         ),
         "targets": [
             "tests/system/test_integration_profile.py",
@@ -126,7 +126,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
             "tests/contracts/test_trajectory_store.py",
             "tests/contracts/test_planning_benchmarks.py",
             "tests/contracts/test_robot_api.py",
-            "tests/contracts/test_browser_viewer.py",
+            "tests/contracts/test_native_viewers.py",
             "tests/contracts/test_cobot_cli.py",
             "tests/contracts/test_container_runtime.py",
             "tests/system",

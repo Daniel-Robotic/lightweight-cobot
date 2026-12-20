@@ -68,7 +68,8 @@ class RuntimeCfg:
 
     mode: str     # Режим оборудования: "simulation" | "real"
     backend: str  # Среда запуска: "local" | "docker"
-    viewer: str   # Отображение: "web" | "gui" | "headless"
+    viewer: str
+    rviz: bool = False
 
 
 @dataclass(frozen=True)
@@ -201,7 +202,6 @@ class Settings:
     tool: ToolCfg
     web: WebCfg
     foxglove: FoxgloveCfg
-    visualization: Dict[str, Any]
 
     def to_dict(self) -> Dict[str, Any]:
         """Преобразует настройки во вложенный словарь."""
@@ -678,12 +678,13 @@ _WEB_DEFAULTS: Dict[str, Any] = {
 _RUNTIME_DEFAULTS: Dict[str, Any] = {
     "mode": "simulation",
     "backend": "local",
-    "viewer": "web",
+    "viewer": "headless",
+    "rviz": False,
 }
 
 RUNTIME_MODES = ("simulation", "real")
 RUNTIME_BACKENDS = ("local", "docker")
-RUNTIME_VIEWERS = ("web", "gui", "headless")
+RUNTIME_VIEWERS = ("gui", "headless")
 
 # Значения pose по умолчанию
 _POSE_DEFAULTS: Dict[str, str] = {
@@ -702,7 +703,7 @@ def _parse_runtime(raw: Optional[Dict[str, Any]]) -> RuntimeCfg:
     mode = _validate_mode(get("mode"), "runtime.mode", RUNTIME_MODES)
     backend = _validate_mode(get("backend"), "runtime.backend", RUNTIME_BACKENDS)
     viewer = _validate_mode(get("viewer"), "runtime.viewer", RUNTIME_VIEWERS)
-    return RuntimeCfg(mode=mode, backend=backend, viewer=viewer)
+    return RuntimeCfg(mode=mode, backend=backend, viewer=viewer, rviz=_as_bool(get("rviz"), "runtime.rviz"))
 
 
 def _parse_pose(raw: Any, key: str) -> PoseCfg:
@@ -943,6 +944,14 @@ def build_settings(
     settings_dir = os.path.dirname(settings_path)
 
     raw = _load_profile_mapping(settings_path, ())
+    import warnings
+    if "visualization" in raw:
+        warnings.warn("Секция visualization устарела и игнорируется.", stacklevel=2)
+        raw.pop("visualization")
+    runtime = raw.get("runtime")
+    if isinstance(runtime, dict) and runtime.get("viewer") == "web":
+        warnings.warn("Режим web устарел: запуск без окон. Используйте cobot gazebo или cobot rviz.", stacklevel=2)
+        runtime.update(viewer="headless", rviz=False)
     raw = _apply_overrides(raw, overrides)
 
     # Секция физического робота
@@ -1178,7 +1187,6 @@ def build_settings(
         tool=tool,
         web=web,
         foxglove=foxglove,
-        visualization=_as_mapping(raw.get("visualization", {}), "visualization"),
     )
 
     if check_files:

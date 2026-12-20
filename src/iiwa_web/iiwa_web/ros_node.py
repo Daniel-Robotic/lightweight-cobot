@@ -52,7 +52,7 @@ def _qos_latched() -> QoSProfile:
 
 def _qos_sensor() -> QoSProfile:
     return QoSProfile(
-        depth=2,
+        depth=1,
         reliability=ReliabilityPolicy.RELIABLE,
         durability=DurabilityPolicy.VOLATILE,
     )
@@ -116,12 +116,12 @@ class CobotWebNode(Node):
         with self._lock:
             if topic_name in self._topic_subscriptions:
                 return
-            self._topic_events.setdefault(topic_name, threading.Event())
+            generation = self._topic_events.setdefault(topic_name, threading.Event())
             self._topic_callbacks.setdefault(topic_name, [])
             subscription = self.create_subscription(
                 msg_type,
                 topic_name,
-                lambda msg, name=topic_name: self._handle_message(name, msg),
+                lambda msg: self._handle_message(topic_name, msg, generation),
                 self._qos_for(msg_type, latched=latched),
                 callback_group=self._cb_group,
             )
@@ -137,8 +137,8 @@ class CobotWebNode(Node):
         latched: bool = False,
     ) -> Callable[[], None]:
         """Добавляет обработчик сообщений и возвращает функцию отписки обработчика."""
-        self.subscribe(topic_name, msg_type, latched=latched)
         with self._lock:
+            self.subscribe(topic_name, msg_type, latched=latched)
             self._topic_callbacks.setdefault(topic_name, []).append(callback)
 
         def remove() -> None:
@@ -146,10 +146,15 @@ class CobotWebNode(Node):
                 callbacks = self._topic_callbacks.get(topic_name, [])
                 if callback in callbacks:
                     callbacks.remove(callback)
+                    if not callbacks and topic_name.startswith("/cameras/"):
+                        self._topic_cache.pop(topic_name, None)
+                        self._topic_events.pop(topic_name, None)
+                        self._topic_callbacks.pop(topic_name, None)
+                        self.destroy_subscription(self._topic_subscriptions.pop(topic_name))
 
         return remove
 
-    def _handle_message(self, topic_name: str, msg: Any) -> None:
+    def _handle_message(self, topic_name: str, msg: Any, generation=None) -> None:
         """Обновляет кэш последнего сообщения и уведомляет слушателей потока."""
         now = time.monotonic()
         stamp_seconds = 0.0
@@ -161,6 +166,8 @@ class CobotWebNode(Node):
                     getattr(stamp, "nanosec", 0)
                 ) * 1e-9
         with self._lock:
+            if generation is not None and self._topic_events.get(topic_name) is not generation:
+                return
             self._sequence += 1
             sequence = self._sequence
             self._topic_cache[topic_name] = (msg, now, sequence, stamp_seconds)

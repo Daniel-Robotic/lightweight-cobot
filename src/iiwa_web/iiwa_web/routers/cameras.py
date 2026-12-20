@@ -106,13 +106,12 @@ def _latest_ros_message(camera_id: str, stream: str):
     msg_type, suffix = _STREAM_TYPES[stream]
     topic = f"/cameras/{camera_id}/{suffix}"
     bridge = get_bridge()
-    bridge.subscribe(topic, msg_type)
-    entry = bridge.get_latest_entry(topic)
-    now = time.monotonic()
-    if entry is not None and now - float(entry[1]) <= 1.5:
-        return entry[0]
-    after_sequence = int(entry[2]) if entry is not None else 0
-    message = bridge.wait_for_message(topic, 5.0, after_sequence=after_sequence)
+    remove = bridge.add_topic_callback(topic, msg_type, lambda _: None)
+    try:
+        entry = bridge.get_latest_entry(topic)
+        message = bridge.wait_for_message(topic, 5.0, after_sequence=entry[2] if entry else 0)
+    finally:
+        remove()
     if message is None:
         raise ApiError(
             503,

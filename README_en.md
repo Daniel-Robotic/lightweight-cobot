@@ -4,7 +4,7 @@
   <a href="README.md">Русский</a> · <strong>English</strong>
 </p>
 
-**Lightweight Cobot (LWC)** is an open control system for the **KUKA LBR iiwa 7 R800** collaborative robot built on ROS 2. It combines physical robot control through FRI and `ros2_control`, a Webots digital twin, MoveIt 2 motion planning, RViz and Foxglove visualization, plus REST and MCP interfaces for external applications and AI agents.
+**Lightweight Cobot (LWC)** is an open control system for the **KUKA LBR iiwa 7 R800** collaborative robot built on ROS 2. It combines physical robot control through FRI and `ros2_control`, a Gazebo digital twin, MoveIt 2 motion planning, RViz and Foxglove visualization, plus REST and MCP interfaces for external applications and AI agents.
 
 <table>
   <tr>
@@ -31,7 +31,7 @@
 | Component | Purpose |
 |---|---|
 | Physical robot | KUKA LBR iiwa 7 R800 control through FRI and `ServerFriRos2` |
-| Digital twin | Robot, tool, and environment simulation in Webots |
+| Digital twin | Robot, tool, and environment simulation in Gazebo |
 | Motion planning | Joint-space and Cartesian trajectories through MoveIt 2 |
 | Control | `ros2_control`, ROS 2 actions/services, REST API, and MCP |
 | Monitoring | RViz, Foxglove, and system state through the web interface |
@@ -43,7 +43,7 @@
 |---|---|
 | Operating system | **Ubuntu 24.04 LTS** — verified for native installation |
 | ROS 2 | Jazzy |
-| Webots | 2025a |
+| Gazebo | Harmonic |
 | CLI Python | 3.11 |
 | KUKA Sunrise OS | 1.16 |
 | KUKA FRI | 1.16 |
@@ -90,13 +90,21 @@ The wizard offers to start the local documentation, configure `cobot-setting.yam
 
 ### Simulation only
 
-A physical robot and Sunrise Workbench are not required for Webots simulation. Run:
+In terminal one, start the simulation without windows:
 
 ```bash
-cobot run
+cobot run local --simulate
 ```
 
-Choose the native or Docker environment, then select **Webots simulator**.
+In another terminal under the same account, attach either or both clients:
+
+```bash
+cobot gazebo
+cobot rviz
+cobot status
+```
+
+For automatic startup use `cobot run --gui`, `cobot run --rviz`, or both flags. The flags replace the configured selection. For Docker use `cobot run docker --simulate --gui --rviz` with authorized X11/XWayland. Each client runs in a separate container. Closing a window leaves the server running. `--headless` disables automatic windows only; `--no-api` does not affect windows. Replace `--web`, `viewer: web` and `visualization` with `runtime.viewer: headless` and `runtime.rviz: false`. Keep `web.*` for the API. Use Gazebo for the world and RViz for TF, MoveIt and cameras. Use the scene and trajectory APIs instead of the former browser panels. Arbitrary GUI edits do not synchronize with MoveIt. [Detailed guide and measurements (Russian)](tests/performance/replace-browser-viewer/README.md).
 
 ### Physical robot
 
@@ -105,10 +113,10 @@ Before the first run, prepare the controller and `ServerFriRos2` as described in
 Then run:
 
 ```bash
-cobot run
+cobot run --real
 ```
 
-Choose the native or Docker environment, then select **Physical controller**. See the [ServerFriRos2](doc/lwc-doc/docs/sunrise/kuka/programs/server-fri-ros2.en.md) page for details about the controller-side application.
+RViz is available in this mode; Gazebo GUI is not. See the [ServerFriRos2](doc/lwc-doc/docs/sunrise/kuka/programs/server-fri-ros2.en.md) page for details about the controller-side application.
 
 ## Main commands
 
@@ -118,9 +126,10 @@ Choose the native or Docker environment, then select **Physical controller**. Se
 | `cobot robot-setup` | Edit `cobot-setting.yaml` interactively |
 | `cobot local-setup` | Install ROS 2 Jazzy and build the workspace natively |
 | `cobot docker-setup` | Pull or build the Docker images |
-| `cobot run` | Select an environment and launch the physical robot or Webots interactively |
-| `cobot run local` | Use native ROS 2, then select the physical robot or Webots |
-| `cobot run docker` | Use Docker, then select the physical robot or Webots |
+| `cobot run` | Use configured defaults; add `--interactive` for a menu |
+| `cobot gazebo`, `cobot rviz` | Attach a window to the running instance |
+| `cobot status`, `cobot doctor`, `cobot logs --window gazebo` | Inspect clients, dependencies and logs |
+| `cobot restart`, `cobot stop` | Restore startup options or stop the instance |
 | `cobot rebuild` | Rebuild the ROS 2 workspace |
 | `cobot clean` | Remove the `build`, `install`, and `log` artifacts |
 | `cobot update` | Update the project and reinstall the CLI |
@@ -149,13 +158,13 @@ The online documentation is hosted on [GitVerse Pages](https://daniel-robotics.g
 
 | Package | Description |
 |---|---|
-| `iiwa_bringup` | Launch files for Webots, the physical FRI robot, MoveIt, and RViz |
+| `iiwa_bringup` | Launch files for Gazebo, the physical FRI robot, MoveIt, and RViz |
 | `iiwa_config` | MoveIt, `ros2_control`, kinematics, and shared configuration files |
 | `iiwa_controller` | Real-time FRI hardware interface for `ros2_control` |
-| `iiwa_description` | URDF/Xacro robot description, meshes, tools, and Webots worlds |
+| `iiwa_description` | URDF/Xacro robot description, meshes, tools, and Gazebo worlds |
 | `iiwa_msgs` | ROS 2 actions and services for joint, Cartesian, and named-pose motions |
 | `iiwa_planning` | C++ and Python motion nodes based on MoveIt 2, OMPL, Pilz, and `moveit_py` |
-| `iiwa_utils` | Configuration loading, data conversion, and Webots object/camera utilities |
+| `iiwa_utils` | Configuration loading, data conversion, and Gazebo object/camera utilities |
 | `iiwa_web` | REST API, WebSocket, and MCP interfaces for monitoring and external control |
 
 Java applications for KUKA Sunrise Cabinet live separately under `src/iiwa_sunrise` and are not part of the colcon build.

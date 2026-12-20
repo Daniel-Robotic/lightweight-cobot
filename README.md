@@ -4,7 +4,7 @@
   <strong>Русский</strong> · <a href="README_en.md">English</a>
 </p>
 
-**Lightweight Cobot (LWC)** — открытая система управления коллаборативным роботом **KUKA LBR iiwa 7 R800** на базе ROS 2. Проект объединяет работу с физическим роботом через FRI и `ros2_control`, цифровой двойник в Webots, планирование движений MoveIt 2, визуализацию в RViz и Foxglove, а также REST API и MCP для внешних приложений и AI-агентов.
+**Lightweight Cobot (LWC)** — открытая система управления коллаборативным роботом **KUKA LBR iiwa 7 R800** на базе ROS 2. Проект объединяет работу с физическим роботом через FRI и `ros2_control`, цифровой двойник в Gazebo, планирование движений MoveIt 2, визуализацию в RViz и Foxglove, а также REST API и MCP для внешних приложений и AI-агентов.
 
 <table>
   <tr>
@@ -31,7 +31,7 @@
 | Компонент | Назначение |
 |---|---|
 | Физический робот | Управление KUKA LBR iiwa 7 R800 через FRI и `ServerFriRos2` |
-| Цифровой двойник | Симуляция робота, инструментов и окружения в Webots |
+| Цифровой двойник | Симуляция робота, инструментов и окружения в Gazebo |
 | Планирование | Суставные и декартовы траектории через MoveIt 2 |
 | Управление | `ros2_control`, ROS 2 actions/services, REST API и MCP |
 | Наблюдение | RViz, Foxglove и состояние системы через веб-интерфейс |
@@ -43,7 +43,7 @@
 |---|---|
 | Операционная система | **Ubuntu 24.04 LTS** — подтверждённая ОС для нативной установки |
 | ROS 2 | Jazzy |
-| Webots | 2025a |
+| Gazebo | Harmonic |
 | Python для CLI | 3.11 |
 | KUKA Sunrise OS | 1.16 |
 | KUKA FRI | 1.16 |
@@ -90,13 +90,21 @@ cobot setup
 
 ### Только симуляция
 
-Для работы в Webots физический робот и Sunrise Workbench не требуются. Выполните:
+Откройте два терминала под одним пользователем. В первом запустите сервер:
 
 ```bash
-cobot run
+cobot run local --simulate
 ```
 
-Выберите локальную или Docker-среду, а затем пункт **Симулятор Webots**.
+По умолчанию окон нет. Во втором терминале подключите любое окно или оба:
+
+```bash
+cobot gazebo
+cobot rviz
+cobot status
+```
+
+Для автозапуска: `cobot run --gui`, `cobot run --rviz` или оба ключа. Для Docker — `cobot run docker --simulate --gui --rviz`; клиентские контейнеры используют авторизованный X11/XWayland. Закрытие окна не останавливает сервер. `--headless` запрещает только автозапуск, `--no-api` не влияет на окна. Ключ `--web` удалён, прежние `viewer: web` и `visualization` замените на `runtime.viewer: headless` и `runtime.rviz: false`. Настройки API `web.*` сохранены. [Подробности и диагностика](tests/performance/replace-browser-viewer/README.md).
 
 ### Физический робот
 
@@ -105,10 +113,10 @@ cobot run
 После настройки запустите:
 
 ```bash
-cobot run
+cobot run --real
 ```
 
-Выберите локальную или Docker-среду, а затем пункт **Физический контроллер**. Подробное описание серверной программы приведено на странице [ServerFriRos2](doc/lwc-doc/docs/sunrise/kuka/programs/server-fri-ros2.ru.md).
+В этом режиме доступен RViz, но не Gazebo GUI. Подробное описание серверной программы приведено на странице [ServerFriRos2](doc/lwc-doc/docs/sunrise/kuka/programs/server-fri-ros2.ru.md).
 
 ## Основные команды
 
@@ -118,9 +126,10 @@ cobot run
 | `cobot robot-setup` | Интерактивное изменение `cobot-setting.yaml` |
 | `cobot local-setup` | Установка ROS 2 Jazzy и локальная сборка workspace |
 | `cobot docker-setup` | Загрузка или сборка Docker-образов |
-| `cobot run` | Интерактивный выбор среды и запуск робота или Webots |
-| `cobot run local` | Запуск через нативный ROS 2 с последующим выбором робота или Webots |
-| `cobot run docker` | Запуск в Docker с последующим выбором робота или Webots |
+| `cobot run` | Запуск по настройкам без вопросов; для меню добавьте `--interactive` |
+| `cobot gazebo`, `cobot rviz` | Подключить окно к работающему экземпляру |
+| `cobot status`, `cobot doctor`, `cobot logs --window gazebo` | Состояние, диагностика и журнал |
+| `cobot restart`, `cobot stop` | Восстановить параметры старта или остановить экземпляр |
 | `cobot rebuild` | Пересборка ROS 2 workspace |
 | `cobot clean` | Удаление артефактов `build`, `install` и `log` |
 | `cobot update` | Обновление проекта и переустановка CLI |
@@ -149,13 +158,13 @@ cobot doc-setup
 
 | Пакет | Описание |
 |---|---|
-| `iiwa_bringup` | Launch-файлы: симуляция Webots, реальный робот через FRI, MoveIt и RViz |
+| `iiwa_bringup` | Launch-файлы: симуляция Gazebo, реальный робот через FRI, MoveIt и RViz |
 | `iiwa_config` | Конфигурационные файлы: MoveIt, контроллеры ros2_control, кинематика и общие параметры |
 | `iiwa_controller` | Hardware interface: управление суставами в реальном времени через FRI |
-| `iiwa_description` | URDF/XACRO описание робота и конфигурация мира Webots |
+| `iiwa_description` | URDF/XACRO описание робота и конфигурация мира Gazebo |
 | `iiwa_msgs` | ROS 2 интерфейсы: action-сообщения для движения по суставам и в декартовых координатах, сервисы именованных поз |
 | `iiwa_planning` | Планирование движения: C++ и Python узлы на базе MoveIt 2 (OMPL, Pilz, moveit_py) |
-| `iiwa_utils` | Утилиты системы: загрузка конфигурации, спавн объектов и камер в Webots, конвертация данных |
+| `iiwa_utils` | Утилиты системы: загрузка конфигурации, спавн объектов и камер в Gazebo, конвертация данных |
 | `iiwa_web` | REST API, WebSocket и MCP для мониторинга и внешнего управления |
 
 Java-программы для KUKA Sunrise Cabinet находятся отдельно в `src/iiwa_sunrise` и не входят в сборку colcon.

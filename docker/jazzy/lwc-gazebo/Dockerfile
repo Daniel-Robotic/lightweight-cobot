@@ -16,7 +16,6 @@ ENV PIP_BREAK_SYSTEM_PACKAGES=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-${ROS_DISTRO}-ros-gz \
     ros-${ROS_DISTRO}-gz-ros2-control \
-    ros-${ROS_DISTRO}-gz-launch-vendor \
     ros-${ROS_DISTRO}-gz-transport-vendor \
     ros-${ROS_DISTRO}-gz-msgs-vendor \
     ros-${ROS_DISTRO}-gz-tools-vendor \
@@ -33,11 +32,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /ros2_ws
 
 COPY src/iiwa_simulation src/iiwa_simulation
-COPY src/iiwa_visualization src/iiwa_visualization
 
 RUN . /opt/ros/${ROS_DISTRO}/setup.sh && \
     . /ros2_ws/install/setup.sh && \
-    colcon build --base-paths src --packages-select iiwa_simulation iiwa_visualization \
+    colcon build --base-paths src --packages-select iiwa_simulation \
         --mixin release --event-handlers console_direct- && \
     if [ "${BUILD_TYPE}" = "release" ]; then rm -rf src/ build/ log/; fi && \
     echo ". /ros2_ws/install/setup.bash" >> /root/.bashrc
