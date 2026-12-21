@@ -143,7 +143,7 @@ def _runtime_setup(context, *args, **kwargs):
 
     use_sim_time = simulate
     description_path = settings.robot.description
-    robot_description, joint_limits_ros2, kinematics_ros2, active_cameras, camera_link_map = build_description(settings)
+    robot_description, active_cameras, camera_link_map = build_description(settings)
 
     # Публикация описания робота
     setup.append(Node(
@@ -206,8 +206,6 @@ def _runtime_setup(context, *args, **kwargs):
     rviz_nodes = make_rviz_nodes(
         settings,
         moveit_configs,
-        joint_limits_ros2,
-        kinematics_ros2,
         use_sim_time,
     ) if _context_value(context, "rviz").lower() in ("1", "true", "yes", "on") else []
 

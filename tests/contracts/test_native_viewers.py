@@ -107,6 +107,78 @@ def test_independent_lifetime():
     assert "gz" in (launch / "iiwa.launch.py").read_text()
 
 
+def test_rviz_node_receives_moveit_kinematics_and_joint_limits():
+    """RViz должен получать деревья параметров MoveIt, а не обёрнутые YAML-файлы."""
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT / "src/iiwa_bringup/launch"))
+    try:
+        from supported.rviz_nodes import make_rviz_nodes
+    finally:
+        sys.path.pop(0)
+
+    settings = SimpleNamespace(
+        digital_twin=SimpleNamespace(rviz=SimpleNamespace(config="/tmp/rviz_moveit.rviz"))
+    )
+    kinematics = {
+        "robot_description_kinematics": {
+            "iiwa_arm": {
+                "kinematics_solver": "kdl_kinematics_plugin/KDLKinematicsPlugin",
+                "kinematics_solver_timeout": 0.005,
+            }
+        }
+    }
+    joint_limits = {
+        "robot_description_planning": {
+            "joint_limits": {
+                "joint1": {"has_position_limits": True, "min_position": -2.97, "max_position": 2.97}
+            }
+        }
+    }
+    moveit_configs = SimpleNamespace(
+        robot_description={"robot_description": "<robot/>"},
+        robot_description_semantic={"robot_description_semantic": "<robot/>"},
+        planning_pipelines={"planning_pipelines": ["ompl"]},
+        robot_description_kinematics=kinematics,
+        joint_limits=joint_limits,
+    )
+
+    nodes = make_rviz_nodes(settings, moveit_configs, use_sim_time=True)
+    assert len(nodes) == 1
+    node = nodes[0]
+    assert node.node_package == "rviz2"
+    assert node.node_executable == "rviz2"
+    resolved = {}
+    for item in node._Node__parameters:
+        assert not isinstance(item, str), f"RViz получил путь к YAML вместо параметров: {item}"
+        if not isinstance(item, dict):
+            continue
+        for key, value in item.items():
+            if isinstance(key, tuple):
+                name = "".join(getattr(part, "text", str(part)) for part in key)
+            else:
+                name = str(key)
+            resolved[name] = value
+    from launch import LaunchContext
+    from launch.utilities import perform_substitutions
+
+    context = LaunchContext()
+    assert node.additional_env is not None, "RViz не получил окружение для C-локали"
+    env = {
+        perform_substitutions(context, key): perform_substitutions(context, value)
+        for key, value in node.additional_env
+    }
+    assert env.get("LC_NUMERIC") == "C", (
+        f"RViz должен разбирать дробные параметры в C-локали, получено окружение: {env}"
+    )
+    assert "robot_description_kinematics.iiwa_arm.kinematics_solver_timeout" in resolved
+    assert resolved["robot_description_kinematics.iiwa_arm.kinematics_solver_timeout"] == 0.005
+    assert "robot_description_planning.joint_limits.joint1.min_position" in resolved
+    assert resolved["robot_description_planning.joint_limits.joint1.min_position"] == -2.97
+    assert resolved["use_sim_time"] is True
+
+
 @pytest.mark.parametrize("flags", [["--web"], ["--headless", "--rviz"], ["--real", "--gui"]])
 def test_rejected(flags):
     parser = ArgumentParser()

@@ -3,17 +3,8 @@ from iiwa_utils import converter
 
 
 def build_description(settings):
-    """Готовит URDF, параметры планирования и привязки сенсоров."""
+    """Готовит URDF и привязки сенсоров."""
     simulate = settings.runtime.mode == "simulation"
-    joint_limits_ros2 = converter.wrap_for_ros2_params(
-        settings.controller.moveit.joint_limits,
-        "robot_description_planning",
-    )
-    kinematics_ros2 = converter.wrap_for_ros2_params(
-        settings.controller.moveit.kinematics,
-        "robot_description_kinematics",
-    )
-
     description_path = settings.robot.description
     use_sim_time = simulate
     active_cameras = []
@@ -60,4 +51,4 @@ def build_description(settings):
         )
         camera_link_map = resolve_gazebo_link_map(robot_description, active_cameras)
 
-    return robot_description, joint_limits_ros2, kinematics_ros2, active_cameras, camera_link_map
+    return robot_description, active_cameras, camera_link_map

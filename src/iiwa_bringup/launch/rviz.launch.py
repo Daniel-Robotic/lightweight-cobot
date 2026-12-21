@@ -16,9 +16,9 @@ from supported.rviz_nodes import make_rviz_nodes
 def _setup(context):
     settings = setting_loader.build_settings(settings_path=LaunchConfiguration("setting").perform(context))
     simulate = settings.runtime.mode == "simulation"
-    urdf, limits, kinematics, _, _ = build_description(settings)
+    urdf, _, _ = build_description(settings)
     config, _ = build_moveit_config(settings, urdf, simulate)
-    return make_rviz_nodes(settings, config, limits, kinematics, simulate)
+    return make_rviz_nodes(settings, config, simulate)
 
 
 def generate_launch_description():
