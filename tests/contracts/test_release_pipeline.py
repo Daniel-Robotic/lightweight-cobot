@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import hashlib
 import json
@@ -1844,3 +1845,463 @@ def test_partial_failure_marks_incomplete_and_resume_reuses_digest(
         assert second.utils_tags("test/lightweight-cobot") == all_tags
     finally:
         second.stop()
+
+
+# ---------------------------------------------------------------------------
+# CI01: независимая полнота проверок и допуск публикации
+# ---------------------------------------------------------------------------
+
+
+def _verification_module():
+    """Импортирует проверяющий модуль scripts/ci/verification.py."""
+    scripts = str(REPO / "scripts" / "ci")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import verification  # type: ignore
+
+    return verification
+
+
+def _ci01_catalog() -> dict[str, Any]:
+    """Синтетический утверждённый каталог для отрицательных проб CI01."""
+    return {
+        "schema": "independent-verification-catalog-v1",
+        "baseline_revision": REVISION,
+        "requirements": {
+            "R-API": {"text": "Проверка API обязательна", "source": "CI01"},
+            "R-RELEASE": {"text": "Проверка выпуска обязательна", "source": "CI01"},
+        },
+        "interfaces": {
+            "rest": {
+                "GET /api/v1/check": {
+                    "source": "синтетический контракт CI01",
+                    "cases": ["C-api"],
+                }
+            }
+        },
+        "legacy_pr_nodeids": ["tests/contracts/test_ci01_api.py::test_api"],
+        "cases": [
+            {
+                "id": "C-api",
+                "requirement": "R-API",
+                "kind": "behavioral",
+                "level": "pr",
+                "family": "api",
+                "nodeids": ["tests/contracts/test_ci01_api.py::test_api"],
+                "source": "синтетический контракт CI01",
+                "input": "Вызов API",
+                "expectation": "Ответ 200",
+                "tolerance": "Точное совпадение",
+                "defect": "Удалить маршрут API",
+                "observation": "JSON-план и JUnit",
+                "cleanup": "Временный каталог",
+            },
+            {
+                "id": "C-release",
+                "requirement": "R-RELEASE",
+                "kind": "integration",
+                "level": "full",
+                "family": "release",
+                "nodeids": ["tests/contracts/test_ci01_release.py::test_release"],
+                "source": "синтетический контракт CI01",
+                "input": "Сценарий выпуска",
+                "expectation": "Публикация только после полного плана",
+                "tolerance": "Точный SHA и digest",
+                "defect": "Убрать проверку выпуска",
+                "observation": "JSON-план и итоговый отчёт",
+                "cleanup": "Временный каталог",
+            },
+        ],
+    }
+
+
+def _ci01_valid_result(
+    verification: Any,
+    plan: dict[str, Any],
+    part: dict[str, Any],
+    *,
+    run_id: str = "ci01-run",
+    attempt: int = 1,
+) -> dict[str, Any]:
+    """Строит положительный результат части для синтетического плана."""
+    nodeids = list(part["nodeids"])
+    reports = []
+    for nodeid in nodeids:
+        for when in ("setup", "call", "teardown"):
+            reports.append(
+                {
+                    "nodeid": nodeid,
+                    "when": when,
+                    "outcome": "passed",
+                    "duration": 0.01,
+                    "skipped": False,
+                    "wasxfail": False,
+                    "xfail": False,
+                    "longrepr": "",
+                }
+            )
+    return {
+        "schema": "verification-part-result-v1",
+        "part_id": part["part_id"],
+        "plan_checksum": plan["plan_checksum"],
+        "sha": plan["sha"],
+        "run_id": run_id,
+        "attempt": attempt,
+        "seed": "1214",
+        "part_checksum": part["checksum"],
+        "nodeids": nodeids,
+        "returncode": 0,
+        "cancelled": False,
+        "stages": {"collected": nodeids, "reports": reports, "exitstatus": 0},
+        "junit": {
+            "exists": True,
+            "path": "junit.xml",
+            "tests": [
+                {
+                    "nodeid": nodeid,
+                    "name": nodeid.split("::", 1)[1],
+                    "classname": nodeid.split("::", 1)[0][:-3].replace("/", "."),
+                    "status": "passed",
+                    "message": "",
+                    "time": 0.01,
+                }
+                for nodeid in nodeids
+            ],
+            "counts": {
+                "total": len(nodeids),
+                "passed": len(nodeids),
+                "failure": 0,
+                "error": 0,
+                "skipped": 0,
+            },
+        },
+    }
+
+
+def test_ci01_old_quality_misses_api_suite_removal_and_new_check_rejects_it(
+    tmp_path: Path,
+) -> None:
+    """Старый quality.py проходит после удаления api из SUITES, новый контроль — нет."""
+    project = tmp_path / "old-control"
+    shutil.copytree(REPO / "scripts" / "ci", project / "scripts" / "ci")
+    shutil.copytree(REPO / ".github", project / ".github")
+    shutil.copytree(REPO / ".gitverse", project / ".gitverse")
+    check_copy = project / "scripts" / "ci" / "check.py"
+    text = check_copy.read_text(encoding="utf-8")
+    altered = re.sub(
+        r'    "api": \[\s*"tests/contracts/test_robot_api\.py",\s*'
+        r'"tests/contracts/test_scene_objects\.py",?\s*\],\n',
+        "",
+        text,
+        flags=re.S,
+    )
+    assert altered != text, "В стенде не удалось удалить набор api из check.py"
+    check_copy.write_text(altered, encoding="utf-8")
+    old_result = subprocess.run(
+        [sys.executable, str(project / "scripts" / "ci" / "quality.py")],
+        cwd=str(project),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert old_result.returncode == 0, (
+        "Старый контроль неожиданно отклонил удаление api из матрицы:\n"
+        f"{old_result.stdout}\n{old_result.stderr}"
+    )
+
+    verification = _verification_module()
+    catalog = _ci01_catalog()
+    collected = sorted(
+        nodeid for case in catalog["cases"] for nodeid in case["nodeids"]
+    )
+    assert verification.validate_catalog_coverage(
+        REPO, catalog, collected, check_interfaces=False
+    ) == []
+    plan = verification.make_plan(
+        catalog,
+        collected,
+        level="full",
+        sha=REVISION,
+        parts=2,
+        run_id="ci01-run",
+    )
+    assert verification.validate_plan(plan, expected_sha=REVISION, catalog=catalog) == []
+    # Одновременно убрать API-тест из плана, сохранив утверждённый каталог.
+    tampered = copy.deepcopy(plan)
+    api_node = "tests/contracts/test_ci01_api.py::test_api"
+    for part in tampered["parts"]:
+        part["nodeids"] = [item for item in part["nodeids"] if item != api_node]
+        part["case_ids"] = [item for item in part["case_ids"] if item != "C-api"]
+        part["checksum"] = verification.sha256_text(
+            verification.canonical_json(
+                {k: v for k, v in part.items() if k != "checksum"}
+            )
+        )
+    tampered["required_nodeids"] = [item for item in tampered["required_nodeids"] if item != api_node]
+    tampered["plan_checksum"] = verification.sha256_plan(tampered)
+    issues = verification.validate_plan(
+        tampered, expected_sha=REVISION, catalog=catalog
+    )
+    assert any(api_node in issue for issue in issues), issues
+    # И удалить api из коллекции: каталог больше не покрывает требуемый набор.
+    missing_api = verification.validate_catalog_coverage(
+        REPO,
+        catalog,
+        [item for item in collected if item != api_node],
+        check_interfaces=False,
+    )
+    assert any(api_node in issue for issue in missing_api), missing_api
+
+
+def test_ci01_plan_results_aggregation_and_publication_gate(tmp_path: Path) -> None:
+    """CI01: все виды недостачи отклоняются, полный положительный контроль разрешает имитацию."""
+    verification = _verification_module()
+    catalog = _ci01_catalog()
+    nodeids = sorted(
+        nodeid for case in catalog["cases"] for nodeid in case["nodeids"]
+    )
+    plan = verification.make_plan(
+        catalog,
+        nodeids,
+        level="full",
+        sha=REVISION,
+        parts=2,
+        run_id="ci01-run",
+    )
+    assert verification.validate_plan(plan, expected_sha=REVISION, catalog=catalog) == []
+    results = [
+        _ci01_valid_result(verification, plan, part) for part in plan["parts"]
+    ]
+    positive = verification.aggregate_results(
+        plan,
+        results,
+        expected_sha=REVISION,
+        expected_run_id="ci01-run",
+        expected_attempt=1,
+        catalog=catalog,
+    )
+    assert positive["ok"] is True and positive["issues"] == [], positive
+    allowed, reason = verification.publication_gate(
+        positive,
+        platform="github",
+        event="push",
+        ref="refs/heads/dev",
+        sha=REVISION,
+        expected_sha=REVISION,
+    )
+    assert allowed is True, reason
+    for kwargs in (
+        {"platform": "gitverse", "event": "push", "ref": "refs/heads/dev"},
+        {"platform": "github", "event": "pull_request", "ref": "refs/pull/1/merge"},
+        {"platform": "github", "event": "push", "ref": "refs/heads/feature"},
+        {"platform": "github", "event": "push", "ref": "refs/heads/dev", "sha": "b" * 40},
+    ):
+        params = {
+            "platform": kwargs.get("platform", "github"),
+            "event": kwargs.get("event", "push"),
+            "ref": kwargs.get("ref", "refs/heads/dev"),
+            "sha": kwargs.get("sha", REVISION),
+            "expected_sha": REVISION,
+        }
+        blocked, _ = verification.publication_gate(positive, **params)
+        assert blocked is False, params
+
+    def issues_for(modified_plan: dict[str, Any], modified_results: list[dict[str, Any]]) -> list[str]:
+        report = verification.aggregate_results(
+            modified_plan,
+            modified_results,
+            expected_sha=REVISION,
+            expected_run_id="ci01-run",
+            expected_attempt=1,
+            catalog=catalog,
+        )
+        assert report["ok"] is False, report
+        return report["issues"]
+
+    # Пустой JUnit.
+    broken = copy.deepcopy(results)
+    broken[0]["junit"] = {
+        "exists": True,
+        "path": "junit.xml",
+        "tests": [],
+        "counts": {"total": 0, "passed": 0, "failure": 0, "error": 0, "skipped": 0},
+    }
+    assert any("JUnit" in item for item in issues_for(plan, broken))
+    # Потеряна часть.
+    assert any("Отсутствует результат части" in item for item in issues_for(plan, results[:1]))
+    # Подмена SHA и попытки.
+    broken = copy.deepcopy(results)
+    broken[0]["sha"] = "c" * 40
+    assert any("SHA" in item for item in issues_for(plan, broken))
+    broken = copy.deepcopy(results)
+    broken[0]["attempt"] = 2
+    assert any("попытк" in item for item in issues_for(plan, broken))
+    # Skip, xfail, ошибка teardown, отмена.
+    for mutation, marker in (
+        ("skipped", "skipped"),
+        ("wasxfail", "xfail"),
+        ("failed", "teardown"),
+    ):
+        broken = copy.deepcopy(results)
+        report_entry = next(
+            item
+            for item in broken[0]["stages"]["reports"]
+            if item["when"] == ("teardown" if mutation == "failed" else "call")
+        )
+        if mutation == "skipped":
+            report_entry["outcome"] = "skipped"
+            report_entry["skipped"] = True
+        elif mutation == "wasxfail":
+            report_entry["wasxfail"] = True
+            report_entry["outcome"] = "skipped"
+        else:
+            report_entry["outcome"] = "failed"
+        problems = issues_for(plan, broken)
+        assert problems, marker
+    broken = copy.deepcopy(results)
+    broken[0]["cancelled"] = True
+    assert any("отмен" in item.lower() for item in issues_for(plan, broken))
+    # Замена одного ID соседним при том же количестве.
+    tampered = copy.deepcopy(plan)
+    first_part = tampered["parts"][0]
+    if len(first_part["nodeids"]) >= 2:
+        first_part["nodeids"][0] = first_part["nodeids"][1]
+    else:
+        first_part["nodeids"] = tampered["parts"][1]["nodeids"][:1]
+    first_part["checksum"] = verification.sha256_text(
+        verification.canonical_json(
+            {k: v for k, v in first_part.items() if k != "checksum"}
+        )
+    )
+    tampered["plan_checksum"] = verification.sha256_plan(tampered)
+    assert verification.validate_plan(tampered, expected_sha=REVISION) != []
+    # Лишний несопоставленный тест в коллекции.
+    extra = verification.validate_catalog_coverage(
+        REPO,
+        catalog,
+        nodeids + ["tests/contracts/test_ci01_extra.py::test_extra"],
+        check_interfaces=False,
+    )
+    assert any("отсутствует в каталоге" in item for item in extra), extra
+
+
+def test_ci01_common_aggregator_works_for_both_platforms() -> None:
+    """Один план и агрегатор принимают полный отчёт GitHub и GitVerse."""
+    verification = _verification_module()
+    catalog = _ci01_catalog()
+    nodeids = sorted(
+        nodeid for case in catalog["cases"] for nodeid in case["nodeids"]
+    )
+    for platform in ("github", "gitverse"):
+        plan = verification.make_plan(
+            catalog,
+            nodeids,
+            level="full",
+            sha=REVISION,
+            parts=1,
+            run_id=f"ci01-{platform}",
+            platform=platform,
+        )
+        results = [
+            _ci01_valid_result(
+                verification,
+                plan,
+                plan["parts"][0],
+                run_id=f"ci01-{platform}",
+            )
+        ]
+        report = verification.aggregate_results(
+            plan,
+            results,
+            expected_sha=REVISION,
+            expected_run_id=f"ci01-{platform}",
+            expected_attempt=1,
+            catalog=catalog,
+        )
+        assert report["ok"] is True, (platform, report)
+        assert report["platform"] == platform, report
+
+
+def test_ci01_nonzero_code_propagates_through_check_and_cobot_test(
+    tmp_path: Path,
+) -> None:
+    """Ненулевой код падающей проверки доходит через check.py и cobot test."""
+    project = tmp_path / "project"
+    shutil.copytree(REPO / "scripts" / "ci", project / "scripts" / "ci")
+    tests_dir = project / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_fail_ci01.py").write_text(
+        "def test_fail_ci01():\n    assert False, 'намеренный отказ CI01'\n",
+        encoding="utf-8",
+    )
+    check_copy = project / "scripts" / "ci" / "check.py"
+    text = check_copy.read_text(encoding="utf-8")
+    altered, count = re.subn(
+        r"SUITES: Dict\[str, List\[str\]\] = \{.*?\n\}\n",
+        "SUITES: Dict[str, List[str]] = {\n"
+        '    "failing": ["tests/test_fail_ci01.py::test_fail_ci01"],\n'
+        "}\n",
+        text,
+        count=1,
+        flags=re.S,
+    )
+    assert count == 1, "Не удалось подменить SUITES в копии check.py"
+    check_copy.write_text(altered, encoding="utf-8")
+    check_result = subprocess.run(
+        [
+            sys.executable,
+            str(check_copy),
+            "--suite",
+            "failing",
+            "--artifacts",
+            str(tmp_path / "check-artifacts"),
+        ],
+        cwd=str(project),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert check_result.returncode != 0, (
+        "check.py вернул ненулевой результат как успешный:\n"
+        f"{check_result.stdout}\n{check_result.stderr}"
+    )
+    assert "завершился с кодом" in check_result.stderr, check_result.stderr
+
+    failing_test = tmp_path / "test_fail_cobot_test.py"
+    failing_test.write_text(
+        "def test_fail_cobot_test():\n    assert False, 'намеренный отказ cobot test'\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["COBOT_STATE_DIR"] = str(tmp_path / "cobot-state")
+    artifacts = tmp_path / "cobot-artifacts"
+    cobot_result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cobot.cli",
+            "test",
+            "--artifacts",
+            str(artifacts),
+            f"{failing_test}::test_fail_cobot_test",
+        ],
+        cwd=str(REPO),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+    )
+    assert cobot_result.returncode != 0, (
+        "cobot test вернул ненулевой результат как успешный:\n"
+        f"{cobot_result.stdout}\n{cobot_result.stderr}"
+    )
+    reports = sorted(artifacts.rglob("report.json"))
+    assert reports, f"cobot test не сохранил report.json в {artifacts}"
+    report = json.loads(reports[-1].read_text(encoding="utf-8"))
+    assert report["returncode"] != 0 and report["success"] is False, report

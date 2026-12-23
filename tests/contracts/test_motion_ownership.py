@@ -1997,7 +1997,6 @@ def test_web_trajectory_adapter_has_no_direct_controller_publish() -> None:
         "Веб-адаптер всё ещё содержит прямой низкоуровневый топик контроллера"
     )
     assert "/motion/submit" in text, "Веб-адаптер не передаёт траекторию в Motion Manager"
-    assert "/motion/control" in text, "Веб-останов не проходит через Motion Manager"
     assert ".publish(" not in text, "Веб-адаптер не должен публиковать напрямую в ROS-топики"
 
 

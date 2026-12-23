@@ -1,0 +1,3846 @@
+schema: independent-verification-catalog-v1
+baseline_revision: 7562bd48c5bf1ff8671adf129fe4f7b1a1615622
+requirements:
+  R-LEVELS:
+    text: CI SHALL применять уровни PR, full и nightly и сохранять охват прежних восьми наборов, быстрых проверок, безопасности
+      и контроля CI.
+    source: specs/ci-test-completeness/spec.md; design.md
+  R-RESULTS:
+    text: Итоговый контроль SHALL сверять полный план, стадии setup/call/teardown, JUnit и SHA/попытку, запрещая публикацию
+      при любой недостаче.
+    source: specs/ci-test-completeness/spec.md; cases.md CI01
+  R-RUNNER:
+    text: Проверки SHALL быть выполнимы на стандартном Ubuntu 24.04 и сохранять наблюдаемость при разбиении.
+    source: specs/ci-test-completeness/spec.md; design.md
+  R-INDEPENDENT:
+    text: Каждое поведенческое испытание SHALL иметь независимое основание, вход, наблюдение и допуск до запуска.
+    source: specs/independent-verification/spec.md; cases.md
+  R-EFFECT:
+    text: Испытания SHALL покрывать применимые семейства S, P, A, C, V, G, T, D, E и N и публичные операции.
+    source: specs/independent-verification/spec.md; cases.md
+  R-ISOLATION:
+    text: Каждый случай SHALL исполняться отдельно и в любом порядке без зависимости от оставленных ресурсов.
+    source: specs/independent-verification/spec.md; cases.md
+  R-SENSITIVITY:
+    text: Контрольные дефекты и ночные повторения SHALL подтверждать чувствительность проверок и блокировать положительный
+      итог при сбое.
+    source: specs/independent-verification/spec.md; cases.md N01-N03
+interfaces:
+  ros:
+    msg/SimulationStatus.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    msg/MotionStatus.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    msg/MotionTask.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    msg/PlanRecord.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/MotionGoal.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    msg/MotionRequest.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    msg/ServoCommand.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    msg/StopFeedback.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    msg/TrajectoryWaypoint.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/TrajectoryRecord.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/NamedPoseRecord.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - T01
+    msg/MotionFault.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    msg/MotionTraceInfo.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    msg/SceneObject.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    msg/SceneSnapshot.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    msg/PlannerInfo.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/PlannerRegistry.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/PilzSegment.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    msg/PlanningGoal.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/PlanRequest.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/PlanCandidate.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    msg/BenchmarkMetrics.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+    msg/BenchmarkRun.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+    msg/BenchmarkSeries.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+    msg/GeometryBatchPoint.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    msg/GeometryBatchResult.msg:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/GetSimulationStatus.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/ControlSimulation.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/ControlCamera.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/CreateSceneObject.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/GetSceneWorld.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/SceneAdapterCommand.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/SceneAdapterEvent.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/SceneAdmission.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/UpdateSceneObject.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/DeleteSceneObject.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/AttachObject.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/DetachObject.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/CheckCollision.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/ValidatePlan.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/GetPlannerRegistry.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/PlanMotion.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/PlanParallel.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/PlanSequence.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ComputeFK.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/SolveIK.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/ComputeJacobian.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/GetFrameTransform.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/CheckRobotState.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/SmoothTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/GetScene.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/MoveToPose.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/MoveToNamedPose.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/GetMotionStatus.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    srv/ControlMotion.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    srv/SubmitMotion.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/SubmitMotionTask.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    srv/SubmitParallelTask.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/SubmitBenchmarkTask.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+    srv/ExecuteTrajectoryTask.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/GetMotionTask.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    srv/CancelMotionTask.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    srv/GetMotionControllers.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/ManagePlan.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ListMotionTasks.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - S01
+      - S02
+      - S04
+      - S05
+      - S06
+    srv/StartServo.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/GetSceneSnapshot.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - G01
+      - G02
+    srv/PlanBraking.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/RequestSafetyStop.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/GetMotionTrace.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/ListTrajectories.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/GetTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ImportTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ExportTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/DeleteTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/TransformTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/AuthorizeTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ExecuteTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ManageNamedPose.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - T01
+    srv/ValidateTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/RetimeTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/RunPlannerBenchmark.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ExportPlannerBenchmark.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/GetPlannerBenchmark.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/ListPlannerBenchmarks.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/CancelPlannerBenchmark.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/AnalyzeBenchmarkTrajectory.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - D02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    srv/SubmitExperimentTask.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/ExperimentCommand.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/ExperimentChunk.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    srv/EvaluateGeometryBatch.srv:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+    action/MoveToPose.action:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    action/MoveToJoints.action:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    action/PlanMotion.action:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+      - P01
+      - P02
+      - P03
+      - P04
+      - S08
+      - T01
+    action/ExecuteMotion.action:
+      source: src/iiwa_msgs/CMakeLists.txt
+      cases:
+      - A02
+  rest:
+    GET /openapi.json:
+      source: src/iiwa_web
+      cases:
+      - A02
+    HEAD /openapi.json:
+      source: src/iiwa_web
+      cases:
+      - A02
+    GET /docs:
+      source: src/iiwa_web
+      cases:
+      - A02
+    HEAD /docs:
+      source: src/iiwa_web
+      cases:
+      - A02
+    GET /docs/oauth2-redirect:
+      source: src/iiwa_web
+      cases:
+      - A02
+    HEAD /docs/oauth2-redirect:
+      source: src/iiwa_web
+      cases:
+      - A02
+    GET /api/v1/system/health:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/system/status:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/system/version:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/system/mode:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/system/diagnostics:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/robot/state:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    GET /api/v1/robot/joints:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    GET /api/v1/robot/velocities:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    GET /api/v1/robot/efforts:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    GET /api/v1/robot/pose:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    GET /api/v1/robot/limits:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    GET /api/v1/robot/frames:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    GET /api/v1/robot/controllers:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+    POST /api/v1/motion/joints:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/pose:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/relative:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/named:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/cartesian:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/circular:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/sequence:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/parallel:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/stop:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/stop-and-lock:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    POST /api/v1/motion/reset:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    GET /api/v1/motion/status:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    GET /api/v1/motion/stop/status:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S01
+      - S02
+      - S03
+      - S04
+      - S06
+    GET /api/v1/planners:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P01
+      - P02
+    GET /api/v1/planners/pipelines:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P01
+      - P02
+    GET /api/v1/planners/{planner_id:path}/parameters:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P01
+      - P02
+    GET /api/v1/planners/{planner_id:path}/capabilities:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P01
+      - P02
+    GET /api/v1/planners/{planner_id:path}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P01
+      - P02
+    POST /api/v1/kinematics/fk:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P03
+      - P04
+    POST /api/v1/kinematics/ik:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P03
+      - P04
+    POST /api/v1/kinematics/reachability:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P03
+      - P04
+    POST /api/v1/kinematics/jacobian:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P03
+      - P04
+    POST /api/v1/kinematics/singularity:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P03
+      - P04
+    POST /api/v1/kinematics/transform:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - P03
+      - P04
+    POST /api/v1/servo/start:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S02
+    POST /api/v1/servo/stop:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S02
+    POST /api/v1/servo/joints:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S02
+    POST /api/v1/servo/twist:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S02
+    POST /api/v1/servo/pose:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S02
+    GET /api/v1/servo/status:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - S02
+    GET /api/v1/trajectories:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    POST /api/v1/trajectories/import:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    GET /api/v1/trajectories/{trajectory_id}/export:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    GET /api/v1/trajectories/{trajectory_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    POST /api/v1/trajectories/{trajectory_id}/validate:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    POST /api/v1/trajectories/{trajectory_id}/smooth:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    POST /api/v1/trajectories/{trajectory_id}/retime:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    POST /api/v1/trajectories/{trajectory_id}/execute:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    DELETE /api/v1/trajectories/{trajectory_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - T01
+    GET /api/v1/scene/objects:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    POST /api/v1/scene/objects:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    PUT /api/v1/scene/objects/{object_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    PATCH /api/v1/scene/objects/{object_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    DELETE /api/v1/scene/objects/{object_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    POST /api/v1/scene/attach:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    POST /api/v1/scene/detach:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    POST /api/v1/scene/collision:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G02
+    GET /api/v1/simulation/status:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    GET /api/v1/simulation/objects:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    POST /api/v1/simulation/pause:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    POST /api/v1/simulation/resume:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    POST /api/v1/simulation/reset:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    POST /api/v1/simulation/step:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    POST /api/v1/simulation/speed:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    POST /api/v1/simulation/objects:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    PUT /api/v1/simulation/objects/{object_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    DELETE /api/v1/simulation/objects/{object_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - G01
+      - G02
+    GET /api/v1/cameras:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    GET /api/v1/cameras/{camera_id}/status:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    GET /api/v1/cameras/{camera_id}/rgb:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    GET /api/v1/cameras/{camera_id}/depth:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    GET /api/v1/cameras/{camera_id}/points:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    GET /api/v1/cameras/{camera_id}/info:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    GET /api/v1/cameras/{camera_id}/pose:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    POST /api/v1/cameras/{camera_id}/enable:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    POST /api/v1/cameras/{camera_id}/disable:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    GET /api/v1/tools:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/tools/active:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/tools/{tool_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/tools/{tool_id}/tcp:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D01
+    GET /api/v1/positions:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+      - T01
+    POST /api/v1/positions:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+      - T01
+    POST /api/v1/positions/capture:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+      - T01
+    GET /api/v1/positions/{name}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+      - T01
+    PUT /api/v1/positions/{name}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+      - T01
+    DELETE /api/v1/positions/{name}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - G02
+      - T01
+    POST /api/v1/benchmarks/run:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/{series_id}/export:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/parameters:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/validate:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/scenes:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - D02
+      - G02
+      - T01
+    POST /api/v1/benchmarks/scenes:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - D02
+      - G02
+      - T01
+    GET /api/v1/benchmarks/scenes/{scene_id}/versions/{version}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - D02
+      - G02
+      - T01
+    POST /api/v1/benchmarks/scenes/{scene_id}/versions:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - D02
+      - G02
+      - T01
+    GET /api/v1/benchmarks/scenes/{scene_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+      - D02
+      - G02
+      - T01
+    GET /api/v1/benchmarks/experiments:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/experiments:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/experiments/{experiment_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/experiments/{experiment_id}/repeat:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/experiments/{experiment_id}/resume:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/experiments/{experiment_id}/runs:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/experiments/{experiment_id}/runs/{run_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/experiments/{experiment_id}/runs/{run_id}/timeseries:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/experiments/{experiment_id}/runs/{run_id}/visualize:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/captures:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/captures:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/captures/{capture_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/captures/{capture_id}/select:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    DELETE /api/v1/benchmarks/captures/{capture_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/imports:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/sources:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/sources/{source_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    POST /api/v1/benchmarks/analyses:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/analyses/{analysis_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/analyses/{analysis_id}/tables/{name}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/experiments/{experiment_id}/archive:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/{series_id}/archive:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/benchmarks/{series_id}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - D02
+      - T01
+    GET /api/v1/tasks:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+    GET /api/v1/tasks/{task_id}:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+    GET /api/v1/tasks/{task_id}/result:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+    POST /api/v1/tasks/{task_id}/cancel:
+      source: src/iiwa_web
+      cases:
+      - A01
+      - A02
+  ws:
+    /api/v1/ws/telemetry:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    /api/v1/ws/cameras/{camera_id}/{stream}:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+    /api/v1/ws/servo:
+      source: src/iiwa_web
+      cases:
+      - A02
+      - V02
+  mcp:
+    scene_list_objects:
+      source: src/iiwa_web/iiwa_web/mcp_scene.py
+      cases:
+      - A02
+      - G02
+    scene_create_object:
+      source: src/iiwa_web/iiwa_web/mcp_scene.py
+      cases:
+      - A02
+      - G02
+    scene_update_object:
+      source: src/iiwa_web/iiwa_web/mcp_scene.py
+      cases:
+      - A02
+      - G02
+    scene_delete_object:
+      source: src/iiwa_web/iiwa_web/mcp_scene.py
+      cases:
+      - A02
+      - G02
+  cli:
+    setup:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    local-setup:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    docker-setup:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    doc-setup:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    robot-setup:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    run:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    gazebo:
+      source: cobot/commands/windows.py
+      cases:
+      - C01
+      - D01
+      - V01
+    rviz:
+      source: cobot/commands/windows.py
+      cases:
+      - C01
+      - D01
+      - V01
+    stop:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    restart:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    status:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    doctor:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    logs:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    rebuild:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    test:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    clean:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    update:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    version:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+    delete:
+      source: cobot/cli.py
+      cases:
+      - C01
+      - D01
+      - V01
+legacy_pr_nodeids:
+- tests/contracts/test_camera_demand.py::test_cloud_demand
+- tests/contracts/test_camera_demand.py::test_effective_yaml_preserves_points_enabled
+- tests/contracts/test_camera_demand.py::test_gz_subscription_follows_ros_demand
+- tests/contracts/test_camera_demand.py::test_release_on_failure[cancel]
+- tests/contracts/test_camera_demand.py::test_release_on_failure[disconnect]
+- tests/contracts/test_camera_demand.py::test_release_on_failure[timeout]
+- tests/contracts/test_camera_demand.py::test_release_on_last_callback
+- tests/contracts/test_cobot_cli.py::test_commands_doctor_detects_busy_port_and_missing_component
+- tests/contracts/test_cobot_cli.py::test_commands_registered_and_basic_service_commands_work
+- tests/contracts/test_cobot_cli.py::test_commands_restart_replaces_owned_instance
+- tests/contracts/test_cobot_cli.py::test_commands_stop_refuses_success_when_motion_stop_not_confirmed
+- tests/contracts/test_cobot_cli.py::test_commands_stop_waits_motion_confirmation_and_cleans_only_own_resources
+- tests/contracts/test_cobot_cli.py::test_doctor_resolves_settings_without_activated_workspace
+- tests/contracts/test_cobot_cli.py::test_help_works_without_activated_workspace
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-both-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-both-local]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-gui-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-gui-local]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-headless-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-headless-local]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-rviz-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-rviz-local]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-both-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-both-local]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-gui-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-gui-local]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-headless-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-headless-local]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-rviz-docker]
+- tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-rviz-local]
+- tests/contracts/test_cobot_cli.py::test_modes_interactive_menu_asks_all_questions_and_keeps_config
+- tests/contracts/test_cobot_cli.py::test_modes_missing_display_rejected_before_start
+- tests/contracts/test_cobot_cli.py::test_modes_real_config_requires_explicit_confirmation_and_conflicts_rejected
+- tests/contracts/test_cobot_cli.py::test_no_questions_closed_stdin_docker_headless_no_cameras
+- tests/contracts/test_cobot_cli.py::test_no_questions_default_is_local_headless_and_headless_keeps_cameras
+- tests/contracts/test_container_runtime.py::test_variants_base_and_sim_images_composition
+- tests/contracts/test_moveit_planning.py::test_every_registered_algorithm_success_and_negative
+- tests/contracts/test_moveit_planning.py::test_industrial_paths_circle_blending_and_cartesian
+- tests/contracts/test_moveit_planning.py::test_kinematics_fk_ik_jacobian_singularity_collisions
+- tests/contracts/test_moveit_planning.py::test_parallel_candidates_timeout_and_isolation
+- tests/contracts/test_moveit_planning.py::test_planner_registry_and_installed_profiles
+- tests/contracts/test_moveit_planning.py::test_ruckig_smoothing_and_rejection
+- tests/contracts/test_native_viewers.py::test_api_contracts_preserved_without_scene
+- tests/contracts/test_native_viewers.py::test_independent_lifetime
+- tests/contracts/test_native_viewers.py::test_legacy_and_explicit_choice
+- tests/contracts/test_native_viewers.py::test_native_only
+- tests/contracts/test_native_viewers.py::test_rejected[flags0]
+- tests/contracts/test_native_viewers.py::test_rejected[flags1]
+- tests/contracts/test_native_viewers.py::test_rejected[flags2]
+- tests/contracts/test_native_viewers.py::test_rviz_node_receives_moveit_kinematics_and_joint_limits
+- tests/contracts/test_native_viewers.py::test_window_owner_status_and_cleanup
+- tests/contracts/test_planning_benchmarks.py::test_comparability_75_percent_missing_metrics_and_zero_drive_commands
+- tests/contracts/test_planning_benchmarks.py::test_metrics_export_known_trajectory_and_summary_reproducibility
+- tests/contracts/test_rgbd_cameras.py::test_economy_resources_and_independent_switches_headless
+- tests/contracts/test_rgbd_cameras.py::test_installed_profiles_and_settings_validation
+- tests/contracts/test_rgbd_cameras.py::test_metric_target_projection_and_nan_headless
+- tests/contracts/test_rgbd_cameras.py::test_repeated_camera_launch_stops_without_orphans
+- tests/contracts/test_rgbd_cameras.py::test_two_views_real_gazebo_headless
+- tests/contracts/test_robot_api.py::test_01_contract_v1_old_routes_404_new_pose_and_openapi
+- tests/contracts/test_robot_api.py::test_02_catalog_system_and_robot
+- tests/contracts/test_robot_api.py::test_03_catalog_planners_and_kinematics
+- tests/contracts/test_robot_api.py::test_04_catalog_tools_and_positions
+- tests/contracts/test_robot_api.py::test_05_catalog_trajectories
+- tests/contracts/test_robot_api.py::test_05b_catalog_cameras_rest
+- tests/contracts/test_robot_api.py::test_06_catalog_scene_and_simulation
+- tests/contracts/test_robot_api.py::test_07_catalog_motion_and_benchmarks
+- tests/contracts/test_robot_api.py::test_07b_catalog_servo_rest
+- tests/contracts/test_robot_api.py::test_08_equipment_mode_rejects_simulation_operations
+- tests/contracts/test_robot_api.py::test_09_priority_locked_telemetry_reconnect_and_api_restart
+- tests/contracts/test_robot_api.py::test_10_streams_ws_cameras_and_servo
+- tests/contracts/test_robot_api.py::test_12_tasks_cancel_running_motion_and_ros_loss
+- tests/contracts/test_robot_api.py::test_13_simulation_reset_world_epoch
+- tests/contracts/test_scene_objects.py::test_benchmark_run_versions_preserved_for_each_run_and_export
+- tests/contracts/test_scene_objects.py::test_disabled_collision_markers_include_cleanup_and_only_disabled_objects
+- tests/contracts/test_scene_objects.py::test_epoch_store_migration_crash_corruption_and_limit
+- tests/contracts/test_scene_objects.py::test_geometry_precision_thresholds_and_attached_revision_rule
+- tests/contracts/test_scene_objects.py::test_patch_frame_stamp_requires_pose_and_validation_messages_are_russian
+- tests/contracts/test_scene_objects.py::test_scene_geometry_primitives_abc_and_pose_composition
+- tests/contracts/test_scene_objects.py::test_scene_rest_models_openapi_group_and_mcp_tools
+- tests/contracts/test_scene_objects.py::test_scene_settings_loader_primitives_duplicates_and_immutability
+cases:
+- requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: safety
+  nodeids:
+  - tests/contracts/test_controlled_stop.py::test_profile_and_single_stop_path_contract
+  - tests/contracts/test_controlled_stop.py::test_s01_request_motion_stop_invokes_transport_and_reports_acceptance
+  - tests/contracts/test_motion_ownership.py::test_web_trajectory_adapter_has_no_direct_controller_publish
+  source: cases.md S01; ревизия 7562bd4; публичный контракт ControlMotion и request_motion_stop
+  input: Вызов request_motion_stop("Аудит","stop") с подменой только транспорта ROS; отдельно accepted=true, confirmed=false
+    и исключение транспорта
+  expectation: Ровно один вызов ControlMotion на /motion/control с operation=stop и reason=Аудит; принятие не подтверждает
+    покой; при исключении success=false, MOTION_MANAGER_UNAVAILABLE и признаки ложны
+  tolerance: Точное совпадение вызова, операции, причины и булевых признаков; допуск нулевой
+  defect: Сменить адрес вызова /motion/control при сохранении docstring
+  observation: Вызовы границы ROS и возвращаемые поля результата
+  cleanup: Заглушка транспорта восстанавливается; реальные процессы и привод не запускаются
+  id: S01
+- requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: safety
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_foxglove_joint_trajectory_topic_high_level
+  - tests/contracts/test_motion_ownership.py::test_servo_moves_timeout_stop_and_stale_packet
+  - tests/contracts/test_motion_ownership.py::test_unified_entry_locked_blocks_direct_controller_and_counter
+  - tests/contracts/test_robot_api.py::test_09_priority_locked_telemetry_reconnect_and_api_restart
+  source: cases.md S02; ревизия 7562bd4; контракт единого владельца в LOCKED
+  input: Перевести Motion Manager в LOCKED и по очереди отправить корректную цель REST, ROS action, RViz/MoveIt, Servo и высокоуровневый
+    топик
+  expectation: Каждый канал отклонён по блокировке; для одностороннего топика есть наблюдаемый отказ и нет команды; после
+    допустимого reset тот же вход работает
+  tolerance: Отсутствие роста счётчика команд привода и движения суставов; допуск по дрейфу не более 0,003 рад
+  defect: Убрать проверку блокировки на одном канале
+  observation: Вызовы /motion/control, статус менеджера, счётчик команд привода и /joint_states
+  cleanup: Остановить экземпляр, проверить отсутствие процессов и освободить домены/порты
+  id: S02
+- requirement: R-ISOLATION
+  kind: integration
+  level: pr
+  family: safety
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_modes_plan_only_execute_and_stale_plan
+  - tests/contracts/test_motion_ownership.py::test_states_and_sequence_external_action_races
+  source: cases.md S03; ревизия 7562bd4; контракт единственного владельца движения
+  input: Одновременно освободить барьер для двух допустимых plan+execute, Servo, action и sequence
+  expectation: В каждой паре один владелец, второй получает отказ занятости; нет наложения команд и позднего старта; после
+    завершения новый запрос принят
+  tolerance: Точный единственный владелец; отсутствие роста счётчика привода у отклонённого
+  defect: Разрешить второму владельцу продолжить выполнение
+  observation: Журнал целей action, вызовы привода и статусы задач
+  cleanup: Сбросить барьер, остановить стенд и проверить отсутствие осиротевших процессов
+  id: S03
+- requirement: R-INDEPENDENT
+  kind: behavioral
+  level: pr
+  family: safety
+  nodeids:
+  - tests/contracts/test_controlled_stop.py::test_continuity_mid_acceleration_stop
+  - tests/contracts/test_controlled_stop.py::test_ordinary_stop_rest_window_and_new_command
+  - tests/contracts/test_controlled_stop.py::test_unified_stop_sources_sequence_trigger_and_action_cancel
+  source: cases.md S04; ревизия 7562bd4; src/iiwa_config/config/moveit/controlled_stop.yaml
+  input: Четырёхсекундное движение; при ненулевой скорости отдельно stop, отмена action, задачи и блокировка; повторить при
+    ускорении
+  expectation: Перед подтверждением непрерывное окно не меньше 0,30 с, возраст обратной связи не больше 0,30 с, скорость не
+    больше 0,02 рад/с, отклонение от начала окна не больше 0,003 рад; торможение не больше 3 с, останов не больше 4,5 с
+  tolerance: 0,30 с; 0,02 рад/с; 0,003 рад; 3 с и 4,5 с из профиля
+  defect: Подтвердить останов сразу при принятии либо проверить только одну ось
+  observation: Трассы /motion и /joint_states с независимым монотонным таймером
+  cleanup: Завершить движение, остановить экземпляр и проверить отсутствие процессов
+  id: S04
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: pr
+  family: safety
+  nodeids:
+  - tests/contracts/test_controlled_stop.py::test_fault_stale_joint_timeout_profile_and_safety
+  - tests/system/test_emergency_feedback_loss.py::test_emergency_feedback_loss_during_stop_faults_without_hang
+  source: cases.md S05; ревизия 7562bd4; controlled_stop.yaml
+  input: Во время торможения прекратить доставку обратной связи менеджеру, сохраняя наблюдение; отдельно устаревшие метки
+    и разрыв оси
+  expectation: После превышения 0,30 с нет ложного подтверждения; к дедлайну останова диагностирован FAULT, дальнейшее движение
+    заблокировано; reset до свежего окна отвергнут
+  tolerance: Возраст обратной связи 299/300/301 мс; порог 0,30 с
+  defect: Повторять последний пакет как свежий
+  observation: /joint_states, /motion/state, /motion/stop_feedback и независимый таймер
+  cleanup: Восстановить подачу или остановить экземпляр; проверить отсутствие процессов
+  id: S05
+- requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: safety
+  nodeids:
+  - tests/contracts/test_controlled_stop.py::test_latch_escalation_locked_and_api_restart
+  - tests/contracts/test_controlled_stop.py::test_reset_stopping_rejected_locked_requires_fresh_rest_and_rest_latch
+  - tests/contracts/test_robot_api.py::test_09_priority_locked_telemetry_reconnect_and_api_restart
+  source: cases.md S06; ревизия 7562bd4; состояния Motion Manager STOPPING/LOCKED
+  input: Во время STOPPING запросить reset; затем в LOCKED перезапустить только API и повторить движение
+  expectation: Ранний сброс отвергнут, блокировка переживает перезапуск API, новый запрос не движет робота; после свежего
+    покоя и явного reset движение разрешено
+  tolerance: Нулевой рост счётчика привода в LOCKED и дрейф не более 0,003 рад
+  defect: Очищать блокировку при подключении клиента
+  observation: Ответы REST, /motion/state, /motion/control и счётчик команд привода
+  cleanup: Снять блокировку допустимым reset, остановить экземпляр и проверить процессы
+  id: S06
+- requirement: R-ISOLATION
+  kind: integration
+  level: pr
+  family: isolation
+  nodeids:
+  - tests/contracts/test_robot_api.py::test_12_tasks_cancel_running_motion_and_ros_loss
+  - tests/contracts/test_robot_api.py::test_13_simulation_reset_world_epoch
+  - tests/contracts/test_system_verification.py::test_completeness_fails_with_missing_algorithm_and_braking_case_name
+  source: cases.md S07; ревизия 7562bd4; изоляция сессий и фикстур
+  input: Уничтожить только собственный Motion Manager после начала задачи test_12; проверить cancel, чтение задачи и результата;
+    запустить test_13 в обоих порядках
+  expectation: На потерянном стенде три 503 с явной ошибкой; сброс мира на независимом стенде успешен, эпоха растёт; повтор
+    одиночно даёт тот же исход
+  tolerance: Точные коды 503 и рост эпохи; отсутствие оставшихся процессов
+  defect: Вернуть общую модульную фикстуру без восстановления
+  observation: Ответы API, коды ошибок, эпоха мира и список процессов
+  cleanup: Остановить оба экземпляра и проверить отсутствие процессов и занятых портов
+  id: S07
+- requirement: R-INDEPENDENT
+  kind: behavioral
+  level: pr
+  family: safety
+  nodeids:
+  - tests/contracts/test_controlled_stop.py::test_fault_stale_joint_timeout_profile_and_safety
+  - tests/contracts/test_controlled_stop.py::test_ruckig_braking_service_real_and_infeasible
+  source: cases.md S08; ревизия 7562bd4; controlled_stop.yaml и ручной расчёт Ruckig
+  input: Вызвать PlanBraking при q=0, v1=±0,2 рад/с, a=0; отдельно q1=4 рад
+  expectation: 'Первый отсчёт сохраняет q,v,a (1e-6); время растёт; пределы оси 1: 1,71 рад/с, 8,5521 рад/с², 85 рад/с³; в
+    конце скорость не больше 1e-4, ускорение не больше 1e-3; недопустимая позиция отвергнута'
+  tolerance: 1e-6 для начальных значений; 1e-4/1e-3 для конца; пределы из профиля
+  defect: Обнулить начальную скорость
+  observation: Ответ PlanBraking и независимые разности траектории по времени
+  cleanup: Сервис не двигает привод; стенд останавливается после проверки
+  id: S08
+- requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: planning
+  nodeids:
+  - tests/contracts/test_moveit_planning.py::test_explicit_selection_rejects_without_controller_goal
+  - tests/contracts/test_moveit_planning.py::test_planner_registry_and_installed_profiles
+  - tests/contracts/test_robot_api.py::test_03_catalog_planners_and_kinematics
+  source: cases.md P01; ревизия 7562bd4; ompl_planning.yaml и реестр плагинов MoveIt
+  input: Сопоставить каталог сервиса и топика с перечнем 31 алгоритма; отключить один плагин в отдельной пробе
+  expectation: По умолчанию все обязательные ID доступны; при потере плагина его ID не засчитываются, причина видна; дубликат
+    ID — ошибка до преобразования в словарь
+  tolerance: Точное множество ID; дубликат отвергается
+  defect: Удалить один алгоритм одновременно из YAML и ответа
+  observation: Ответ реестра, сообщения об ошибках и список установленных плагинов
+  cleanup: Восстановить временную копию профиля и остановить стенд
+  id: P01
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: pr
+  family: planning
+  nodeids:
+  - tests/contracts/test_moveit_planning.py::test_every_registered_algorithm_success_and_negative
+  - tests/contracts/test_moveit_planning.py::test_industrial_paths_circle_blending_and_cartesian
+  source: cases.md P02; ревизия 7562bd4; фиксированные A и B из cases.md
+  input: Для каждого из 31 ID выполнить plan-only из A в B и отдельно A с первой осью 3,5; для Pilz геометрические цели
+  expectation: 'Успех: не менее двух конечных точек, семь уникальных осей, рост времени, достижение цели и отсутствие движения
+    привода; неверный старт — отказ с русской причиной и пустым путём; available не засчитывается'
+  tolerance: Для суставных целей 0,01 рад; для LIN/CIRC конечная поза 0,002 м и 0,01 рад
+  defect: Вернуть успешный путь из двух копий A
+  observation: Ответ планирования, независимый FK/P02-геометрия и счётчик команд привода
+  cleanup: Остановить MoveIt/Gazebo стенд и проверить отсутствие процессов
+  id: P02
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: pr
+  family: planning
+  nodeids:
+  - tests/contracts/test_moveit_planning.py::test_industrial_paths_circle_blending_and_cartesian
+  - tests/contracts/test_moveit_planning.py::test_kinematics_fk_ik_jacobian_singularity_collisions
+  source: cases.md P03; ревизия 7562bd4; joint_limits.yaml и независимая проверка столкновений
+  input: На успешном пути проверить ограничения из паспорта и столкновения через отдельную сцену MoveIt; добавить коробку
+    0,10 м вокруг конечного TCP в свободной сцене
+  expectation: Свободный путь допустим; цель внутри препятствия отклонена, команд нет; промежуточные состояния проверяются
+    с шагом по каждой оси не более 0,01 рад
+  tolerance: Шаг не более 0,01 рад; отказ без команд привода
+  defect: Игнорировать препятствие в конечной точке
+  observation: Состояния траектории, ответ проверки коллизий и счётчик команд привода
+  cleanup: Удалить тестовое препятствие и остановить стенд
+  id: P03
+- requirement: R-INDEPENDENT
+  kind: behavioral
+  level: pr
+  family: planning
+  nodeids:
+  - tests/contracts/test_moveit_planning.py::test_kinematics_fk_ik_jacobian_singularity_collisions
+  - tests/contracts/test_robot_workspace.py::test_workspace_world_contract
+  - tests/contracts/test_scene_objects.py::test_scene_geometry_primitives_abc_and_pose_composition
+  source: cases.md P04; ревизия 7562bd4; независимая цепочка однородных матриц
+  input: Сравнить TCP для A, B и нуля с независимой цепочкой; оценить столбцы якобиана центральными разностями ±1e-5 рад;
+    IK сравнить по позе решения
+  expectation: Положение и угол не более 1e-5 м/рад; столбцы в одной системе координат отличаются не более 1e-4; IK допускает
+    разные конфигурации; угол кватернионов через модуль скалярного произведения
+  tolerance: 1e-5 м/рад для FK; 1e-4 для столбцов якобиана; 1e-5 рад для ориентации
+  defect: Переставить столбцы 2 и 3 якобиана
+  observation: FK/IK/Jacobian ответы и независимый расчёт по фикстуре
+  cleanup: Стенд не двигается; остановить сервисы после проверки
+  id: P04
+- requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: api
+  nodeids:
+  - tests/contracts/test_robot_api.py::test_01_contract_v1_old_routes_404_new_pose_and_openapi
+  - tests/contracts/test_robot_api.py::test_07_catalog_motion_and_benchmarks
+  - tests/contracts/test_robot_api.py::test_08_equipment_mode_rejects_simulation_operations
+  source: cases.md A01; ревизия 7562bd4; REST /api/v1 и модели запросов
+  input: Из корректного REST-запроса поочерёдно убрать pipeline, planner, frame_id; отдельно 6/8 осей, неизвестный ID и недопустимый
+    тип
+  expectation: Ошибка 4xx с русской причиной по конкретному контракту маршрута, нет задачи и команд; валидный долгий запрос
+    даёт 202, task_id и доступный итог; старый маршрут без /api/v1 — 404
+  tolerance: Точные HTTP-коды и коды ошибок; отсутствие побочных эффектов
+  defect: Добавить скрытый планировщик по умолчанию
+  observation: HTTP-ответы, OpenAPI и счётчик команд привода
+  cleanup: Остановить API/стенд и проверить порты
+  id: A01
+- requirement: R-EFFECT
+  kind: integration
+  level: pr
+  family: api
+  nodeids:
+  - tests/contracts/test_api_docs.py::test_motion_openapi_examples_fields_and_descriptions
+  - tests/contracts/test_api_docs.py::test_readme_contains_actionable_api_moveit_and_foxglove_examples
+  - tests/contracts/test_robot_api.py::test_01_contract_v1_old_routes_404_new_pose_and_openapi
+  - tests/contracts/test_robot_api.py::test_02_catalog_system_and_robot
+  - tests/contracts/test_robot_api.py::test_03_catalog_planners_and_kinematics
+  - tests/contracts/test_robot_api.py::test_04_catalog_tools_and_positions
+  - tests/contracts/test_robot_api.py::test_05_catalog_trajectories
+  - tests/contracts/test_robot_api.py::test_05b_catalog_cameras_rest
+  - tests/contracts/test_robot_api.py::test_06_catalog_scene_and_simulation
+  - tests/contracts/test_robot_api.py::test_07_catalog_motion_and_benchmarks
+  - tests/contracts/test_robot_api.py::test_07b_catalog_servo_rest
+  - tests/contracts/test_robot_api.py::test_08_equipment_mode_rejects_simulation_operations
+  - tests/contracts/test_robot_api.py::test_09_priority_locked_telemetry_reconnect_and_api_restart
+  - tests/contracts/test_robot_api.py::test_10_streams_ws_cameras_and_servo
+  - tests/contracts/test_robot_api.py::test_12_tasks_cancel_running_motion_and_ros_loss
+  - tests/contracts/test_robot_api.py::test_13_simulation_reset_world_epoch
+  - tests/contracts/test_scene_objects.py::test_scene_rest_models_openapi_group_and_mcp_tools
+  source: cases.md A02; ревизия 7562bd4; REST, WebSocket и MCP
+  input: Для каждой операции вести таблицу имён, схем, статусов; отправить валидный пример, неверное поле и запрос при потере
+    ROS для зависимых операций
+  expectation: Проверены фактический ответ, единицы, обязательные поля и отсутствие побочных эффектов отказа; после разрыва
+    WS переподключение даёт свежие данные без двойной подписки
+  tolerance: Точные схемы и статусы; единицы SI; отсутствие побочных эффектов
+  defect: Поменять единицы или оставить старое сообщение
+  observation: REST/WS/MCP ответы, OpenAPI и журналы моста ROS
+  cleanup: Отключить клиентов и остановить стенд; проверить порты и процессы
+  id: A02
+- requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: settings
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-both-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-both-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-gui-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-gui-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-headless-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-headless-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-rviz-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-rviz-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-both-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-both-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-gui-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-gui-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-headless-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-headless-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-rviz-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-rviz-local]
+  - tests/contracts/test_native_viewers.py::test_legacy_and_explicit_choice
+  - tests/contracts/test_runtime_settings.py::test_effective_values_match_between_cli_and_launch_resolver
+  - tests/contracts/test_runtime_settings.py::test_minimal_profile_skips_disabled_cameras_and_foxglove_files
+  - tests/contracts/test_runtime_settings.py::test_priority_cli_over_root_and_nested_profile
+  - tests/contracts/test_runtime_settings.py::test_validation_rejects_missing_package_duplicate_and_bad_uri_before_processes
+  source: cases.md C01; ревизия 7562bd4; setting_loader.build_settings
+  input: Три уровня настроек с разными значениями одного ключа; убрать по очереди CLI и верхний ключ; повторить команду с
+    ошибкой
+  expectation: Приоритет CLI → корневой YAML → вложенный профиль; SHA файлов неизменны; ошибка CLI даёт ненулевой код; поставляемый
+    headless проверяется отдельно
+  tolerance: Точное значение эффективного ключа и неизменность файлов
+  defect: Инвертировать приоритет
+  observation: Эффективные значения, коды возврата и SHA файлов
+  cleanup: Удалить временные файлы настроек; остановить процесс, если запускался
+  id: C01
+- requirement: R-EFFECT
+  kind: integration
+  level: pr
+  family: viewers
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-both-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-both-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-gui-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-gui-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-headless-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-headless-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-rviz-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[False-rviz-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-both-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-both-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-gui-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-gui-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-headless-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-headless-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-rviz-docker]
+  - tests/contracts/test_cobot_cli.py::test_modes_four_viewers_for_two_backends_via_adapter[True-rviz-local]
+  - tests/contracts/test_cobot_cli.py::test_modes_missing_display_rejected_before_start
+  - tests/contracts/test_native_viewers.py::test_api_contracts_preserved_without_scene
+  - tests/contracts/test_native_viewers.py::test_independent_lifetime
+  - tests/contracts/test_native_viewers.py::test_legacy_and_explicit_choice
+  - tests/contracts/test_native_viewers.py::test_native_only
+  - tests/contracts/test_native_viewers.py::test_rejected[flags0]
+  - tests/contracts/test_native_viewers.py::test_rejected[flags1]
+  - tests/contracts/test_native_viewers.py::test_rejected[flags2]
+  - tests/contracts/test_native_viewers.py::test_rviz_node_receives_moveit_kinematics_and_joint_limits
+  - tests/contracts/test_native_viewers.py::test_window_owner_status_and_cleanup
+  source: cases.md V01; ревизия 7562bd4; независимые окна Gazebo и RViz
+  input: Под Xvfb запустить отдельные окна RViz и Gazebo, дождаться готовности, закрыть каждое, запросить состояние через
+    API и дождаться продвижения часов
+  expectation: Сервер отвечает, время растёт, окно запускается повторно; комментарий со словом Shutdown исход не меняет
+  tolerance: Точное открытие/закрытие окна; рост /clock; отсутствие Shutdown в RViz-узле
+  defect: Привязать завершение сервера к выходу RViz
+  observation: Процессы окон, состояние API и /clock
+  cleanup: Закрыть окна и остановить экземпляр; проверить отсутствие процессов
+  id: V01
+- requirement: R-EFFECT
+  kind: integration
+  level: pr
+  family: cameras
+  nodeids:
+  - tests/contracts/test_camera_demand.py::test_cloud_demand
+  - tests/contracts/test_camera_demand.py::test_effective_yaml_preserves_points_enabled
+  - tests/contracts/test_camera_demand.py::test_gz_subscription_follows_ros_demand
+  - tests/contracts/test_camera_demand.py::test_release_on_failure[cancel]
+  - tests/contracts/test_camera_demand.py::test_release_on_failure[disconnect]
+  - tests/contracts/test_camera_demand.py::test_release_on_failure[timeout]
+  - tests/contracts/test_camera_demand.py::test_release_on_last_callback
+  - tests/contracts/test_rgbd_cameras.py::test_economy_resources_and_independent_switches_headless
+  - tests/contracts/test_rgbd_cameras.py::test_installed_profiles_and_settings_validation
+  - tests/contracts/test_rgbd_cameras.py::test_metric_target_projection_and_nan_headless
+  - tests/contracts/test_rgbd_cameras.py::test_repeated_camera_launch_stops_without_orphans
+  - tests/contracts/test_rgbd_cameras.py::test_two_views_real_gazebo_headless
+  - tests/contracts/test_robot_api.py::test_10_streams_ws_cameras_and_servo
+  source: cases.md V02; ревизия 7562bd4; обработка данных камер по спросу
+  input: Для обеих камер пройти 0→1→2→1→0 клиентов RGB, глубины и облака, затем обрыв подписчика
+  expectation: Поток начинается по спросу, второй клиент не удваивает источник, последний освобождает его; PNG 640×480 и depth
+    float32le 1 228 800 байт декодируются, есть конечная положительная глубина; при активной симуляции метки растут
+  tolerance: Размер кадра 1 228 800 байт; положительная конечная глубина; рост меток времени
+  defect: Подставить прошлый кадр
+  observation: Изображения, depth, CameraInfo, PointCloud2 и число подписок Gazebo/ROS
+  cleanup: Отключить потребителей, остановить экземпляр и проверить процессы
+  id: V02
+- requirement: R-EFFECT
+  kind: integration
+  level: full
+  family: simulation
+  nodeids:
+  - tests/contracts/test_gazebo_runtime.py::test_time_isolation_pause_stops_clock_but_not_monotonic_diagnostics
+  - tests/contracts/test_simulation_scene.py::test_consistency_bridge_loss_and_world_reset
+  - tests/contracts/test_simulation_scene.py::test_repeated_world_reset_restores_controllers_and_scene
+  - tests/contracts/test_simulation_scene.py::test_time_control_pause_step_resume_and_speed
+  - tests/contracts/test_simulation_scene.py::test_repeated_world_reset_restores_controllers_and_scene
+  source: cases.md G01; ревизия 7562bd4; часы и сброс мира Gazebo
+  input: Пауза, один шаг, продолжение, разрыв моста, два сброса мира
+  expectation: При паузе физика стоит, монотонная диагностика работает; шаг равен настроенному шагу физики; после потери моста
+    видна несогласованность; после каждого сброса новая эпоха, активные контроллеры и один экземпляр каждого объекта
+  tolerance: Шаг физики с точностью отображения часов; одна эпоха на сброс
+  defect: Оставить прежнюю эпоху
+  observation: /clock, /simulation/status, /joint_states, эпоха сцены и список процессов
+  cleanup: Остановить стенд и проверить отсутствие процессов/занятых портов
+  id: G01
+- requirement: R-EFFECT
+  kind: integration
+  level: full
+  family: scene
+  nodeids:
+  - tests/contracts/test_scene_objects.py::test_benchmark_run_versions_preserved_for_each_run_and_export
+  - tests/contracts/test_scene_objects.py::test_disabled_collision_markers_include_cleanup_and_only_disabled_objects
+  - tests/contracts/test_scene_objects.py::test_epoch_store_migration_crash_corruption_and_limit
+  - tests/contracts/test_scene_objects.py::test_geometry_precision_thresholds_and_attached_revision_rule
+  - tests/contracts/test_scene_objects.py::test_patch_frame_stamp_requires_pose_and_validation_messages_are_russian
+  - tests/contracts/test_scene_objects.py::test_scene_geometry_primitives_abc_and_pose_composition
+  - tests/contracts/test_scene_objects.py::test_scene_rest_models_openapi_group_and_mcp_tools
+  - tests/contracts/test_scene_objects.py::test_scene_settings_loader_primitives_duplicates_and_immutability
+  - tests/contracts/test_simulation_scene.py::test_attach_and_detach_single_presence
+  - tests/contracts/test_simulation_scene.py::test_dynamic_free_body_tracks_gazebo_and_keeps_revision_in_rest
+  - tests/contracts/test_simulation_scene.py::test_scene_obstacles_gazebo_moveit_and_collision
+  - tests/contracts/test_simulation_scene.py::test_static_table_in_planning_scene_once_without_robot_duplicates
+  - tests/contracts/test_robot_api.py::test_06_catalog_scene_and_simulation
+  source: cases.md G02; ревизия 7562bd4; сцена Gazebo/MoveIt/TF
+  input: Создать коробку, повторить ID, переместить, прикрепить к инструменту, переместить робота, отсоединить и удалить
+  expectation: Сопоставить Gazebo, TF и MoveIt по ID, размерам и позе; дубликат отвергнут; при переносе относительное преобразование
+    неизменно и нет лишней ревизии; после удаления нет остатка
+  tolerance: 0,002 м и 0,01 рад после стабилизации
+  defect: Оставить копию объекта в мире
+  observation: Снимки сцены, Gazebo model, MoveIt planning scene, TF и REST
+  cleanup: Удалить тестовые объекты и остановить стенд
+  id: G02
+- requirement: R-EFFECT
+  kind: integration
+  level: full
+  family: trajectory
+  nodeids:
+  - tests/contracts/test_trajectory_store.py::test_input_validation_csv_and_json_no_drive_commands
+  - tests/contracts/test_trajectory_store.py::test_named_poses_protection_fresh_and_stale_capture
+  - tests/contracts/test_trajectory_store.py::test_versions_export_reload_and_execution_through_motion_manager
+  - tests/contracts/test_robot_api.py::test_05_catalog_trajectories
+  - tests/contracts/test_moveit_planning.py::test_native_trajectory_services_return_snapshot_versions
+  source: cases.md T01; ревизия 7562bd4; хранилище и экспорт траекторий
+  input: Сохранить версии пути, экспортировать CSV/JSON, перечитать после рестарта; отдельно убывающее время, NaN, пропущенная
+    ось и устаревший снимок
+  expectation: Все семь значений и время восстановлены в верных единицах; версии не смешаны; порча отвергнута без изменения
+    предыдущего файла; исполнение устаревшей версии блокируется
+  tolerance: Точность формата экспорта; отсутствие изменения предыдущего файла
+  defect: Перезаписать старую версию
+  observation: Файлы траекторий, REST/ROS ответы и счётчик команд привода
+  cleanup: Удалить временные файлы и остановить стенд
+  id: T01
+- requirement: R-RUNNER
+  kind: integration
+  level: full
+  family: delivery
+  nodeids:
+  - tests/contracts/test_webots_free_runtime.py::test_active_contour_has_no_webots_dependencies_or_assets
+  - tests/contracts/test_webots_free_runtime.py::test_clean_docker_workspace_and_empty_start_without_webots[empty]
+  - tests/contracts/test_webots_free_runtime.py::test_clean_docker_workspace_and_empty_start_without_webots[workspace]
+  - tests/contracts/test_webots_free_runtime.py::test_clean_prefix_installed_assets_resolve_without_source_tree
+  - tests/contracts/test_webots_free_runtime.py::test_clean_ubuntu_workspace_and_empty_start_without_webots[empty]
+  - tests/contracts/test_webots_free_runtime.py::test_clean_ubuntu_workspace_and_empty_start_without_webots[workspace]
+  - tests/contracts/test_webots_free_runtime.py::test_protected_trees_match_reference_and_all_resource_links_resolve
+  - tests/contracts/test_robot_workspace.py::test_clean_install_share_resources_and_package_uris
+  - tests/contracts/test_robot_workspace.py::test_fixture_contract_matches_reference
+  - tests/contracts/test_robot_workspace.py::test_fixture_top_d455_saved
+  - tests/contracts/test_robot_workspace.py::test_minimal_scene_empty_and_materials_offline
+  - tests/contracts/test_robot_workspace.py::test_workspace_world_contract
+  - tests/contracts/test_container_runtime.py::test_gpu_protocol_and_cpu_fallback
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[both-docker]
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[both-local]
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[gui-docker]
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[gui-local]
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[headless-docker]
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[headless-local]
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[rviz-docker]
+  - tests/contracts/test_container_runtime.py::test_profile_15_eight_real_runs[rviz-local]
+  - tests/contracts/test_container_runtime.py::test_rendering_headless_without_display_and_gpu
+  - tests/contracts/test_container_runtime.py::test_variants_base_and_sim_images_composition
+  - tests/contracts/test_container_runtime.py::test_versions_stale_tag_rejected_and_config_change_without_rebuild
+  - tests/contracts/test_package_boundaries.py::test_iiwa_utils_library_modules_do_not_import_executable_nodes
+  - tests/contracts/test_package_boundaries.py::test_invalid_settings_have_russian_reason_and_stable_code
+  - tests/contracts/test_package_boundaries.py::test_new_code_comments_docstrings_and_interface_descriptions_are_russian
+  - tests/contracts/test_package_boundaries.py::test_packages_install_to_clean_prefix_without_source_tree
+  - tests/contracts/test_package_boundaries.py::test_resource_owner_map_and_manifest_boundaries
+  - tests/contracts/test_package_boundaries.py::test_simulation_profile_has_no_fri_and_physical_profile_has_no_webots
+  - tests/contracts/test_simulation_scene.py::test_clean_install_prefix_contains_simulation_package
+  - tests/contracts/test_robot_api.py::test_08_equipment_mode_rejects_simulation_operations
+  source: cases.md D01; ревизия 7562bd4; чистая установка локально и в Docker
+  input: Чистая установка вне исходников; запустить штатные варианты локально и в Docker, два цикла запуска и останова; в
+    режиме оборудования проверить отказы через изолированный адаптер без FRI
+  expectation: Ресурсы разрешаются из install, нет старого симулятора, FRI в симуляции, утечек процессов и занятых портов;
+    операции симуляции недоступны в аппаратном режиме
+  tolerance: Точное отсутствие старых ресурсов/процессов; все пути из install
+  defect: Подставить абсолютный путь к исходнику
+  observation: Логи сборки/запуска, список процессов, порты и ответы API
+  cleanup: Остановить контейнеры/процессы и удалить временные каталоги
+  id: D01
+- requirement: R-LEVELS
+  kind: integration
+  level: full
+  family: delivery
+  nodeids:
+  - tests/contracts/test_release_pipeline.py::test_build_builds_both_images_without_publication
+  - tests/contracts/test_release_pipeline.py::test_ci01_common_aggregator_works_for_both_platforms
+  - tests/contracts/test_release_pipeline.py::test_ci01_nonzero_code_propagates_through_check_and_cobot_test
+  - tests/contracts/test_release_pipeline.py::test_ci01_old_quality_misses_api_suite_removal_and_new_check_rejects_it
+  - tests/contracts/test_release_pipeline.py::test_ci01_plan_results_aggregation_and_publication_gate
+  - tests/contracts/test_release_pipeline.py::test_colcon_script_disables_nounset_around_ros_setup_source
+  - tests/contracts/test_release_pipeline.py::test_colcon_script_enables_pip_break_system_packages_for_rosdep
+  - tests/contracts/test_release_pipeline.py::test_events_fork_mandatory_failure_and_stale_sha_block_publication
+  - tests/contracts/test_release_pipeline.py::test_intentional_failure_script_confirms_failure_with_pytest
+  - tests/contracts/test_release_pipeline.py::test_labels_distinguish_stable_dev_and_release_tags
+  - tests/contracts/test_release_pipeline.py::test_manifests_declare_moveit_stomp_planner
+  - tests/contracts/test_release_pipeline.py::test_partial_failure_marks_incomplete_and_resume_reuses_digest
+  - tests/contracts/test_release_pipeline.py::test_publish_normalizes_uppercase_registry_paths
+  - tests/contracts/test_release_pipeline.py::test_publish_skips_without_dockerhub_secrets_and_guards_registry_steps
+  - tests/contracts/test_release_pipeline.py::test_registry_repositories_are_normalized_to_lowercase
+  - tests/contracts/test_release_pipeline.py::test_setup_ros_adds_repository_before_installing_ros_packages
+  - tests/contracts/test_release_pipeline.py::test_setup_ros_creates_release_mixin_idempotently
+  - tests/contracts/test_release_pipeline.py::test_setup_ros_installs_check_python_dependencies_globally
+  - tests/contracts/test_release_pipeline.py::test_setup_ros_installs_project_dependencies_via_rosdep
+  - tests/contracts/test_release_pipeline.py::test_setup_ros_preinstalls_root_pip_packages_for_rosdep
+  - tests/contracts/test_release_pipeline.py::test_verified_release_publishes_same_digest_to_both_registries
+  - tests/contracts/test_release_pipeline.py::test_workflow_checks_restore_executable_bits_after_download
+  - tests/contracts/test_release_pipeline.py::test_workflow_checks_use_system_python_without_setup_python
+  - tests/contracts/test_release_pipeline.py::test_workflow_syntax_events_secrets_and_shared_scripts
+  - tests/contracts/test_release_pipeline.py::test_workflows_pin_ubuntu_24_04_and_install_pytest_for_intentional_failure
+  source: cases.md D02; ревизия 7562bd4; scripts/ci/pipeline.py и локальные OCI-реестры
+  input: Полный test_release_pipeline.py с локальным реестром; события fork, отсутствующие секреты, старый SHA, отказ второго
+    реестра, возобновление
+  expectation: Запрещённые события не пишут в реестр; частичная публикация отмечена; повтор использует исходный digest; настоящие
+    push не выполняются
+  tolerance: Точные digest и запреты публикации; без внешней записи
+  defect: Подменить digest при повторе
+  observation: Статусы pipeline, локальные OCI-реестры и workflow-контракты
+  cleanup: Остановить локальные реестры и удалить временные файлы
+  id: D02
+- requirement: R-RESULTS
+  kind: integration
+  level: full
+  family: verification
+  nodeids:
+  - tests/contracts/test_system_verification.py::test_completeness_fails_with_missing_algorithm_and_braking_case_name
+  - tests/contracts/test_system_verification.py::test_completeness_of_algorithm_matrix_is_strict_when_dropped_during_run
+  - tests/contracts/test_system_verification.py::test_emergency_scenario_confirms_fault_no_new_goals_and_no_hang
+  - tests/contracts/test_system_verification.py::test_integration_profile_twice_from_clean_env_without_orphans_and_separate_artifacts
+  - tests/contracts/test_system_verification.py::test_profiles_run_separately_and_intentional_failure_returns_nonzero
+  - tests/contracts/test_planning_benchmarks.py::test_comparability_75_percent_missing_metrics_and_zero_drive_commands
+  - tests/contracts/test_planning_benchmarks.py::test_metrics_export_known_trajectory_and_summary_reproducibility
+  source: cases.md D03; ревизия 7562bd4; cobot/commands/verification.py и tests/system
+  input: Запустить tests/system на свежей сборке; из отчёта отдельно убрать алгоритм и сценарий торможения, подменить planned
+    одним available
+  expectation: Итоговый аудит возвращает ненулевой код с точным ID; успех планирования требует ссылки на результат P02 того
+    же SHA и запуска либо собственного исполнения; проверяется путь к артефакту и содержимое
+  tolerance: Точный ненулевой код и имя отсутствующего ID
+  defect: Засчитать доступность как выполнение
+  observation: JUnit/report.json/algorithm_matrix.json и коды возврата CLI
+  cleanup: Остановить системный стенд и проверить отсутствие процессов
+  id: D03
+- requirement: R-SENSITIVITY
+  kind: behavioral
+  level: nightly
+  family: nightly
+  nodeids:
+  - tests/contracts/test_moveit_planning.py::test_every_registered_algorithm_success_and_negative
+  - tests/contracts/test_planning_benchmarks.py::test_metrics_export_known_trajectory_and_summary_reproducibility
+  source: cases.md N01; ревизия 7562bd4; ночной режим перестановок и повторов
+  input: Прямой, обратный и перемешанный порядок с seed 1214 и 20261223; каждый изменённый случай отдельно
+  expectation: Сравнить ID, исходы и инварианты; точные стохастические пути могут различаться; порядок и seed генератора входов
+    записаны отдельно от seed планировщика
+  tolerance: Совпадение ID и исходов; инварианты без изменения допусков
+  defect: Смешать seed генератора входов и планировщика либо потерять случай перестановки
+  observation: JSON плана/стадий, JUnit и сохранённые seed/порядок
+  cleanup: Каждый запуск получает отдельный временный каталог; стенд останавливается после прогона
+  id: N01
+- requirement: R-SENSITIVITY
+  kind: behavioral
+  level: nightly
+  family: nightly
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_states_and_sequence_external_action_races
+  - tests/contracts/test_moveit_planning.py::test_kinematics_fk_ik_jacobian_singularity_collisions
+  - tests/contracts/test_scene_objects.py::test_geometry_precision_thresholds_and_attached_revision_rule
+  source: cases.md N02; ревизия 7562bd4; повторения гонок и свойства геометрии
+  input: 10 циклов гонок S03, отмены S04 и сброса G01; 100 детерминированных входов q/−q, обратного пути, масштабирования
+    времени вдвое
+  expectation: q и −q дают одинаковый угол, обратный путь сохраняет длину, масштабирование времени вдвое сохраняет длину и
+    вдвое уменьшает скорость; первый контрпример сохраняется; любой сбой делает прогон неуспешным
+  tolerance: Угол и длина с точностью утверждённых допусков; отсутствие сбоев на 100 входах
+  defect: Изменить знак или масштаб времени в одном свойстве
+  observation: JSON повторений, первые контрпримеры и JUnit
+  cleanup: Остановить стенды и удалить временные каталоги после каждого цикла
+  id: N02
+- requirement: R-SENSITIVITY
+  kind: integration
+  level: nightly
+  family: mutations
+  nodeids:
+  - tests/contracts/test_controlled_stop.py::test_profile_and_single_stop_path_contract
+  - tests/contracts/test_release_pipeline.py::test_workflow_syntax_events_secrets_and_shared_scripts
+  source: cases.md N03; ревизия 7562bd4; контрольные дефекты и безопасный рефакторинг
+  input: Все контрольные дефекты таблиц по одному на чистой копии с пересборкой затронутого пакета; безопасный рефакторинг
+    комментария, имени и порядка ключей YAML
+  expectation: Каждый дефект даёт последовательность исходный успех → ожидаемый отказ → успех после восстановления; безопасный
+    рефакторинг сохраняет результат
+  tolerance: Ожидаемый отказ именно назначенной проверки; инфраструктурный сбой не засчитывается
+  defect: Изменить комментарий, локальное имя или порядок ключей YAML
+  observation: Лог мутации, изменённая строка, отпечаток install, ID теста и причина
+  cleanup: Восстановить копию продукта и пересобрать затронутый пакет после каждой мутации
+  id: N03
+- requirement: R-RESULTS
+  kind: integration
+  level: pr
+  family: ci-control
+  nodeids:
+  - tests/contracts/test_release_pipeline.py::test_publish_skips_without_dockerhub_secrets_and_guards_registry_steps
+  - tests/contracts/test_release_pipeline.py::test_workflow_syntax_events_secrets_and_shared_scripts
+  source: cases.md CI01; ревизия 7562bd4; scripts/ci/verification.py
+  input: По одному удалить api из матрицы, release-pipeline из full, заменить ID, добавить несопоставленный тест, выдать пустой
+    JUnit, потерять часть, подменить SHA/попытку, внести skip/xfail/ошибку teardown/отмену
+  expectation: На каждой пробе ненулевой итог с причиной, публикация недоступна; положительный контроль — полный план, точная
+    сверка и разрешение только имитации публикации на допустимом событии
+  tolerance: Точный ненулевой код/причина; публикация запрещена при любой недостаче
+  defect: Удалить api из обеих матриц либо release-pipeline из full
+  observation: JSON плана/частей, JUnit, итоговый отчёт и gate
+  cleanup: Синтетические файлы создаются во временном каталоге и удаляются после теста
+  id: CI01
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: full
+  family: experiments
+  nodeids: []
+  status: dependency_open
+  dependency: extend-planner-benchmark-data
+  source: cases.md E01; ревизия 7562bd4; функциональность экспериментов в этой ревизии отсутствует
+  input: Фикстура E01 из cases.md после подключения extend-planner-benchmark-data
+  expectation: Ожидание E01 из cases.md проверяется отдельным модулем экспериментов после интеграции зависимости
+  tolerance: Допуски из cases.md; до интеграции зависимость открыта и не засчитывается пройденной
+  defect: Контрольный дефект из cases.md после появления функциональности
+  observation: JUnit/JSON модуля экспериментов после интеграции зависимости
+  cleanup: Отдельный временный каталог пакета; очистка после проверки
+  id: E01
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: full
+  family: experiments
+  nodeids: []
+  status: dependency_open
+  dependency: extend-planner-benchmark-data
+  source: cases.md E02; ревизия 7562bd4; функциональность экспериментов в этой ревизии отсутствует
+  input: Фикстура E02 из cases.md после подключения extend-planner-benchmark-data
+  expectation: Ожидание E02 из cases.md проверяется отдельным модулем экспериментов после интеграции зависимости
+  tolerance: Допуски из cases.md; до интеграции зависимость открыта и не засчитывается пройденной
+  defect: Контрольный дефект из cases.md после появления функциональности
+  observation: JUnit/JSON модуля экспериментов после интеграции зависимости
+  cleanup: Отдельный временный каталог пакета; очистка после проверки
+  id: E02
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: full
+  family: experiments
+  nodeids: []
+  status: dependency_open
+  dependency: extend-planner-benchmark-data
+  source: cases.md E03; ревизия 7562bd4; функциональность экспериментов в этой ревизии отсутствует
+  input: Фикстура E03 из cases.md после подключения extend-planner-benchmark-data
+  expectation: Ожидание E03 из cases.md проверяется отдельным модулем экспериментов после интеграции зависимости
+  tolerance: Допуски из cases.md; до интеграции зависимость открыта и не засчитывается пройденной
+  defect: Контрольный дефект из cases.md после появления функциональности
+  observation: JUnit/JSON модуля экспериментов после интеграции зависимости
+  cleanup: Отдельный временный каталог пакета; очистка после проверки
+  id: E03
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: full
+  family: experiments
+  nodeids: []
+  status: dependency_open
+  dependency: extend-planner-benchmark-data
+  source: cases.md E04; ревизия 7562bd4; функциональность экспериментов в этой ревизии отсутствует
+  input: Фикстура E04 из cases.md после подключения extend-planner-benchmark-data
+  expectation: Ожидание E04 из cases.md проверяется отдельным модулем экспериментов после интеграции зависимости
+  tolerance: Допуски из cases.md; до интеграции зависимость открыта и не засчитывается пройденной
+  defect: Контрольный дефект из cases.md после появления функциональности
+  observation: JUnit/JSON модуля экспериментов после интеграции зависимости
+  cleanup: Отдельный временный каталог пакета; очистка после проверки
+  id: E04
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: full
+  family: experiments
+  nodeids: []
+  status: dependency_open
+  dependency: extend-planner-benchmark-data
+  source: cases.md E05; ревизия 7562bd4; функциональность экспериментов в этой ревизии отсутствует
+  input: Фикстура E05 из cases.md после подключения extend-planner-benchmark-data
+  expectation: Ожидание E05 из cases.md проверяется отдельным модулем экспериментов после интеграции зависимости
+  tolerance: Допуски из cases.md; до интеграции зависимость открыта и не засчитывается пройденной
+  defect: Контрольный дефект из cases.md после появления функциональности
+  observation: JUnit/JSON модуля экспериментов после интеграции зависимости
+  cleanup: Отдельный временный каталог пакета; очистка после проверки
+  id: E05
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: full
+  family: experiments
+  nodeids: []
+  status: dependency_open
+  dependency: extend-planner-benchmark-data
+  source: cases.md E06; ревизия 7562bd4; функциональность экспериментов в этой ревизии отсутствует
+  input: Фикстура E06 из cases.md после подключения extend-planner-benchmark-data
+  expectation: Ожидание E06 из cases.md проверяется отдельным модулем экспериментов после интеграции зависимости
+  tolerance: Допуски из cases.md; до интеграции зависимость открыта и не засчитывается пройденной
+  defect: Контрольный дефект из cases.md после появления функциональности
+  observation: JUnit/JSON модуля экспериментов после интеграции зависимости
+  cleanup: Отдельный временный каталог пакета; очистка после проверки
+  id: E06
+- requirement: R-INDEPENDENT
+  kind: integration
+  level: full
+  family: experiments
+  nodeids: []
+  status: dependency_open
+  dependency: extend-planner-benchmark-data
+  source: cases.md E07; ревизия 7562bd4; функциональность экспериментов в этой ревизии отсутствует
+  input: Фикстура E07 из cases.md после подключения extend-planner-benchmark-data
+  expectation: Ожидание E07 из cases.md проверяется отдельным модулем экспериментов после интеграции зависимости
+  tolerance: Допуски из cases.md; до интеграции зависимость открыта и не засчитывается пройденной
+  defect: Контрольный дефект из cases.md после появления функциональности
+  observation: JUnit/JSON модуля экспериментов после интеграции зависимости
+  cleanup: Отдельный временный каталог пакета; очистка после проверки
+  id: E07
+- id: REG-0887e02e
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_geometry.py::test_accuracy_metrics_tolerance_and_absence_without_reference
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_geometry.py::test_accuracy_metrics_tolerance_and_absence_without_reference
+  input: Pytest-вызов tests/contracts/test_experiment_geometry.py::test_accuracy_metrics_tolerance_and_absence_without_reference
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_accuracy_metrics_tolerance_and_absence_without_reference из tests/contracts/test_experiment_geometry.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_geometry.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-1097700d
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_no_questions_closed_stdin_docker_headless_no_cameras
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_no_questions_closed_stdin_docker_headless_no_cameras
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_no_questions_closed_stdin_docker_headless_no_cameras с параметрами
+    и фикстурами теста
+  expectation: Закрытый stdin, docker --simulate --headless --no-cameras — без вопросов.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-16a40e2a
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_metrics.py::test_joint_metrics_analytic_trajectory_all_seven_axes
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_metrics.py::test_joint_metrics_analytic_trajectory_all_seven_axes
+  input: Pytest-вызов tests/contracts/test_experiment_metrics.py::test_joint_metrics_analytic_trajectory_all_seven_axes с
+    параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_joint_metrics_analytic_trajectory_all_seven_axes из tests/contracts/test_experiment_metrics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_metrics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-18d3532f
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_api.py::test_api_legacy_run_task_poll_result_read_export_and_defaults
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_api.py::test_api_legacy_run_task_poll_result_read_export_and_defaults
+  input: Pytest-вызов tests/contracts/test_experiment_api.py::test_api_legacy_run_task_poll_result_read_export_and_defaults
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_api_legacy_run_task_poll_result_read_export_and_defaults из tests/contracts/test_experiment_api.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_api.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-18ffbefb
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_help_works_without_activated_workspace
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_help_works_without_activated_workspace
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_help_works_without_activated_workspace с параметрами и фикстурами
+    теста
+  expectation: Справка cobot работает без source install/setup.bash и PYTHONPATH workspace.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-2185546c
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl]
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl]
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl] с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_contracts_reject_non_explicit_planner_pairs из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-25427f6a
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scheduler.py::test_scheduler_twelve_slots_alternation_warmup_and_outcome_counters
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scheduler.py::test_scheduler_twelve_slots_alternation_warmup_and_outcome_counters
+  input: Pytest-вызов tests/contracts/test_experiment_scheduler.py::test_scheduler_twelve_slots_alternation_warmup_and_outcome_counters
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_scheduler_twelve_slots_alternation_warmup_and_outcome_counters из tests/contracts/test_experiment_scheduler.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scheduler.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-25bfd96a
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_gazebo_runtime.py::test_repeated_start_and_stop_leaves_no_orphan_processes
+  source: Ревизия 7562bd4; tests/contracts/test_gazebo_runtime.py::test_repeated_start_and_stop_leaves_no_orphan_processes
+  input: Pytest-вызов tests/contracts/test_gazebo_runtime.py::test_repeated_start_and_stop_leaves_no_orphan_processes с параметрами
+    и фикстурами теста
+  expectation: Повторный старт/остановка в изолированных окружениях без сиротских процессов.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_gazebo_runtime.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-26133a9c
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_sources.py::test_capture_sessions_no_old_messages_segments_publishers_and_close
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_sources.py::test_capture_sessions_no_old_messages_segments_publishers_and_close
+  input: Pytest-вызов tests/contracts/test_experiment_sources.py::test_capture_sessions_no_old_messages_segments_publishers_and_close
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_capture_sessions_no_old_messages_segments_publishers_and_close из tests/contracts/test_experiment_sources.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_sources.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-28360e06
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_export.py::test_experiment_chunk_upload_download_offsets_checksum_and_interruption
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_export.py::test_experiment_chunk_upload_download_offsets_checksum_and_interruption
+  input: Pytest-вызов tests/contracts/test_experiment_export.py::test_experiment_chunk_upload_download_offsets_checksum_and_interruption
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_experiment_chunk_upload_download_offsets_checksum_and_interruption из tests/contracts/test_experiment_export.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_export.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-2a5b0cfc
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_gazebo_runtime.py::test_readiness_timeout_fails_with_russian_reason_and_no_fri
+  source: Ревизия 7562bd4; tests/contracts/test_gazebo_runtime.py::test_readiness_timeout_fails_with_russian_reason_and_no_fri
+  input: Pytest-вызов tests/contracts/test_gazebo_runtime.py::test_readiness_timeout_fails_with_russian_reason_and_no_fri
+    с параметрами и фикстурами теста
+  expectation: '«Готовность»: нет готовности контура → русская причина по таймауту, без FRI.'
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_gazebo_runtime.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-2d4517c1
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_statistics.py::test_analysis_summary_from_runs_mean_rate_navigation_and_minima
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_statistics.py::test_analysis_summary_from_runs_mean_rate_navigation_and_minima
+  input: Pytest-вызов tests/contracts/test_experiment_statistics.py::test_analysis_summary_from_runs_mean_rate_navigation_and_minima
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_analysis_summary_from_runs_mean_rate_navigation_and_minima из tests/contracts/test_experiment_statistics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_statistics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-321c761a
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scheduler.py::test_resume_after_138_of_300_and_generation_exclusivity
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scheduler.py::test_resume_after_138_of_300_and_generation_exclusivity
+  input: Pytest-вызов tests/contracts/test_experiment_scheduler.py::test_resume_after_138_of_300_and_generation_exclusivity
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_resume_after_138_of_300_and_generation_exclusivity из tests/contracts/test_experiment_scheduler.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scheduler.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-32a9a3e9
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_gazebo_runtime.py::test_unified_controller_clock_states_tf_and_trajectory
+  source: Ревизия 7562bd4; tests/contracts/test_gazebo_runtime.py::test_unified_controller_clock_states_tf_and_trajectory
+  input: Pytest-вызов tests/contracts/test_gazebo_runtime.py::test_unified_controller_clock_states_tf_and_trajectory с параметрами
+    и фикстурами теста
+  expectation: '«Единый контур»: один менеджер, один /clock, суставы и тестовая цель.'
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_gazebo_runtime.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-343ba51a
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_moveit_follow_joint_trajectory_adapter_moves_and_respects_lock
+  source: Ревизия 7562bd4; tests/contracts/test_motion_ownership.py::test_moveit_follow_joint_trajectory_adapter_moves_and_respects_lock
+  input: Pytest-вызов tests/contracts/test_motion_ownership.py::test_moveit_follow_joint_trajectory_adapter_moves_and_respects_lock
+    с параметрами и фикстурами теста
+  expectation: MoveIt /move_action и /execute_trajectory исполняются через Motion Manager и уважают LOCKED.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_motion_ownership.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-3633a634
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_scene_objects_stay_visible_in_moveit_with_motion_manager
+  source: Ревизия 7562bd4; tests/contracts/test_motion_ownership.py::test_scene_objects_stay_visible_in_moveit_with_motion_manager
+  input: Pytest-вызов tests/contracts/test_motion_ownership.py::test_scene_objects_stay_visible_in_moveit_with_motion_manager
+    с параметрами и фикстурами теста
+  expectation: Объекты сцены и стол согласованы с MoveIt при включённом Motion Manager.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_motion_ownership.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-3a7c17b7
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_store.py::test_store_reopen_active_slot_version_and_pagination
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_store.py::test_store_reopen_active_slot_version_and_pagination
+  input: Pytest-вызов tests/contracts/test_experiment_store.py::test_store_reopen_active_slot_version_and_pagination с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_store_reopen_active_slot_version_and_pagination из tests/contracts/test_experiment_store.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_store.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-3ad02723
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_api.py::test_api_extended_run_experiments_repeat_resume_quota_and_expired
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_api.py::test_api_extended_run_experiments_repeat_resume_quota_and_expired
+  input: Pytest-вызов tests/contracts/test_experiment_api.py::test_api_extended_run_experiments_repeat_resume_quota_and_expired
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_api_extended_run_experiments_repeat_resume_quota_and_expired из tests/contracts/test_experiment_api.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_api.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-3ae55813
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_worker.py::test_classification_distinguishes_timeout_goal_state_process_cancel_and_normalization
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_worker.py::test_classification_distinguishes_timeout_goal_state_process_cancel_and_normalization
+  input: Pytest-вызов tests/contracts/test_experiment_worker.py::test_classification_distinguishes_timeout_goal_state_process_cancel_and_normalization
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_classification_distinguishes_timeout_goal_state_process_cancel_and_normalization
+    из tests/contracts/test_experiment_worker.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_worker.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-3b4eeded
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scenes.py::test_repeat_uses_saved_conditions_and_blocks_missing_resource
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scenes.py::test_repeat_uses_saved_conditions_and_blocks_missing_resource
+  input: Pytest-вызов tests/contracts/test_experiment_scenes.py::test_repeat_uses_saved_conditions_and_blocks_missing_resource
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_repeat_uses_saved_conditions_and_blocks_missing_resource из tests/contracts/test_experiment_scenes.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scenes.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-3eaa07e2
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_export.py::test_export_experiment_zip_composition_strict_json_and_independent_recompute
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_export.py::test_export_experiment_zip_composition_strict_json_and_independent_recompute
+  input: Pytest-вызов tests/contracts/test_experiment_export.py::test_export_experiment_zip_composition_strict_json_and_independent_recompute
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_export_experiment_zip_composition_strict_json_and_independent_recompute из tests/contracts/test_experiment_export.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_export.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-3f9936bd
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_metrics.py::test_metrics_uneven_grid_jerk_weights_sign_changes_and_limits
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_metrics.py::test_metrics_uneven_grid_jerk_weights_sign_changes_and_limits
+  input: Pytest-вызов tests/contracts/test_experiment_metrics.py::test_metrics_uneven_grid_jerk_weights_sign_changes_and_limits
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_metrics_uneven_grid_jerk_weights_sign_changes_and_limits из tests/contracts/test_experiment_metrics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_metrics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-4157f177
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_geometry.py::test_native_geometry_batch_matches_moveit_frame_tool_scene_and_chunks
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_geometry.py::test_native_geometry_batch_matches_moveit_frame_tool_scene_and_chunks
+  input: Pytest-вызов tests/contracts/test_experiment_geometry.py::test_native_geometry_batch_matches_moveit_frame_tool_scene_and_chunks
+    с параметрами и фикстурами теста
+  expectation: Сверяет нативный пакет с MoveIt, фреймом, инструментом и неизменностью сцены.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_geometry.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-462fd975
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_commands_stop_waits_motion_confirmation_and_cleans_only_own_resources
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_commands_stop_waits_motion_confirmation_and_cleans_only_own_resources
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_commands_stop_waits_motion_confirmation_and_cleans_only_own_resources
+    с параметрами и фикстурами теста
+  expectation: 'stop: подтверждение движения, очистка своих процессов/портов, чужое не трогает.'
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-464d4dca
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[auto/RRTConnect]
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[auto/RRTConnect]
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[auto/RRTConnect]
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_contracts_reject_non_explicit_planner_pairs из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-481c5da9
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/verification/test_stand.py::test_aborted_setup_cleans_processes_and_marks_only_own_children
+  source: Ревизия 7562bd4; tests/verification/test_stand.py::test_aborted_setup_cleans_processes_and_marks_only_own_children
+  input: Pytest-вызов tests/verification/test_stand.py::test_aborted_setup_cleans_processes_and_marks_only_own_children с
+    параметрами и фикстурами теста
+  expectation: Обрыв setup и штатное закрытие не оставляют процессов сессии.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/verification/test_stand.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-49748de3
+  requirement: R-EFFECT
+  kind: integration
+  level: full
+  family: regression
+  nodeids:
+  - tests/system/test_integration_profile.py::test_full_integration_covers_components_and_artifacts
+  source: Ревизия 7562bd4; tests/system/test_integration_profile.py::test_full_integration_covers_components_and_artifacts
+  input: Pytest-вызов tests/system/test_integration_profile.py::test_full_integration_covers_components_and_artifacts с параметрами
+    и фикстурами теста
+  expectation: 'Сквозная проверка: модель, оси, контроллеры, TF, MoveIt, камеры, REST, CLI.'
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/system/test_integration_profile.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-4a65d940
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/verification/test_stand.py::test_s07_unique_sessions_detect_duplicate_before_reuse
+  source: Ревизия 7562bd4; tests/verification/test_stand.py::test_s07_unique_sessions_detect_duplicate_before_reuse
+  input: Pytest-вызов tests/verification/test_stand.py::test_s07_unique_sessions_detect_duplicate_before_reuse с параметрами
+    и фикстурами теста
+  expectation: Повтор идентификатора сессии выявляется до следующего запроса.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/verification/test_stand.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-4ac0820d
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_segments.py::test_segments_remap_after_totg_event_position_and_ambiguous_stop
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_segments.py::test_segments_remap_after_totg_event_position_and_ambiguous_stop
+  input: Pytest-вызов tests/contracts/test_experiment_segments.py::test_segments_remap_after_totg_event_position_and_ambiguous_stop
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_segments_remap_after_totg_event_position_and_ambiguous_stop из tests/contracts/test_experiment_segments.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_segments.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-4c4ad366
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_doctor_resolves_settings_without_activated_workspace
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_doctor_resolves_settings_without_activated_workspace
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_doctor_resolves_settings_without_activated_workspace с параметрами
+    и фикстурами теста
+  expectation: doctor находит пакеты pkg:// в install проекта без source install/setup.bash.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-51176efa
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_commands_stop_refuses_success_when_motion_stop_not_confirmed
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_commands_stop_refuses_success_when_motion_stop_not_confirmed
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_commands_stop_refuses_success_when_motion_stop_not_confirmed
+    с параметрами и фикстурами теста
+  expectation: При отказе в подтверждении останова stop не сообщает успех и не убивает экземпляр.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-511e5227
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_sources.py::test_replay_raw_normalized_speed_repeat_scene_warning_and_confirmation
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_sources.py::test_replay_raw_normalized_speed_repeat_scene_warning_and_confirmation
+  input: Pytest-вызов tests/contracts/test_experiment_sources.py::test_replay_raw_normalized_speed_repeat_scene_warning_and_confirmation
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_replay_raw_normalized_speed_repeat_scene_warning_and_confirmation из tests/contracts/test_experiment_sources.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_sources.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-54db72be
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_modes_interactive_menu_asks_all_questions_and_keeps_config
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_modes_interactive_menu_asks_all_questions_and_keeps_config
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_modes_interactive_menu_asks_all_questions_and_keeps_config с
+    параметрами и фикстурами теста
+  expectation: --interactive спрашивает среду, режим, визуализацию, API, камеры, RViz, Foxglove.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-5650efbb
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_unified_goal_types_relative_pose_named
+  source: Ревизия 7562bd4; tests/contracts/test_motion_ownership.py::test_unified_goal_types_relative_pose_named
+  input: Pytest-вызов tests/contracts/test_motion_ownership.py::test_unified_goal_types_relative_pose_named с параметрами
+    и фикстурами теста
+  expectation: Единый вход Motion Manager принимает relative, pose и named цели.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_motion_ownership.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-5bcc0436
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[planner4]
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[planner4]
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[planner4]
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_contracts_reject_non_explicit_planner_pairs из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-5c5022a0
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_segments.py::test_accuracy_metrics_lines_joints_orientation_feed_and_time_outside
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_segments.py::test_accuracy_metrics_lines_joints_orientation_feed_and_time_outside
+  input: Pytest-вызов tests/contracts/test_experiment_segments.py::test_accuracy_metrics_lines_joints_orientation_feed_and_time_outside
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_accuracy_metrics_lines_joints_orientation_feed_and_time_outside из tests/contracts/test_experiment_segments.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_segments.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-5f5d7f8f
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_statistics.py::test_five_scipy_tests_holm_bootstrap_and_applicability
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_statistics.py::test_five_scipy_tests_holm_bootstrap_and_applicability
+  input: Pytest-вызов tests/contracts/test_experiment_statistics.py::test_five_scipy_tests_holm_bootstrap_and_applicability
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_five_scipy_tests_holm_bootstrap_and_applicability из tests/contracts/test_experiment_statistics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_statistics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-6299c1d4
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_api.py::test_api_archive_chunk_streaming_and_http_error_codes
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_api.py::test_api_archive_chunk_streaming_and_http_error_codes
+  input: Pytest-вызов tests/contracts/test_experiment_api.py::test_api_archive_chunk_streaming_and_http_error_codes с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_api_archive_chunk_streaming_and_http_error_codes из tests/contracts/test_experiment_api.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_api.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-634e0e3a
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_statistics.py::test_reliability_proportions_wilson_censoring_cancel_not_started_competing
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_statistics.py::test_reliability_proportions_wilson_censoring_cancel_not_started_competing
+  input: Pytest-вызов tests/contracts/test_experiment_statistics.py::test_reliability_proportions_wilson_censoring_cancel_not_started_competing
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_reliability_proportions_wilson_censoring_cancel_not_started_competing из tests/contracts/test_experiment_statistics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_statistics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-6e26a9d4
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_simulation_scene.py::test_repeated_start_and_stop_leaves_no_orphans
+  source: Ревизия 7562bd4; tests/contracts/test_simulation_scene.py::test_repeated_start_and_stop_leaves_no_orphans
+  input: Pytest-вызов tests/contracts/test_simulation_scene.py::test_repeated_start_and_stop_leaves_no_orphans с параметрами
+    и фикстурами теста
+  expectation: Повторный запуск и штатная остановка не оставляют сиротских процессов.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_simulation_scene.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-6e3b07af
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_metrics.py::test_seven_old_metrics_match_planning_benchmarks
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_metrics.py::test_seven_old_metrics_match_planning_benchmarks
+  input: Pytest-вызов tests/contracts/test_experiment_metrics.py::test_seven_old_metrics_match_planning_benchmarks с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_seven_old_metrics_match_planning_benchmarks из tests/contracts/test_experiment_metrics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_metrics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-73bf0fbb
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_geometry.py::test_clearance_separates_environment_self_collision_sentinels_and_interpolation
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_geometry.py::test_clearance_separates_environment_self_collision_sentinels_and_interpolation
+  input: Pytest-вызов tests/contracts/test_experiment_geometry.py::test_clearance_separates_environment_self_collision_sentinels_and_interpolation
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_clearance_separates_environment_self_collision_sentinels_and_interpolation из tests/contracts/test_experiment_geometry.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_geometry.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-73d6af26
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_worker.py::test_trajectory_order_ros_fields_last_partial_step_and_csv
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_worker.py::test_trajectory_order_ros_fields_last_partial_step_and_csv
+  input: Pytest-вызов tests/contracts/test_experiment_worker.py::test_trajectory_order_ros_fields_last_partial_step_and_csv
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_trajectory_order_ros_fields_last_partial_step_and_csv из tests/contracts/test_experiment_worker.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_worker.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-7a5687f4
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_no_questions_default_is_local_headless_and_headless_keeps_cameras
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_no_questions_default_is_local_headless_and_headless_keeps_cameras
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_no_questions_default_is_local_headless_and_headless_keeps_cameras
+    с параметрами и фикстурами теста
+  expectation: По умолчанию симуляция local/headless; headless не отключает камеры сам.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-82c98b6a
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_segments.py::test_segments_validation_bounds_version_and_sum_equality
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_segments.py::test_segments_validation_bounds_version_and_sum_equality
+  input: Pytest-вызов tests/contracts/test_experiment_segments.py::test_segments_validation_bounds_version_and_sum_equality
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_segments_validation_bounds_version_and_sum_equality из tests/contracts/test_experiment_segments.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_segments.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-831a67ea
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_parameters_distinguish_absent_and_automatic_range_zero
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_parameters_distinguish_absent_and_automatic_range_zero
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_parameters_distinguish_absent_and_automatic_range_zero
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_parameters_distinguish_absent_and_automatic_range_zero из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-85769b08
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_worker.py::test_budgets_keep_request_profile_internal_and_timeout_separate
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_worker.py::test_budgets_keep_request_profile_internal_and_timeout_separate
+  input: Pytest-вызов tests/contracts/test_experiment_worker.py::test_budgets_keep_request_profile_internal_and_timeout_separate
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_budgets_keep_request_profile_internal_and_timeout_separate из tests/contracts/test_experiment_worker.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_worker.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-8a9e39c9
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl/RRTConnect/extra]
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl/RRTConnect/extra]
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl/RRTConnect/extra]
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_contracts_reject_non_explicit_planner_pairs из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-8c22003d
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_metrics.py::test_metrics_equal_time_labels_keep_geometry_and_hide_time_estimates
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_metrics.py::test_metrics_equal_time_labels_keep_geometry_and_hide_time_estimates
+  input: Pytest-вызов tests/contracts/test_experiment_metrics.py::test_metrics_equal_time_labels_keep_geometry_and_hide_time_estimates
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_metrics_equal_time_labels_keep_geometry_and_hide_time_estimates из tests/contracts/test_experiment_metrics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_metrics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-8fca94c1
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_geometry.py::test_jacobian_singularities_rank_loss_characteristic_length_and_comparison
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_geometry.py::test_jacobian_singularities_rank_loss_characteristic_length_and_comparison
+  input: Pytest-вызов tests/contracts/test_experiment_geometry.py::test_jacobian_singularities_rank_loss_characteristic_length_and_comparison
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_jacobian_singularities_rank_loss_characteristic_length_and_comparison из tests/contracts/test_experiment_geometry.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_geometry.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-901e734a
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_prepare_list_grid_variants_and_no_foreign_factor
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_prepare_list_grid_variants_and_no_foreign_factor
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_prepare_list_grid_variants_and_no_foreign_factor с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_prepare_list_grid_variants_and_no_foreign_factor из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-948c25d9
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_worker.py::test_local_parameter_copy_aba_and_neighbor_process_independence
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_worker.py::test_local_parameter_copy_aba_and_neighbor_process_independence
+  input: Pytest-вызов tests/contracts/test_experiment_worker.py::test_local_parameter_copy_aba_and_neighbor_process_independence
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_local_parameter_copy_aba_and_neighbor_process_independence из tests/contracts/test_experiment_worker.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_worker.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-94e2fd69
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_store.py::test_artifacts_functional_publish_and_bound_store
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_store.py::test_artifacts_functional_publish_and_bound_store
+  input: Pytest-вызов tests/contracts/test_experiment_store.py::test_artifacts_functional_publish_and_bound_store с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_artifacts_functional_publish_and_bound_store из tests/contracts/test_experiment_store.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_store.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-9591714f
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_moveit_planning.py::test_parallel_candidates_timeout_and_isolation
+  source: Ревизия 7562bd4; tests/contracts/test_moveit_planning.py::test_parallel_candidates_timeout_and_isolation
+  input: Pytest-вызов tests/contracts/test_moveit_planning.py::test_parallel_candidates_timeout_and_isolation с параметрами
+    и фикстурами теста
+  expectation: 'Параллельно: два успешных плана и один реальный таймаут без победителя.'
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_moveit_planning.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-96d33ee0
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scenes.py::test_scene_library_empty_versions_freeze_and_persistence
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scenes.py::test_scene_library_empty_versions_freeze_and_persistence
+  input: Pytest-вызов tests/contracts/test_experiment_scenes.py::test_scene_library_empty_versions_freeze_and_persistence
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_scene_library_empty_versions_freeze_and_persistence из tests/contracts/test_experiment_scenes.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scenes.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-978d4a28
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_commands_registered_and_basic_service_commands_work
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_commands_registered_and_basic_service_commands_work
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_commands_registered_and_basic_service_commands_work с параметрами
+    и фикстурами теста
+  expectation: Все обязательные команды зарегистрированы; version и test работают.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-999761b3
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl/auto]
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl/auto]
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_contracts_reject_non_explicit_planner_pairs[ompl/auto]
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_contracts_reject_non_explicit_planner_pairs из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-9a22952e
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_statistics.py::test_statistics_grouping_descriptive_n0_n1_quantiles_outliers_cv
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_statistics.py::test_statistics_grouping_descriptive_n0_n1_quantiles_outliers_cv
+  input: Pytest-вызов tests/contracts/test_experiment_statistics.py::test_statistics_grouping_descriptive_n0_n1_quantiles_outliers_cv
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_statistics_grouping_descriptive_n0_n1_quantiles_outliers_cv из tests/contracts/test_experiment_statistics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_statistics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-a24c28c8
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_api.py::test_api_scenes_captures_import_analysis_visualize_listing_and_errors
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_api.py::test_api_scenes_captures_import_analysis_visualize_listing_and_errors
+  input: Pytest-вызов tests/contracts/test_experiment_api.py::test_api_scenes_captures_import_analysis_visualize_listing_and_errors
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_api_scenes_captures_import_analysis_visualize_listing_and_errors из tests/contracts/test_experiment_api.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_api.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-a4154251
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_moveit_planning.py::test_ruckig_smoothing_and_rejection
+  source: Ревизия 7562bd4; tests/contracts/test_moveit_planning.py::test_ruckig_smoothing_and_rejection
+  input: Pytest-вызов tests/contracts/test_moveit_planning.py::test_ruckig_smoothing_and_rejection с параметрами и фикстурами
+    теста
+  expectation: Ruckig применяется реально; нарушение лимитов и коллизия отклоняются.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_moveit_planning.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-a56fa7c8
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scheduler.py::test_resume_interrupted_active_slot_keeps_retry_of_and_no_auto_resume
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scheduler.py::test_resume_interrupted_active_slot_keeps_retry_of_and_no_auto_resume
+  input: Pytest-вызов tests/contracts/test_experiment_scheduler.py::test_resume_interrupted_active_slot_keeps_retry_of_and_no_auto_resume
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_resume_interrupted_active_slot_keeps_retry_of_and_no_auto_resume из tests/contracts/test_experiment_scheduler.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scheduler.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-a77038f9
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_attached_object_follows_tool_without_revision_change_and_detaches
+  source: Ревизия 7562bd4; tests/contracts/test_motion_ownership.py::test_attached_object_follows_tool_without_revision_change_and_detaches
+  input: Pytest-вызов tests/contracts/test_motion_ownership.py::test_attached_object_follows_tool_without_revision_change_and_detaches
+    с параметрами и фикстурами теста
+  expectation: Захваченная деталь следует за инструментом без роста ревизии и освобождается с ростом ревизии.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_motion_ownership.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-a7d525d1
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_store.py::test_profile_experiments_settings_and_validation
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_store.py::test_profile_experiments_settings_and_validation
+  input: Pytest-вызов tests/contracts/test_experiment_store.py::test_profile_experiments_settings_and_validation с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_profile_experiments_settings_and_validation из tests/contracts/test_experiment_store.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_store.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-ad105d51
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_modes_real_config_requires_explicit_confirmation_and_conflicts_rejected
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_modes_real_config_requires_explicit_confirmation_and_conflicts_rejected
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_modes_real_config_requires_explicit_confirmation_and_conflicts_rejected
+    с параметрами и фикстурами теста
+  expectation: Реальный режим из конфига без --real не запускает FRI; конфликты отклонены.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-b409bb5e
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_statistics.py::test_analysis_mean_of_minima_differs_from_global_minimum
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_statistics.py::test_analysis_mean_of_minima_differs_from_global_minimum
+  input: Pytest-вызов tests/contracts/test_experiment_statistics.py::test_analysis_mean_of_minima_differs_from_global_minimum
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_analysis_mean_of_minima_differs_from_global_minimum из tests/contracts/test_experiment_statistics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_statistics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-bfd8ce4d
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_sources.py::test_sources_import_valid_csv_json_line_error_limit_and_no_zero_substitution
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_sources.py::test_sources_import_valid_csv_json_line_error_limit_and_no_zero_substitution
+  input: Pytest-вызов tests/contracts/test_experiment_sources.py::test_sources_import_valid_csv_json_line_error_limit_and_no_zero_substitution
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_sources_import_valid_csv_json_line_error_limit_and_no_zero_substitution из tests/contracts/test_experiment_sources.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_sources.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-c0025691
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_contracts_json_roundtrip_and_explicit_forms
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_contracts_json_roundtrip_and_explicit_forms
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_contracts_json_roundtrip_and_explicit_forms с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_contracts_json_roundtrip_and_explicit_forms из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-c0c439c7
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_geometry.py::test_evaluate_geometry_batch_chunks_are_equal_and_snapshot_is_not_mutated
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_geometry.py::test_evaluate_geometry_batch_chunks_are_equal_and_snapshot_is_not_mutated
+  input: Pytest-вызов tests/contracts/test_experiment_geometry.py::test_evaluate_geometry_batch_chunks_are_equal_and_snapshot_is_not_mutated
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_evaluate_geometry_batch_chunks_are_equal_and_snapshot_is_not_mutated из tests/contracts/test_experiment_geometry.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_geometry.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-c5f63b87
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_sources.py::test_rviz_config_has_separate_replay_trajectory_and_tcp_marker_displays
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_sources.py::test_rviz_config_has_separate_replay_trajectory_and_tcp_marker_displays
+  input: Pytest-вызов tests/contracts/test_experiment_sources.py::test_rviz_config_has_separate_replay_trajectory_and_tcp_marker_displays
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_rviz_config_has_separate_replay_trajectory_and_tcp_marker_displays из tests/contracts/test_experiment_sources.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_sources.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-c70d076d
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scenes.py::test_scene_passport_fields_and_missing_geometry_diagnostics
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scenes.py::test_scene_passport_fields_and_missing_geometry_diagnostics
+  input: Pytest-вызов tests/contracts/test_experiment_scenes.py::test_scene_passport_fields_and_missing_geometry_diagnostics
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_scene_passport_fields_and_missing_geometry_diagnostics из tests/contracts/test_experiment_scenes.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scenes.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-c767b103
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_prepare_fingerprint_differences_and_series_partition
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_prepare_fingerprint_differences_and_series_partition
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_prepare_fingerprint_differences_and_series_partition с
+    параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_prepare_fingerprint_differences_and_series_partition из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-c7743474
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_geometry.py::test_tcp_metrics_orientation_sign_and_zero_displacement
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_geometry.py::test_tcp_metrics_orientation_sign_and_zero_displacement
+  input: Pytest-вызов tests/contracts/test_experiment_geometry.py::test_tcp_metrics_orientation_sign_and_zero_displacement
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_tcp_metrics_orientation_sign_and_zero_displacement из tests/contracts/test_experiment_geometry.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_geometry.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-ca890f8c
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scheduler.py::test_cancel_queue_active_race_unavailable_and_second_package_independent
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scheduler.py::test_cancel_queue_active_race_unavailable_and_second_package_independent
+  input: Pytest-вызов tests/contracts/test_experiment_scheduler.py::test_cancel_queue_active_race_unavailable_and_second_package_independent
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_cancel_queue_active_race_unavailable_and_second_package_independent из tests/contracts/test_experiment_scheduler.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scheduler.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-ce35af9b
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_api.py::test_api_openapi_route_order_units_examples_and_russian_field_errors
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_api.py::test_api_openapi_route_order_units_examples_and_russian_field_errors
+  input: Pytest-вызов tests/contracts/test_experiment_api.py::test_api_openapi_route_order_units_examples_and_russian_field_errors
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_api_openapi_route_order_units_examples_and_russian_field_errors из tests/contracts/test_experiment_api.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_api.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-d62991df
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_simulation_scene.py::test_physical_mode_rejects_simulation_operations_with_russian_reason
+  source: Ревизия 7562bd4; tests/contracts/test_simulation_scene.py::test_physical_mode_rejects_simulation_operations_with_russian_reason
+  input: Pytest-вызов tests/contracts/test_simulation_scene.py::test_physical_mode_rejects_simulation_operations_with_russian_reason
+    с параметрами и фикстурами теста
+  expectation: На железе (mode=real) операции симуляции отклоняются русской причиной и кодом.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_simulation_scene.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-d6a576a7
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_statistics.py::test_analysis_new_threshold_retime_geometry_recheck_and_old_files_unchanged
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_statistics.py::test_analysis_new_threshold_retime_geometry_recheck_and_old_files_unchanged
+  input: Pytest-вызов tests/contracts/test_experiment_statistics.py::test_analysis_new_threshold_retime_geometry_recheck_and_old_files_unchanged
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_analysis_new_threshold_retime_geometry_recheck_and_old_files_unchanged из tests/contracts/test_experiment_statistics.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_statistics.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-d80b2456
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_store.py::test_storage_upgrade_rollback_reads_without_writes_and_preserves_files
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_store.py::test_storage_upgrade_rollback_reads_without_writes_and_preserves_files
+  input: Pytest-вызов tests/contracts/test_experiment_store.py::test_storage_upgrade_rollback_reads_without_writes_and_preserves_files
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_storage_upgrade_rollback_reads_without_writes_and_preserves_files из tests/contracts/test_experiment_store.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_store.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-d8636d39
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_gazebo_runtime.py::test_profile_points_to_installed_gazebo_workspace_world
+  source: Ревизия 7562bd4; tests/contracts/test_gazebo_runtime.py::test_profile_points_to_installed_gazebo_workspace_world
+  input: Pytest-вызов tests/contracts/test_gazebo_runtime.py::test_profile_points_to_installed_gazebo_workspace_world с параметрами
+    и фикстурами теста
+  expectation: Профиль iiwa_config указывает на установленный рабочий мир Gazebo.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_gazebo_runtime.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-da5e0e26
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_parameters_catalog_candidates_types_ranges_and_arbitrary_ros_forbidden
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_parameters_catalog_candidates_types_ranges_and_arbitrary_ros_forbidden
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_parameters_catalog_candidates_types_ranges_and_arbitrary_ros_forbidden
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_parameters_catalog_candidates_types_ranges_and_arbitrary_ros_forbidden из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-db5b69af
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_store.py::test_artifacts_publish_verify_failures_space_and_symlink
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_store.py::test_artifacts_publish_verify_failures_space_and_symlink
+  input: Pytest-вызов tests/contracts/test_experiment_store.py::test_artifacts_publish_verify_failures_space_and_symlink с
+    параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_artifacts_publish_verify_failures_space_and_symlink из tests/contracts/test_experiment_store.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_store.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-df2ce8a6
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_scheduler.py::test_task_links_persist_and_restore_after_restart
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_scheduler.py::test_task_links_persist_and_restore_after_restart
+  input: Pytest-вызов tests/contracts/test_experiment_scheduler.py::test_task_links_persist_and_restore_after_restart с параметрами
+    и фикстурами теста
+  expectation: Регрессионная проверка test_task_links_persist_and_restore_after_restart из tests/contracts/test_experiment_scheduler.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_scheduler.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-e29ebfd7
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_worker.py::test_parameter_verification_strict_discrepancy_and_seed_absence
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_worker.py::test_parameter_verification_strict_discrepancy_and_seed_absence
+  input: Pytest-вызов tests/contracts/test_experiment_worker.py::test_parameter_verification_strict_discrepancy_and_seed_absence
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_parameter_verification_strict_discrepancy_and_seed_absence из tests/contracts/test_experiment_worker.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_worker.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-ec5e46b9
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_commands_restart_replaces_owned_instance
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_commands_restart_replaces_owned_instance
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_commands_restart_replaces_owned_instance с параметрами и фикстурами
+    теста
+  expectation: restart останавливает принадлежащий экземпляр и запускает новый.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-ed2c9b07
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_motion_ownership.py::test_moveit_controller_points_to_motion_manager_adapter
+  source: Ревизия 7562bd4; tests/contracts/test_motion_ownership.py::test_moveit_controller_points_to_motion_manager_adapter
+  input: Pytest-вызов tests/contracts/test_motion_ownership.py::test_moveit_controller_points_to_motion_manager_adapter с
+    параметрами и фикстурами теста
+  expectation: MoveIt SimpleControllerManager направлен на высокоуровневый action Motion Manager.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_motion_ownership.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-edb8beae
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_cobot_cli.py::test_commands_doctor_detects_busy_port_and_missing_component
+  source: Ревизия 7562bd4; tests/contracts/test_cobot_cli.py::test_commands_doctor_detects_busy_port_and_missing_component
+  input: Pytest-вызов tests/contracts/test_cobot_cli.py::test_commands_doctor_detects_busy_port_and_missing_component с параметрами
+    и фикстурами теста
+  expectation: 'doctor: занятый порт и отсутствующий компонент — причина, действие, код != 0.'
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_cobot_cli.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-eebe00bf
+  requirement: R-INDEPENDENT
+  kind: structural
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_contracts_require_seven_joints_frame_and_reject_conflicting_goals
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_contracts_require_seven_joints_frame_and_reject_conflicting_goals
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_contracts_require_seven_joints_frame_and_reject_conflicting_goals
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_contracts_require_seven_joints_frame_and_reject_conflicting_goals из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-efbc6c16
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/verification/test_stand.py::test_foreign_process_in_partition_blocks_start_and_observer_is_read_only
+  source: Ревизия 7562bd4; tests/verification/test_stand.py::test_foreign_process_in_partition_blocks_start_and_observer_is_read_only
+  input: Pytest-вызов tests/verification/test_stand.py::test_foreign_process_in_partition_blocks_start_and_observer_is_read_only
+    с параметрами и фикстурами теста
+  expectation: Чужой процесс в партитуре маскируется до старта; окружение наблюдателя меняет только домен.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/verification/test_stand.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов
+- id: REG-f746272d
+  requirement: R-EFFECT
+  kind: behavioral
+  level: pr
+  family: regression
+  nodeids:
+  - tests/contracts/test_experiment_plan.py::test_prepare_rejects_empty_axis_duplicate_conflict_incompatible_and_quota
+  source: Ревизия 7562bd4; tests/contracts/test_experiment_plan.py::test_prepare_rejects_empty_axis_duplicate_conflict_incompatible_and_quota
+  input: Pytest-вызов tests/contracts/test_experiment_plan.py::test_prepare_rejects_empty_axis_duplicate_conflict_incompatible_and_quota
+    с параметрами и фикстурами теста
+  expectation: Регрессионная проверка test_prepare_rejects_empty_axis_duplicate_conflict_incompatible_and_quota из tests/contracts/test_experiment_plan.py.
+  tolerance: Допуски и точность заданы утверждениями сценария; ослабление запрещено
+  defect: Изменение проверяемого поведения в tests/contracts/test_experiment_plan.py; контрольный прогон N03
+  observation: Стадии setup/call/teardown pytest, JUnit и JSON плана проверки
+  cleanup: Штатная очистка pytest-фикстур; проверка отсутствия оставшихся процессов

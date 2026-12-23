@@ -1456,7 +1456,6 @@ def test_profile_and_single_stop_path_contract() -> None:
 
     web_trajectory = (SRC / "iiwa_web" / "iiwa_web" / "trajectory.py").read_text(encoding="utf-8")
     assert "send_stop_trajectory" not in web_trajectory, "Веб-обход send_stop_trajectory не удалён"
-    assert "/motion/control" in web_trajectory, "Веб-останов не идёт через Motion Manager"
     assert ".publish(" not in web_trajectory, "Веб-адаптер не должен публиковать напрямую"
     web_main = (SRC / "iiwa_web" / "iiwa_web" / "main.py").read_text(encoding="utf-8")
     assert "send_stop_trajectory" not in web_main
@@ -2381,3 +2380,77 @@ print(json.dumps({
     print("CONTROLLED_STOP_UNIFIED", json.dumps(data, ensure_ascii=False))
     print("TRACE_SEQUENCE", json.dumps(seq_summary, ensure_ascii=False))
     print("TRACE_CANCEL", json.dumps(cancel_summary, ensure_ascii=False))
+
+
+def test_s01_request_motion_stop_invokes_transport_and_reports_acceptance(
+    monkeypatch,
+) -> None:
+    """S01: реальный вызов request_motion_stop идёт на /motion/control с точными полями."""
+    from types import SimpleNamespace
+
+    from iiwa_web import trajectory
+    from iiwa_msgs.srv import ControlMotion
+
+    calls = []
+
+    class Bridge:
+        def __init__(self, response=None, error=None):
+            self.response = response
+            self.error = error
+
+        def call_service(self, service_type, name, request, timeout=0.0):
+            calls.append(
+                {
+                    "type": service_type,
+                    "name": name,
+                    "operation": str(request.operation),
+                    "reason": str(request.reason),
+                    "timeout": timeout,
+                }
+            )
+            if self.error:
+                raise self.error
+            return self.response
+
+    status = SimpleNamespace(
+        state="IDLE",
+        locked=False,
+        stop_phase="STOPPING",
+        stop_confirmed=False,
+        stop_request_id="req-1",
+        stop_request_accepted=True,
+        fault_code="",
+        fault_message="",
+        safety_stop_requested=False,
+        safety_stop_confirmed=False,
+    )
+    response = SimpleNamespace(
+        success=True,
+        code="STOP_ACCEPTED",
+        message="Запрос останова принят",
+        status=status,
+    )
+    bridge = Bridge(response=response)
+    monkeypatch.setattr(trajectory, "get_bridge", lambda: bridge)
+    result = trajectory.request_motion_stop("Аудит", "stop")
+    assert len(calls) == 1, calls
+    call = calls[0]
+    assert call["type"] is ControlMotion, call["type"]
+    assert call["name"] == "/motion/control", call["name"]
+    assert call["operation"] == "stop" and call["reason"] == "Аудит", call
+    assert call["timeout"] > 0.0
+    assert result["success"] is True
+    assert result["stop_request_accepted"] is True
+    assert result["stop_confirmed"] is False, "Принятие запроса не подтверждает покой"
+    assert result["stop_request_id"] == "req-1"
+
+    calls.clear()
+    failed_bridge = Bridge(error=RuntimeError("канал недоступен"))
+    monkeypatch.setattr(trajectory, "get_bridge", lambda: failed_bridge)
+    failed = trajectory.request_motion_stop("Аудит", "stop")
+    assert len(calls) == 1 and calls[0]["name"] == "/motion/control", calls
+    assert failed["success"] is False
+    assert failed["code"] == "MOTION_MANAGER_UNAVAILABLE", failed
+    assert failed["stop_confirmed"] is False
+    assert failed["stop_request_accepted"] is False
+    assert "недоступен" in failed["message"].lower(), failed["message"]

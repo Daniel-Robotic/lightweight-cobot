@@ -1,0 +1,74 @@
+
+▌ Профили автоматической проверки  cobot test
+contract — Все контрактные проверки
+  Локальные проверки этапов 01–15 в tests/contracts.
+  Проверки: tests/contracts
+settings — Настройки
+  Изолированные проверки приоритета, валидации и эффективных значений настроек.
+  Проверки: tests/contracts/test_runtime_settings.py
+state — Автомат состояний
+  Изолированные контракты профиля торможения и отсутствия обходов состояния.
+  Проверки: 
+tests/contracts/test_controlled_stop.py::test_profile_and_single_stop_path_contr
+act, 
+tests/contracts/test_motion_ownership.py::test_web_trajectory_adapter_has_no_dir
+ect_controller_publish
+cli — Терминальное управление
+  Проверки cobot CLI этапа 14 на изолированных запусках и адаптере.
+  Проверки: tests/contracts/test_cobot_cli.py
+ros — ROS launch-проверки
+  Проверки Gazebo, TF, MoveIt, камер, Motion Manager, REST и сцены этапов 03–12.
+  Проверки: tests/contracts/test_gazebo_runtime.py, 
+tests/contracts/test_robot_workspace.py, 
+tests/contracts/test_moveit_planning.py, tests/contracts/test_rgbd_cameras.py, 
+tests/contracts/test_controlled_stop.py, 
+tests/contracts/test_motion_ownership.py, 
+tests/contracts/test_trajectory_store.py, 
+tests/contracts/test_planning_benchmarks.py, tests/contracts/test_robot_api.py, 
+tests/contracts/test_simulation_scene.py, tests/contracts/test_scene_objects.py
+native — Штатные окна
+  Проверки независимых окон Gazebo и RViz.
+  Проверки: tests/contracts/test_native_viewers.py
+container — Контейнеры
+  Проверки Docker-образов, рендеринга без GPU и версий этапа 15.
+  Проверки: tests/contracts/test_container_runtime.py
+robustness — Отказы и гонки
+  Отказ моста, сброс часов и мира, потеря обратной связи и гонка запросов.
+  Проверки: 
+tests/contracts/test_simulation_scene.py::test_consistency_bridge_loss_and_world
+_reset, 
+tests/contracts/test_gazebo_runtime.py::test_time_isolation_pause_stops_clock_bu
+t_not_monotonic_diagnostics, 
+tests/contracts/test_controlled_stop.py::test_fault_stale_joint_timeout_profile_
+and_safety, 
+tests/contracts/test_controlled_stop.py::test_unified_stop_sources_sequence_trig
+ger_and_action_cancel, 
+tests/contracts/test_robot_api.py::test_09_priority_locked_telemetry_reconnect_a
+nd_api_restart
+emergency — Аварийный сценарий
+  Потеря /joint_states во время останова: FAULT, отсутствие новых целей, без 
+зависания.
+  Проверки: tests/system/test_emergency_feedback_loss.py
+integration — Сквозная интеграция
+  Модель, семь осей, контроллеры, TF, MoveIt, две RGB-D камеры, REST, CLI и 
+аварийный сценарий с полным отчётом.
+  Требует полного отчёта: все алгоритмы и сценарии останова.
+  Проверки: tests/system/test_integration_profile.py, 
+tests/system/test_emergency_feedback_loss.py
+all — Полная проверка
+  Все контрактные проверки этапов 01–15 и системные сценарии этапа 16.
+  Требует полного отчёта: все алгоритмы и сценарии останова.
+  Проверки: tests/contracts/test_package_boundaries.py, 
+tests/contracts/test_runtime_settings.py, 
+tests/contracts/test_gazebo_runtime.py, tests/contracts/test_robot_workspace.py,
+tests/contracts/test_simulation_scene.py, tests/contracts/test_rgbd_cameras.py, 
+tests/contracts/test_moveit_planning.py, 
+tests/contracts/test_motion_ownership.py, 
+tests/contracts/test_controlled_stop.py, 
+tests/contracts/test_trajectory_store.py, 
+tests/contracts/test_planning_benchmarks.py, tests/contracts/test_robot_api.py, 
+tests/contracts/test_scene_objects.py, tests/contracts/test_native_viewers.py, 
+tests/contracts/test_cobot_cli.py, tests/contracts/test_container_runtime.py, 
+tests/system
+  Запуск: cobot test --profile <имя> [--artifacts <каталог>]. Произвольные 
+аргументы pytest передаются без --profile.

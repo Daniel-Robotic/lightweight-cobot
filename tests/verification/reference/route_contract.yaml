@@ -1,0 +1,986 @@
+schema: independent-verification-route-contract-v1
+baseline_revision: 7562bd48c5bf1ff8671adf129fe4f7b1a1615622
+rest:
+- method: GET
+  path: /api/v1/benchmarks
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/benchmarks/run
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/benchmarks/{series_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/benchmarks/{series_id}/export
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/cameras
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/cameras/{camera_id}/depth
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/cameras/{camera_id}/disable
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/cameras/{camera_id}/enable
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/cameras/{camera_id}/info
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/cameras/{camera_id}/points
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/cameras/{camera_id}/pose
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/cameras/{camera_id}/rgb
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/cameras/{camera_id}/status
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/kinematics/fk
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/kinematics/ik
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/kinematics/jacobian
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/kinematics/reachability
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/kinematics/singularity
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/kinematics/transform
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/cartesian
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/circular
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/joints
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/named
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/parallel
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/pose
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/relative
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/reset
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/sequence
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/motion/status
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/stop
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/motion/stop-and-lock
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/motion/stop/status
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/planners
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/planners/pipelines
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/planners/{planner_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/planners/{planner_id}/capabilities
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/planners/{planner_id}/parameters
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/positions
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/positions
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/positions/capture
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: DELETE
+  path: /api/v1/positions/{name}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/positions/{name}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: PUT
+  path: /api/v1/positions/{name}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/controllers
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/efforts
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/frames
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/joints
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/limits
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/pose
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/state
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/robot/velocities
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/scene/attach
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/scene/collision
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/scene/detach
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/scene/objects
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/scene/objects
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: DELETE
+  path: /api/v1/scene/objects/{object_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: PATCH
+  path: /api/v1/scene/objects/{object_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: PUT
+  path: /api/v1/scene/objects/{object_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/servo/joints
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/servo/pose
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/servo/start
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/servo/status
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/servo/stop
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/servo/twist
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/simulation/objects
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/simulation/objects
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: DELETE
+  path: /api/v1/simulation/objects/{object_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: PUT
+  path: /api/v1/simulation/objects/{object_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/simulation/pause
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/simulation/reset
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/simulation/resume
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/simulation/speed
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/simulation/status
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/simulation/step
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/system/diagnostics
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/system/health
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/system/mode
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/system/status
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/system/version
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/tasks
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/tasks/{task_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/tasks/{task_id}/cancel
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/tasks/{task_id}/result
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/tools
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/tools/active
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/tools/{tool_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/tools/{tool_id}/tcp
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/trajectories
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/trajectories/import
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: DELETE
+  path: /api/v1/trajectories/{trajectory_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/trajectories/{trajectory_id}
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/trajectories/{trajectory_id}/execute
+  success_statuses:
+  - 202
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: GET
+  path: /api/v1/trajectories/{trajectory_id}/export
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/trajectories/{trajectory_id}/retime
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/trajectories/{trajectory_id}/smooth
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+- method: POST
+  path: /api/v1/trajectories/{trajectory_id}/validate
+  success_statuses:
+  - 200
+  failure_statuses:
+  - 404
+  - 409
+  - 422
+  - 503
+  source: OpenAPI create_app() ревизии 7562bd4
+websocket:
+- path: /api/v1/ws/telemetry
+  handshake: accept
+  refusal: до accept при недоступности ROS/неверных параметрах
+  source: FastAPI WebSocket route ревизии 7562bd4
+- path: /api/v1/ws/cameras/{camera_id}/{stream}
+  handshake: accept
+  refusal: до accept при недоступности ROS/неверных параметрах
+  source: FastAPI WebSocket route ревизии 7562bd4
+- path: /api/v1/ws/servo
+  handshake: accept
+  refusal: до accept при недоступности ROS/неверных параметрах
+  source: FastAPI WebSocket route ревизии 7562bd4

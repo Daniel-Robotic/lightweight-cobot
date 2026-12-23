@@ -1,0 +1,125 @@
+schema: independent-verification-fixtures-v1
+baseline_revision: 7562bd48c5bf1ff8671adf129fe4f7b1a1615622
+status: prepared_for_owner_review
+physical_verification:
+  confirmed: false
+  reason: Паспорт установленной модификации KUKA LBR iiwa 7 R800 и чертёж инструмента patron недоступны в репозитории; по cases.md разрешён только регрессионный результат по снимку, физическая верификация не подтверждена.
+sources:
+  braking_profile: src/iiwa_config/config/moveit/controlled_stop.yaml
+  joint_limits: src/iiwa_config/config/moveit/joint_limits.yaml
+  planning_profile: src/iiwa_config/config/moveit/ompl_planning.yaml
+  urdf_joints: src/iiwa_description/urdf/joints.xacro
+  tool: src/iiwa_description/urdf/tools/patron.xacro
+  tools_registry: src/iiwa_config/config/tools.yaml
+joint_limits:
+  joint1: {min_position: -2.97, max_position: 2.97, max_velocity: 1.71, max_acceleration: 8.5521, max_jerk: 85.0}
+  joint2: {min_position: -2.10, max_position: 2.10, max_velocity: 1.71, max_acceleration: 8.5521, max_jerk: 85.0}
+  joint3: {min_position: -2.97, max_position: 2.97, max_velocity: 1.75, max_acceleration: 8.7266, max_jerk: 87.0}
+  joint4: {min_position: -2.10, max_position: 2.10, max_velocity: 2.27, max_acceleration: 11.3446, max_jerk: 113.0}
+  joint5: {min_position: -2.97, max_position: 2.97, max_velocity: 2.44, max_acceleration: 12.2173, max_jerk: 122.0}
+  joint6: {min_position: -2.10, max_position: 2.10, max_velocity: 3.14, max_acceleration: 15.7080, max_jerk: 157.0}
+  joint7: {min_position: -3.05, max_position: 3.05, max_velocity: 3.14, max_acceleration: 15.7080, max_jerk: 157.0}
+braking:
+  feedback_stale_timeout_s: 0.30
+  rest_window_s: 0.30
+  rest_velocity_threshold_rad_s: 0.02
+  rest_position_drift_threshold_rad: 0.003
+  braking_timeout_s: 3.00
+  stop_timeout_s: 4.50
+  feedback_period_s: 0.02
+braking_examples:
+  S04:
+    input: "Четырёхсекундное движение, затем stop/cancel/lock при ненулевой скорости; отдельно при ускорении"
+    expected:
+      continuous_rest_window_s_min: 0.30
+      feedback_age_s_max: 0.30
+      max_abs_velocity_rad_s: 0.02
+      max_position_drift_rad: 0.003
+      braking_timeout_s_max: 3.0
+      stop_timeout_s_max: 4.5
+  S05:
+    input: "Потеря доставки обратной связи во время торможения; метки 299/300/301 мс; разрыв оси"
+    expected:
+      stale_boundary_ms: [299, 300, 301]
+      no_false_confirmation_after_s: 0.30
+      terminal_state: FAULT
+  S08:
+    input: {q0: [0, 0, 0, 0, 0, 0, 0], v0_joint1_values_rad_s: [0.2, -0.2], other_v: 0, a0: 0}
+    expected:
+      first_sample_preserves_qva_tol: 1e-6
+      axis1_velocity_limit_rad_s: 1.71
+      axis1_acceleration_limit_rad_s2: 8.5521
+      axis1_jerk_limit_rad_s3: 85.0
+      final_velocity_abs_max_rad_s: 1e-4
+      final_acceleration_abs_max_rad_s2: 1e-3
+      invalid_q1_rad: 4.0
+      invalid_reason: положение вне предела joint1
+planning:
+  fixed_targets_rad:
+    A: [0.4, -0.5, 0.8, -1.2, 0.6, 1.0, 0.3]
+    B: [0.5, -0.55, 0.85, -1.2, 0.65, 1.0, 0.35]
+  tolerances:
+    joint_goal_rad: 0.01
+    final_pose_position_m: 0.002
+    final_pose_orientation_rad: 0.01
+    collision_box_around_tcp_m: 0.10
+    path_state_step_rad_max: 0.01
+    fk_position_m: 1e-5
+    fk_orientation_rad: 1e-5
+    jacobian_column_rad: 1e-4
+    finite_difference_rad: 1e-5
+  planner_ids:
+    - ompl/AnytimePathShortening
+    - ompl/SBL
+    - ompl/EST
+    - ompl/LBKPIECE
+    - ompl/BKPIECE
+    - ompl/KPIECE
+    - ompl/RRT
+    - ompl/RRTConnect
+    - ompl/RRTstar
+    - ompl/TRRT
+    - ompl/PRM
+    - ompl/PRMstar
+    - ompl/FMT
+    - ompl/BFMT
+    - ompl/PDST
+    - ompl/STRIDE
+    - ompl/BiTRRT
+    - ompl/LBTRRT
+    - ompl/BiEST
+    - ompl/ProjEST
+    - ompl/LazyPRM
+    - ompl/LazyPRMstar
+    - ompl/SPARS
+    - ompl/SPARStwo
+    - ompl/LazyRRT
+    - pilz_industrial_motion_planner/PTP
+    - pilz_industrial_motion_planner/LIN
+    - pilz_industrial_motion_planner/CIRC
+    - pilz_industrial_motion_planner/SEQUENCE
+    - chomp/CHOMP
+    - stomp/STOMP
+  kinematics_chain:
+    - {joint: joint1, parent: base_link, child: link1, xyz: [0.0, 0.0, 0.3375], rpy: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0]}
+    - {joint: joint2, parent: link1, child: link2, xyz: [0.0, 0.0, 0.0], rpy: [-1.5708, 0.0, 0.0], axis: [0.0, 0.0, 1.0]}
+    - {joint: joint3, parent: link2, child: link3, xyz: [0.0, -0.3993, 0.0], rpy: [1.5708, 0.0, 0.0], axis: [0.0, 0.0, 1.0]}
+    - {joint: joint4, parent: link3, child: link4, xyz: [0.0, 0.0, 0.0], rpy: [-1.5708, 0.0, 0.0], axis: [0.0, 0.0, -1.0]}
+    - {joint: joint5, parent: link4, child: link5, xyz: [0.0, -0.3993, 0.0], rpy: [1.5708, 0.0, 0.0], axis: [0.0, 0.0, 1.0]}
+    - {joint: joint6, parent: link5, child: link6, xyz: [0.0, 0.0, 0.0], rpy: [-1.5708, 0.0, 0.0], axis: [0.0, 0.0, 1.0]}
+    - {joint: joint7, parent: link6, child: link7, xyz: [0.0, -0.126, 0.0], rpy: [1.5708, 0.0, 0.0], axis: [0.0, 0.0, 1.0]}
+  tcp_fixed_chain:
+    - {parent: link7, child: link_ee, xyz: [0.0, 0.0, 0.0], rpy: [0.0, 0.0, 0.0]}
+    - {parent: link_ee, child: camera_holder, xyz: [0.0, 0.0, 0.0], rpy: [0.0, 0.0, 1.5708]}
+    - {parent: camera_holder, child: patron, xyz: [0.0, 0.0, 0.032], rpy: [0.0, 0.0, 0.0]}
+    - {parent: patron, child: tcp, xyz: [0.0, 0.0, 0.0], rpy: [0.0, 0.0, -1.5708]}
+experiments:
+  E01:
+    input: {q1_t: "t/2", t_s: [0.0, 0.5, 2.0], other_joints: 0}
+    expected: {length_rad: 1.0, duration_s: 2.0, integral_velocity_squared: 0.5, rms_moving_axis: 0.5, acceleration: 0.0, jerk: 0.0, tolerance: 1e-9}
+  E02:
+    input: {tcp_start_m: [0.0, 0.0, 0.0], tcp_end_m: [1.0, 0.0, 0.0], first_s: 1.0, return_s: 1.0}
+    expected: {length_forward_m: 1.0, length_return_m: 2.0, displacement_forward_m: 1.0, displacement_return_m: 0.0, rotation_rad: 0.0, tolerance: 1e-9}
+  E03:
+    input: {sample: [1, 2, 3, 4], minima_two_runs: [1, 5], successes: 2, completed: 4}
+    expected: {mean: 2.5, median: 2.5, sample_variance: 1.6666666666666667, mean_of_minima: 3.0, overall_minimum: 1.0, success_rate: 0.5, wilson95_approx: [0.15004, 0.84996], variance_tolerance: 1e-9, wilson_tolerance: 1e-5}
