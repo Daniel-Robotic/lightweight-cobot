@@ -13,8 +13,8 @@ robot:
 runtime:
   mode: "simulation"   # simulation | real
   backend: "local"     # local | docker
-  viewer: "gui"        # gui — Gazebo GUI; headless — без Gazebo GUI
-  rviz: true           # Независимое окно RViz
+  viewer: "headless"   # gui — Gazebo GUI; headless — без Gazebo GUI
+  rviz: false          # Независимое окно RViz
 
 
 scene:
