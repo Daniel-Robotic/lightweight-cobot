@@ -58,6 +58,29 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /scene/markers
       Value: true
+    - Class: moveit_rviz_plugin/Trajectory
+      Enabled: true
+      Name: Benchmark Replay Trajectory
+      Robot Description: robot_description
+      Trajectory Topic: /planning/benchmark/replay
+      Topic:
+        Depth: 1
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /planning/benchmark/replay
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Benchmark Replay TCP Markers
+      Namespaces: {}
+      Topic:
+        Depth: 1
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /planning/benchmark/replay/tcp
+      Value: true
     - Acceleration_Scaling_Factor: 0.1
       Class: moveit_rviz_plugin/MotionPlanning
       Enabled: true

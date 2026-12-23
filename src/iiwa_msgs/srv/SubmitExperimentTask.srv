@@ -1,0 +1,12 @@
+# Постановка долгой операции эксперимента планирования в очередь Motion Manager.
+# Операция закрыта: validate, prepare, start, status, cancel, read, capture,
+# capture_finish, prepare_upload; версия — версия контракта запроса.
+string operation
+string version
+string request_json
+---
+bool success
+string code
+string message
+string task_id
+string state

@@ -12,8 +12,11 @@ Motion Sequence с blending, CHOMP, STOMP, Cartesian Path), кинематику
 from __future__ import annotations
 
 import copy
+import hashlib
+import base64
 import json
 import math
+import re
 import os
 import select
 import signal
@@ -25,12 +28,14 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Pose, PoseStamped, Transform
+from std_msgs.msg import ColorRGBA
 from moveit.core.kinematic_constraints import (
     construct_joint_constraint,
     construct_link_constraint,
@@ -50,6 +55,7 @@ from moveit_msgs.msg import (
     BoundingVolume,
     CollisionObject,
     Constraints,
+    DisplayTrajectory,
     MotionPlanRequest,
     MotionSequenceItem,
     MotionSequenceRequest,
@@ -65,6 +71,7 @@ from iiwa_msgs.msg import (
     BenchmarkMetrics,
     BenchmarkRun,
     BenchmarkSeries,
+    GeometryBatchPoint,
     PlanCandidate,
     PlanRequest,
     PlannerInfo,
@@ -80,6 +87,7 @@ from iiwa_msgs.srv import (
     CheckRobotState,
     ComputeFK,
     ComputeJacobian,
+    EvaluateGeometryBatch,
     ExportPlannerBenchmark,
     GetFrameTransform,
     GetPlannerBenchmark,
@@ -96,10 +104,30 @@ from iiwa_msgs.srv import (
     ValidateTrajectory,
     GetScene,
     GetSceneSnapshot,
+    ExperimentChunk,
+    ExperimentCommand,
 )
 
+from visualization_msgs.msg import Marker, MarkerArray
+
+from iiwa_planning import plan_worker
 from iiwa_planning import planning_benchmarks as benchmarks
 from iiwa_planning import planning_utils as utils
+from iiwa_planning.experiments import analysis as experiment_analysis
+from iiwa_planning.experiments import artifacts as experiment_artifacts
+from iiwa_planning.experiments import coordinator as experiment_coordinator
+from iiwa_planning.experiments import export as experiment_export
+from iiwa_planning.experiments import geometry as experiment_geometry
+from iiwa_planning.experiments import metrics as experiment_metrics
+from iiwa_planning.experiments import parameters as experiment_parameters
+from iiwa_planning.experiments import plan as experiment_plan
+from iiwa_planning.experiments import replay as experiment_replay
+from iiwa_planning.experiments import snapshots as experiment_snapshots
+from iiwa_planning.experiments import sources as experiment_sources
+from iiwa_planning.experiments import store as experiment_store
+from iiwa_planning.experiments import trajectory as experiment_trajectory
+from iiwa_planning.experiments.contracts import ExperimentError
+from iiwa_planning.experiments.store import ExperimentStoreError
 from iiwa_planning.planning_utils import PlanningCode, PlanningValidationError
 
 
@@ -236,8 +264,8 @@ def _composed_collision_pose(collision_object, index: int) -> Pose:
 
 
 _PLANNER_ERROR_MESSAGES = {
-    -27: "планировщик не уложился в отведённое время",
-    -6: "планировщик не смог построить траекторию",
+    -27: "целевое состояние недопустимо для планирования (GOAL_STATE_INVALID)",
+    -6: "планировщик не уложился в отведённое время (TIMED_OUT)",
     -2: "запрос недопустим или путь заблокирован для выбранного планировщика",
     -17: "недопустимое начальное состояние робота",
     -3: "неизвестная группа планирования",
@@ -309,9 +337,30 @@ class IiwaMotionServer(Node):
             )
         except benchmarks.BenchmarkError:
             raise
+        self._experiment_lock = threading.RLock()
+        self._experiment_threads: dict = {}
+        self._experiment_cancel_events: dict = {}
+        self._display_self_hashes: set = set()
+        self._capture_registry = experiment_sources.CaptureRegistry()
+        self._experiment_config = dict(self._benchmark_profile.get("experiments") or {})
+        self._experiment_store = experiment_store.ExperimentStore(
+            str(self._experiment_config.get("storage_root") or "~/.local/share/iiwa_experiments"),
+            quota_bytes=int(self._experiment_config.get("quota_bytes") or 1024 * 1024 * 1024),
+            reserve_bytes=int(self._experiment_config.get("reserve_bytes") or 0),
+            max_import_bytes=int(self._experiment_config.get("max_import_bytes") or 16 * 1024 * 1024),
+        )
+        self._experiment_coordinator = experiment_coordinator.ExperimentCoordinator(
+            self._experiment_store,
+            profile=self._benchmark_profile,
+            registry={},
+            clock=time.time,
+        )
+        self._snapshot_library = experiment_snapshots.SnapshotLibrary(self._experiment_store)
         self._setup_moveit()
         self._setup_simulation_subscription()
         self._setup_scene_subscription()
+        self._setup_display_capture()
+        self._setup_replay_publishers()
         self._wait_for_scene_ready_startup()
         self._setup_servers()
         self.get_logger().info(
@@ -555,6 +604,9 @@ class IiwaMotionServer(Node):
         self._service_clients["validate_trajectory"] = self.create_client(
             ValidateTrajectory, "planning/trajectory_validate", callback_group=cb
         )
+        self._service_clients["geometry_batch"] = self.create_client(
+            EvaluateGeometryBatch, "planning/evaluate_geometry_batch", callback_group=cb
+        )
         self.create_service(
             RunPlannerBenchmark, "planning/benchmark/run", self._handle_benchmark_run,
             callback_group=cb,
@@ -578,6 +630,14 @@ class IiwaMotionServer(Node):
         self.create_service(
             AnalyzeBenchmarkTrajectory, "planning/benchmark/analyze",
             self._handle_benchmark_analyze, callback_group=cb,
+        )
+        self.create_service(
+            ExperimentCommand, "planning/experiment/command",
+            self._handle_experiment_command, callback_group=cb,
+        )
+        self.create_service(
+            ExperimentChunk, "planning/experiment/chunk",
+            self._handle_experiment_chunk, callback_group=cb,
         )
 
     # ------------------------------------------------------------------
@@ -851,12 +911,17 @@ class IiwaMotionServer(Node):
     def _jacobian_metrics(self, state: RobotState, link: str, reference_point=None, frame_state=None):
         """Вычисляет матрицу Якоби 6×7 и её сингулярные характеристики."""
         try:
+            transform = np.asarray(state.get_global_link_transform(link), dtype=float)
             if reference_point is None:
-                transform = np.asarray(state.get_global_link_transform(link), dtype=float)
-                point = transform[:3, 3]
+                point_world = transform[:3, 3]
             else:
-                point = np.asarray(reference_point, dtype=float)
-            ref = np.array([[float(point[0])], [float(point[1])], [float(point[2])]], dtype=np.float64)
+                point_world = np.asarray(reference_point, dtype=float)
+            # MoveIt ожидает точку приложения в системе координат ссылки.
+            point_local = transform[:3, :3].T @ (point_world - transform[:3, 3])
+            ref = np.array(
+                [[float(point_local[0])], [float(point_local[1])], [float(point_local[2])]],
+                dtype=np.float64,
+            )
             matrix = np.asarray(
                 state.get_jacobian(self._planning_group, link, ref, False),
                 dtype=float,
@@ -1664,9 +1729,11 @@ class IiwaMotionServer(Node):
         if not response.success:
             candidate.success = False
             code_value = int(response.error_code)
-            if code_value == -27:
+            if code_value == -6:
                 candidate.code = PlanningCode.PLANNER_TIMEOUT
                 candidate.timed_out = True
+            elif code_value == -27:
+                candidate.code = "GOAL_STATE_INVALID"
             else:
                 candidate.code = PlanningCode.PLANNING_FAILED
             candidate.message = response.message or "Планирование последовательности Pilz не выполнено"
@@ -1853,9 +1920,11 @@ class IiwaMotionServer(Node):
                 pass
             candidate.success = False
             candidate.code = (
-                PlanningCode.PLANNER_TIMEOUT if code_value == -27 else PlanningCode.PLANNING_FAILED
+                PlanningCode.PLANNER_TIMEOUT if code_value == -6
+                else "GOAL_STATE_INVALID" if code_value == -27
+                else PlanningCode.PLANNING_FAILED
             )
-            candidate.timed_out = code_value == -27
+            candidate.timed_out = code_value == -6
             candidate.message = (
                 f"Планировщик '{entry.id}' не построил траекторию: {_error_reason(code_value)} "
                 f"(код MoveIt {code_value})"
@@ -2604,6 +2673,9 @@ class IiwaMotionServer(Node):
         timeout: float,
         base_params: dict,
         cancel_event: threading.Event,
+        requested_parameters: dict | None = None,
+        effective_parameters: dict | None = None,
+        budgets: dict | None = None,
     ) -> dict:
         """Запускает изолированный реальный запрос планирования без исполнителя."""
         node_name = f"planning_benchmark_{uuid.uuid4().hex[:10]}"
@@ -2624,17 +2696,18 @@ class IiwaMotionServer(Node):
             "group_name": self._planning_group,
             "pose_link": self._pose_link,
             "timeout": float(timeout),
+            "requested_parameters": copy.deepcopy(requested_parameters or {}),
+            "effective_parameters": copy.deepcopy(effective_parameters or {}),
+            "budgets": copy.deepcopy(budgets or {}),
         }
         request_path.write_text(
             json.dumps(request_payload, ensure_ascii=False), encoding="utf-8"
         )
         worker_params = copy.deepcopy(base_params)
         worker_params["use_sim_time"] = False
-        params_payload = {node_name: {"ros__parameters": worker_params}}
-        params_path.write_text(
-            yaml.safe_dump(params_payload, allow_unicode=True, sort_keys=False),
-            encoding="utf-8",
-        )
+        # Локальная копия параметров до инициализации плагина: каждый запуск
+        # имеет собственный узел и файл, соседние процессы не затрагиваются.
+        plan_worker.write_local_params_file(params_path, node_name, worker_params)
         log_handle = open(log_path, "w", encoding="utf-8")
         command = [
             sys.executable,
@@ -2750,6 +2823,19 @@ class IiwaMotionServer(Node):
                     read_error = str(exc)
             else:
                 read_error = "файл результата не создан"
+            extras = {}
+            if isinstance(result_data, dict):
+                extras = {
+                    "stages": copy.deepcopy(result_data.get("stages") or {}),
+                    "resources": copy.deepcopy(result_data.get("resources") or {}),
+                    "timings": copy.deepcopy(result_data.get("timings") or {}),
+                    "request_parameters": copy.deepcopy(result_data.get("request_parameters") or {}),
+                    "passed_parameters": copy.deepcopy(result_data.get("passed_parameters") or {}),
+                    "normalization": copy.deepcopy(result_data.get("normalization") or {}),
+                    "worker_code": result_data.get("code", ""),
+                    "worker_outcome": result_data.get("outcome", ""),
+                    "goal_state_invalid": bool(result_data.get("goal_state_invalid", False)),
+                }
             if not isinstance(result_data, dict):
                 return {
                     "outcome": benchmarks.BenchmarkCode.OUTCOME_FAILED,
@@ -2772,6 +2858,7 @@ class IiwaMotionServer(Node):
                         "message": f"Не удалось прочитать траекторию '{entry.id}': {exc}",
                         "planning_time_s": planning_time,
                         "trajectory": None,
+                        **extras,
                     }
                 points = len(trajectory.joint_trajectory.points)
                 if points < 2:
@@ -2781,6 +2868,7 @@ class IiwaMotionServer(Node):
                         "message": f"Планировщик '{entry.id}' вернул пустую траекторию",
                         "planning_time_s": planning_time,
                         "trajectory": None,
+                        **extras,
                     }
                 message = str(
                     result_data.get("message")
@@ -2794,6 +2882,7 @@ class IiwaMotionServer(Node):
                     "message": message,
                     "planning_time_s": planning_time,
                     "trajectory": trajectory,
+                    **extras,
                 }
             code = str(result_data.get("code") or benchmarks.BenchmarkCode.PLANNING_FAILED)
             timed_out = bool(result_data.get("timed_out", False)) or code == "PLANNER_TIMEOUT"
@@ -2819,6 +2908,7 @@ class IiwaMotionServer(Node):
                 "message": message,
                 "planning_time_s": planning_time,
                 "trajectory": None,
+                **extras,
             }
         finally:
             self._kill_benchmark_worker(process, log_handle)
@@ -3605,6 +3695,2180 @@ class IiwaMotionServer(Node):
             response.success = False
             response.code = benchmarks.BenchmarkCode.INVALID_TRAJECTORY
             response.message = f"Ошибка расчёта метрик известной траектории: {exc}"
+        return response
+
+    # ------------------------------------------------------------------
+    # Эксперименты планирования, снимки, захват и архив
+    # ------------------------------------------------------------------
+
+    def _setup_display_capture(self) -> None:
+        """Подписывается на DisplayTrajectory без ретроспективной доставки."""
+        qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self._display_capture_subscription = self.create_subscription(
+            DisplayTrajectory,
+            "/display_planned_path",
+            self._on_display_planned_path,
+            qos,
+        )
+
+    def _setup_replay_publishers(self) -> None:
+        """Создаёт отдельные издатели показа и маркеров TCP."""
+        qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self._replay_publisher = self.create_publisher(
+            DisplayTrajectory, experiment_replay.REPLAY_TOPIC, qos
+        )
+        self._tcp_marker_publisher = self.create_publisher(
+            MarkerArray, experiment_replay.TCP_MARKER_TOPIC, qos
+        )
+
+    def _on_display_planned_path(self, msg) -> None:
+        """Записывает новое сообщение только в открытые сеансы захвата."""
+        publishers: list[str] = []
+        try:
+            for info in self.get_publishers_info_by_topic("/display_planned_path"):
+                node_name = str(getattr(info, "node_name", "") or "")
+                node_namespace = str(getattr(info, "node_namespace", "") or "")
+                if node_name:
+                    publishers.append(
+                        node_name if node_namespace in ("", "/")
+                        else f"{node_namespace.rstrip('/')}/{node_name}"
+                    )
+        except Exception:
+            publishers = []
+        publishers = sorted(set(publishers))
+        publisher = publishers[0] if len(publishers) == 1 else ("multiple" if len(publishers) > 1 else "")
+        try:
+            sessions = self._capture_registry.list_sessions()
+        except Exception:
+            return
+        for session in sessions:
+            if not session.get("active"):
+                continue
+            try:
+                self._capture_registry.record(
+                    str(session["capture_id"]),
+                    msg,
+                    publisher=publisher,
+                    publishers=publishers,
+                )
+            except Exception as exc:
+                self.get_logger().warning(
+                    f"Не удалось записать DisplayTrajectory в сеанс захвата: {exc}"
+                )
+
+    def _sanitize_server_text(self, text) -> str:
+        """Удаляет абсолютные пути сервера из сообщений пользователю."""
+        result = str(text or "")
+        roots = [
+            str(self._experiment_store.root),
+            str(self._experiment_store.artifacts_root),
+            str(getattr(self._experiment_store, "root", "")),
+        ]
+        for root in roots:
+            if root:
+                result = result.replace(root, "<локальное хранилище>")
+        result = re.sub(r"/(?:home|root|tmp)/[A-Za-z0-9_./-]+", "<локальный путь>", result)
+        return result
+
+    def _sanitize_experiment_payload(self, value):
+        """Удаляет пути сервера из результата команды без изменения журнала."""
+        try:
+            return experiment_export._sanitize(value, store=self._experiment_store)
+        except Exception:
+            return value
+
+    def _experiment_registry_dict(self):
+        """Возвращает реестр MoveIt и адаптеры параметров по парам."""
+        registry = self._ensure_registry()
+        mapping = {}
+        for entry in registry.planners:
+            key = f"{entry.pipeline}/{entry.planner_id}"
+            mapping[key] = {
+                "id": str(entry.id),
+                "pipeline": str(entry.pipeline),
+                "planner_id": str(entry.planner_id),
+                "plugin": str(entry.plugin),
+                "version": str(entry.version),
+                "available": bool(entry.available),
+                "adapter": "parameter_catalog",
+            }
+        return registry, mapping
+
+    def _snapshot_geometry_resources(self, scene_msg) -> list[dict]:
+        resources = []
+        world = getattr(scene_msg, "world", None)
+        for obj in getattr(world, "collision_objects", []) or []:
+            object_id = str(getattr(obj, "id", "") or "object")
+            meshes = list(getattr(obj, "meshes", []) or [])
+            if meshes:
+                for index, mesh in enumerate(meshes):
+                    filename = str(getattr(mesh, "filename", "") or "")
+                    if filename:
+                        resources.append(
+                            {"name": f"{object_id}_mesh_{index}", "uri": filename}
+                        )
+            else:
+                resources.append(
+                    {
+                        "name": object_id,
+                        "uri": f"primitive://{object_id}",
+                        "available": True,
+                    }
+                )
+        return resources
+
+    def _capture_current_snapshot(self, request_payload: dict, scene_state=None):
+        """Формирует полный паспорт подтверждённого снимка текущей сцены."""
+        scene_state = scene_state or self._build_verified_scene_snapshot()
+        registry, registry_map = self._experiment_registry_dict()
+        try:
+            from rclpy.serialization import serialize_message
+
+            scene_cdr = bytes(serialize_message(scene_state.scene_msg))
+        except Exception:
+            scene_cdr = b""
+        profile = self._benchmark_profile
+        effective_parameters = {
+            key: profile.get(key)
+            for key in (
+                "repeats", "timeout_s", "planning_time_s", "planning_attempts",
+                "velocity_scaling", "acceleration_scaling",
+                "discretization_step_s", "parametrization", "path_tolerance_rad",
+                "jerk_method", "clearance_method", "clearance_group",
+            )
+            if profile.get(key) is not None
+        }
+        robot_model = {
+            "model_name": "iiwa",
+            "group_name": self._planning_group,
+            "pose_link": self._pose_link,
+            "planning_frame": str(getattr(scene_state.scene_msg, "planning_frame", "world") or "world"),
+        }
+        try:
+            if self.has_parameter("robot_description"):
+                urdf = str(self.get_parameter("robot_description").value or "")
+                if urdf:
+                    robot_model["urdf"] = urdf
+        except Exception:
+            pass
+        snapshot = experiment_snapshots.capture_snapshot(
+            scene_msg=scene_state.scene_msg,
+            scene_cdr=scene_cdr,
+            request=copy.deepcopy(request_payload),
+            effective_parameters=effective_parameters,
+            revision=int(scene_state.revision),
+            epoch=int(scene_state.epoch),
+            robot_model=robot_model,
+            geometry_resources=self._snapshot_geometry_resources(scene_state.scene_msg),
+            tool={"pose_link": self._pose_link, "group_name": self._planning_group},
+            tcp=self._pose_link,
+            joint_limits={"profile": copy.deepcopy(self._profile.get("planning") or {})},
+            adapters={"registry": copy.deepcopy(registry_map)},
+            algorithm_settings={
+                "planning_group": self._planning_group,
+                "pose_link": self._pose_link,
+            },
+            versions={
+                "project": "ros2_iiwa7",
+                "moveit": str(registry.moveit_version),
+                "ompl": str(registry.ompl_version),
+            },
+            profile_id=Path(self._benchmark_profile_path).name or "planning_benchmark_profile.yaml",
+            metric_version="1",
+        )
+        return snapshot, scene_state
+
+    def _experiment_prepare(self, payload: dict) -> dict:
+        """Проверяет запрос и возвращает подготовленный план без планирования."""
+        raw_request = payload.get("request") if isinstance(payload.get("request"), dict) else payload
+        raw_request = copy.deepcopy(raw_request)
+        parsed_request = experiment_plan.ExperimentRequest.from_dict(raw_request)
+        registry, registry_map = self._experiment_registry_dict()
+        scene_state = self._build_verified_scene_snapshot()
+        current_snapshot, scene_state = self._capture_current_snapshot(raw_request, scene_state)
+        frozen_current = experiment_snapshots.freeze_snapshot_for_experiment(
+            current_snapshot,
+            name=str(parsed_request.name or ""),
+            description="Текущая подтверждённая сцена подготовки",
+            store=self._experiment_store,
+        )
+        library = experiment_snapshots.SnapshotLibrary(self._experiment_store)
+        snapshots: dict = {"current": frozen_current}
+        for case in parsed_request.cases:
+            experiment_plan.validate_scene_request(
+                case,
+                {
+                    "revision": int(scene_state.revision),
+                    "epoch": int(scene_state.epoch),
+                },
+            )
+            if case.expected_scene_version:
+                snapshot = library.get_version(case.expected_scene_version)
+                if snapshot is None:
+                    raise ExperimentError(
+                        "SNAPSHOT_NOT_FOUND",
+                        f"Запрошенная версия сцены '{case.expected_scene_version}' отсутствует в библиотеке",
+                        "expected_scene_version",
+                    )
+                snapshots[case.expected_scene_version] = snapshot
+        plan = experiment_plan.prepare(
+            parsed_request,
+            self._benchmark_profile,
+            snapshots,
+            registry_map,
+            now=time.time(),
+            ttl_s=float(self._experiment_config.get("preparation_ttl_s") or 900.0),
+        )
+        self._experiment_store.record_preparation(plan.to_dict())
+        result = plan.to_dict()
+        result["series_count"] = len(plan.series_plan)
+        result["run_count"] = int(plan.attempts)
+        result["valid"] = True
+        result["success"] = True
+        result["message"] = (
+            f"Подготовлен план: задач {len(plan.cases)}, вариантов {len(plan.variants)}, "
+            f"попыток {plan.attempts}"
+        )
+        return result
+
+    def _experiment_plan_from_payload(self, payload: dict):
+        preparation_id = str(payload.get("preparation_id") or "").strip()
+        if preparation_id:
+            stored = self._experiment_store.get_preparation(preparation_id)
+            if stored is None:
+                raise ExperimentError(
+                    "PREPARATION_NOT_FOUND",
+                    f"Подготовка '{preparation_id}' не найдена",
+                    "preparation_id",
+                )
+            plan = experiment_plan.PreparedPlan.from_dict(stored)
+            experiment_plan.check_prepared_valid(
+                plan,
+                now=time.time(),
+                fingerprint=payload.get("fingerprint"),
+            )
+            try:
+                scene_state = self._build_verified_scene_snapshot()
+                for case in plan.cases:
+                    experiment_plan.validate_scene_request(
+                        case,
+                        {"revision": int(scene_state.revision), "epoch": int(scene_state.epoch)},
+                    )
+            except PlanningValidationError:
+                # Отсутствие живой сцены не отменяет архивный снимок; ожидания
+                # ревизии проверяются при доступной сцене внутри prepare/start.
+                pass
+            return plan
+        prepared = self._experiment_prepare(payload)
+        return experiment_plan.PreparedPlan.from_dict(prepared)
+
+    def _experiment_start_from_plan(
+        self,
+        plan,
+        *,
+        task_id: str,
+        payload: dict,
+        parent_id=None,
+    ) -> dict:
+        with self._experiment_lock:
+            created = self._experiment_coordinator.create_experiment(
+                plan,
+                experiment_id=payload.get("experiment_id"),
+                name=str(payload.get("name") or ""),
+                description=str(payload.get("description") or ""),
+                tags=payload.get("tags"),
+                warmup=int(
+                    payload.get("warmup")
+                    if payload.get("warmup") is not None
+                    else ((plan.request.get("analysis") or {}).get("warmup", 0) if isinstance(plan.request, dict) else 0)
+                ),
+                order_seed=payload.get("order_seed"),
+                profile=self._benchmark_profile,
+                registry=self._experiment_registry_dict()[1],
+                parent_id=parent_id,
+            )
+            experiment_id = str(created["experiment_id"])
+            series_ids = [str(item) for item in created.get("series_ids") or []]
+            self._experiment_coordinator.bind_task(
+                task_id,
+                experiment_id,
+                series_id=series_ids[0] if series_ids else "",
+                state="running",
+            )
+            thread = threading.Thread(
+                target=self._run_experiment_background,
+                args=(experiment_id, task_id, None),
+                daemon=True,
+                name=f"experiment_{experiment_id[:12]}",
+            )
+            self._experiment_threads[task_id] = thread
+            thread.start()
+        return {
+            "success": True,
+            "task_id": task_id,
+            "state": "running",
+            "experiment_id": experiment_id,
+            "series_id": series_ids[0] if series_ids else "",
+            "series_ids": series_ids,
+            "created": created,
+            "message": "Эксперимент поставлен в выполнение; команды приводу не выдаются",
+        }
+
+    def _run_experiment_background(self, experiment_id: str, task_id: str, generation=None) -> None:
+        """Последовательно выполняет выданные слоты без исполнения движения."""
+        executed = 0
+        try:
+            while True:
+                experiment = self._experiment_store.get_experiment(experiment_id)
+                if experiment is None or bool(experiment.get("cancelled")):
+                    break
+                slot = self._experiment_coordinator.next_slot(
+                    experiment_id, task_id=task_id, generation=generation
+                )
+                if slot is None:
+                    break
+                result = self._experiment_slot_runner(slot)
+                final = self._experiment_coordinator.complete_run(slot["run_id"], result)
+                executed += 1
+                progress = self._experiment_coordinator.progress(experiment_id)
+                series_list = self._experiment_store.list_series(experiment_id)
+                summary = {
+                    "success": True,
+                    "task_id": task_id,
+                    "state": "running",
+                    "experiment_id": experiment_id,
+                    "series_id": series_list[0]["series_id"] if series_list else "",
+                    "progress": progress,
+                    "executed": executed,
+                }
+                if task_id:
+                    self._experiment_coordinator.update_task(
+                        task_id, state="running", result=summary
+                    )
+            progress = self._experiment_coordinator.progress(experiment_id)
+            experiment = self._experiment_store.get_experiment(experiment_id) or {}
+            series_list = self._experiment_store.list_series(experiment_id)
+            state = "succeeded"
+            if bool(experiment.get("cancelled")) or str(experiment.get("status")) == "cancelled":
+                state = "canceled"
+            elif str(experiment.get("status")) != "completed":
+                state = "failed"
+            summary = {
+                "success": state == "succeeded",
+                "task_id": task_id,
+                "state": state,
+                "code": "OK" if state == "succeeded" else ("CANCELED" if state == "canceled" else "EXPERIMENT_FAILED"),
+                "message": (
+                    "Эксперимент завершён; команды приводу не выдавались"
+                    if state == "succeeded"
+                    else ("Эксперимент отменён" if state == "canceled" else "Эксперимент завершён с отказами или не полностью")
+                ),
+                "experiment_id": experiment_id,
+                "series_id": series_list[0]["series_id"] if series_list else "",
+                "series_ids": [str(item["series_id"]) for item in series_list],
+                "progress": progress,
+                "executed": executed,
+                "outcomes": copy.deepcopy(progress.get("outcomes") or {}),
+            }
+            if task_id:
+                self._experiment_coordinator.update_task(
+                    task_id,
+                    state=state,
+                    result=summary,
+                )
+        except Exception as exc:
+            self.get_logger().error(f"Ошибка выполнения эксперимента: {exc}")
+            if task_id:
+                try:
+                    self._experiment_coordinator.update_task(
+                        task_id,
+                        state="failed",
+                        result={
+                            "success": False,
+                            "task_id": task_id,
+                            "state": "failed",
+                            "experiment_id": experiment_id,
+                            "code": "EXPERIMENT_FAILED",
+                            "message": self._sanitize_server_text(
+                                f"Ошибка выполнения эксперимента: {exc}"
+                            ),
+                            "executed": executed,
+                        },
+                    )
+                except Exception:
+                    pass
+        finally:
+            with self._experiment_lock:
+                self._experiment_threads.pop(task_id, None)
+
+    def _experiment_geometry_settings(self) -> dict:
+        """Настройки локальной пакетной оценки геометрии попытки."""
+        return {
+            "frame_id": "world",
+            "link_name": self._pose_link,
+            "characteristic_length_m": 0.5,
+            "rank_tolerance": 1e-9,
+            "chunk_size": 64,
+        }
+
+    def _experiment_snapshot_identifier(self, snapshot: dict) -> str:
+        """Возвращает устойчивый идентификатор снимка для пакетной геометрии."""
+        scene = snapshot.get("scene") if isinstance(snapshot, dict) else None
+        candidates = (
+            snapshot.get("version") if isinstance(snapshot, dict) else None,
+            snapshot.get("checksum") if isinstance(snapshot, dict) else None,
+            scene.get("version") if isinstance(scene, dict) else None,
+            scene.get("checksum") if isinstance(scene, dict) else None,
+        )
+        for value in candidates:
+            if value:
+                return str(value)
+        return "snapshot"
+
+    def _experiment_evaluate_geometry(
+        self,
+        trajectory,
+        scene_msg,
+        snapshot: dict,
+    ) -> tuple[list[dict], dict]:
+        """Оценивает TCP, якобиан и зазоры на локальной копии снимка порциями."""
+        settings = self._experiment_geometry_settings()
+        snapshot_id = self._experiment_snapshot_identifier(snapshot or {})
+        raw_points: list[dict] = []
+        joint_trajectory = getattr(trajectory, "joint_trajectory", None)
+        msg_points = list(getattr(joint_trajectory, "points", []) or [])
+        for index, point in enumerate(msg_points):
+            positions = [float(value) for value in list(getattr(point, "positions", []))]
+            if len(positions) != 7 or any(not math.isfinite(value) for value in positions):
+                raise experiment_geometry.GeometryError(
+                    "INVALID_JOINT_POSITIONS",
+                    f"Точка {index} содержит не семь конечных положений суставов",
+                )
+            raw_points.append({"positions": positions})
+        if not raw_points:
+            raise experiment_geometry.GeometryError(
+                "EMPTY_TRAJECTORY", "Для геометрической оценки траектория пуста"
+            )
+
+        def evaluator(chunk: list[dict], local_snapshot: dict) -> list[dict]:
+            request = EvaluateGeometryBatch.Request()
+            request.snapshot_id = snapshot_id
+            request.frame_id = str(settings["frame_id"])
+            request.link_name = str(settings["link_name"])
+            request.group_name = self._planning_group
+            request.characteristic_length_m = float(settings["characteristic_length_m"])
+            request.rank_tolerance = float(settings["rank_tolerance"])
+            request.planning_scene = copy.deepcopy(scene_msg)
+            for item in chunk:
+                message = GeometryBatchPoint()
+                message.positions = [float(value) for value in item["positions"]]
+                request.points.append(message)
+            response, error = self._call_sync("geometry_batch", request, timeout=60.0)
+            if error or response is None or not bool(response.success):
+                detail = error or (
+                    response.message if response is not None else "нет ответа"
+                )
+                code = str(getattr(response, "code", "") or "GEOMETRY_FAILED")
+                raise experiment_geometry.GeometryError(
+                    code,
+                    f"Пакетная оценка геометрии не выполнена: {detail}",
+                )
+            if len(response.results) != len(chunk):
+                raise experiment_geometry.GeometryError(
+                    "BATCH_RESULT_MISMATCH",
+                    "Пакетная оценка геометрии вернула неверное число точек",
+                )
+            results: list[dict] = []
+            for result in response.results:
+                jacobian_values = [float(value) for value in list(result.jacobian)]
+                if len(jacobian_values) != 42 or any(
+                    not math.isfinite(value) for value in jacobian_values
+                ):
+                    raise experiment_geometry.GeometryError(
+                        "INVALID_JACOBIAN",
+                        "Пакетный якобиан должен содержать 42 конечных значения 6×7",
+                    )
+                matrix = [
+                    jacobian_values[row * 7:(row + 1) * 7] for row in range(6)
+                ]
+                condition = float(result.condition_number)
+                manipulability = float(result.manipulability)
+                distance = float(result.min_distance)
+                pose = result.tcp_pose
+                results.append(
+                    {
+                        "tcp_position": [
+                            float(pose.position.x),
+                            float(pose.position.y),
+                            float(pose.position.z),
+                        ],
+                        "tcp_orientation": {
+                            "x": float(pose.orientation.x),
+                            "y": float(pose.orientation.y),
+                            "z": float(pose.orientation.z),
+                            "w": float(pose.orientation.w),
+                        },
+                        "jacobian": matrix,
+                        "singular_values": [
+                            float(value) for value in list(result.singular_values)
+                        ],
+                        "rank": int(result.rank),
+                        "condition_number": condition if math.isfinite(condition) else None,
+                        "manipulability": manipulability if math.isfinite(manipulability) else None,
+                        "clearance_m": distance if math.isfinite(distance) else None,
+                        "collision": bool(result.collision),
+                        "self_collision": bool(result.self_collision),
+                    }
+                )
+            return results
+
+        batch = experiment_geometry.evaluate_geometry_batch(
+            raw_points,
+            snapshot={
+                "snapshot_id": snapshot_id,
+                "checksum": snapshot.get("checksum") if isinstance(snapshot, dict) else None,
+            },
+            evaluator=evaluator,
+            chunk_size=int(settings["chunk_size"]),
+            frame_id=str(settings["frame_id"]),
+        )
+        metadata = {
+            "status": "ok",
+            "method": (
+                "локальная копия снимка: FK, якобиан TCP 6×7 и расстояния "
+                "столкновений в planning_native"
+            ),
+            "frame_id": str(settings["frame_id"]),
+            "link_name": str(settings["link_name"]),
+            "snapshot_id": snapshot_id,
+            "characteristic_length_m": float(settings["characteristic_length_m"]),
+            "rank_tolerance": float(settings["rank_tolerance"]),
+            "chunk_size": int(settings["chunk_size"]),
+            "point_count": len(batch["evaluations"]),
+            "local_snapshot": bool(batch["local_snapshot"]),
+            "visually_unchanged_scene": bool(batch["visually_unchanged_scene"]),
+        }
+        return batch["evaluations"], metadata
+
+    def _experiment_annotate_geometry(
+        self,
+        record: dict,
+        evaluations: list[dict],
+        metadata: dict,
+    ) -> dict:
+        """Добавляет вычисленную геометрию к точкам версии траектории."""
+        points = list(record.get("points") or [])
+        if len(points) != len(evaluations):
+            raise experiment_geometry.GeometryError(
+                "BATCH_RESULT_MISMATCH",
+                f"Число геометрических оценок {len(evaluations)} не совпадает "
+                f"с числом точек {len(points)}",
+            )
+        for point, evaluation in zip(points, evaluations):
+            point["tcp_position"] = copy.deepcopy(evaluation["tcp_position"])
+            point["tcp_orientation"] = copy.deepcopy(evaluation["tcp_orientation"])
+            point["jacobian"] = copy.deepcopy(evaluation["jacobian"])
+            point["singularities"] = {
+                "singular_values": copy.deepcopy(evaluation["singular_values"]),
+                "rank": int(evaluation["rank"]),
+                "condition_number": evaluation["condition_number"],
+                "manipulability_yoshikawa": evaluation["manipulability"],
+                "frame_id": metadata["frame_id"],
+                "row_order": ["vx", "vy", "vz", "wx", "wy", "wz"],
+                "characteristic_length_m": metadata["characteristic_length_m"],
+                "rank_tolerance": metadata["rank_tolerance"],
+                "normalization": "линейные строки разделены на характерную длину",
+            }
+            point["clearance_m"] = evaluation["clearance_m"]
+            point["collision"] = bool(evaluation["collision"])
+            point["self_collision"] = bool(evaluation["self_collision"])
+        record["geometry"] = dict(metadata)
+        record["has_tcp"] = True
+        record["has_jacobian"] = True
+        record["has_clearance"] = True
+        return record
+
+    def _experiment_geometry_summary(self, record: dict) -> dict:
+        """Строит сводку геометрии одной версии траектории."""
+        points = list(record.get("points") or [])
+        if not points:
+            return {"available": False, "reason": "в траектории нет точек"}
+        geometry_meta = record.get("geometry") if isinstance(record.get("geometry"), dict) else {}
+        frame_id = str(geometry_meta.get("frame_id") or "world")
+        times = [float(point.get("time_from_start_s") or 0.0) for point in points]
+        characteristic_length = float(geometry_meta.get("characteristic_length_m") or 0.5)
+        rank_tolerance = float(geometry_meta.get("rank_tolerance") or 1e-9)
+        tcp = experiment_geometry.tcp_metrics(points, frame_id=frame_id)
+        matrices = [point.get("jacobian") for point in points if point.get("jacobian") is not None]
+        singularities = {
+            "available": False,
+            "reason": "якобиан отсутствует",
+        }
+        if len(matrices) == len(points):
+            singularities = experiment_geometry.jacobian_singularities(
+                matrices,
+                times=times,
+                frame_id=frame_id,
+                characteristic_length_m=characteristic_length,
+                rank_tolerance=rank_tolerance,
+            )
+        distances = [point.get("clearance_m") for point in points]
+        collisions = [point.get("collision") for point in points]
+        clearance = experiment_geometry.clearance_metrics(
+            distances,
+            times=times,
+            thresholds=[0.01, 0.05, 0.1],
+            collisions=collisions if any(item is not None for item in collisions) else None,
+        )
+        clearance["self_collisions"]["detected_count"] = sum(
+            1 for point in points if point.get("self_collision") is True
+        )
+        clearance["self_collisions"]["collision_detected"] = any(
+            point.get("self_collision") is True for point in points
+        )
+        return experiment_trajectory.generic_message_to_dict(
+            {
+                "available": True,
+                "frame_id": frame_id,
+                "characteristic_length_m": characteristic_length,
+                "rank_tolerance": rank_tolerance,
+                "tcp": tcp,
+                "singularities": singularities,
+                "clearance": clearance,
+            }
+        )
+
+    def _experiment_geometry_discrepancy(
+        self, raw_summary: dict, normalized_summary: dict
+    ) -> dict:
+        """Сравнивает геометрию исходной и нормализованной TOTG версий."""
+        raw_tcp = raw_summary.get("tcp") or {}
+        norm_tcp = normalized_summary.get("tcp") or {}
+        raw_singular = raw_summary.get("singularities") or {}
+        norm_singular = normalized_summary.get("singularities") or {}
+        raw_clearance = (raw_summary.get("clearance") or {}).get("environment") or {}
+        norm_clearance = (normalized_summary.get("clearance") or {}).get("environment") or {}
+        raw_min_sv = (raw_singular.get("global") or {}).get("minimum_singular_value")
+        norm_min_sv = (norm_singular.get("global") or {}).get("minimum_singular_value")
+        raw_min_clearance = raw_clearance.get("minimum_m")
+        norm_min_clearance = norm_clearance.get("minimum_m")
+        length_diff = None
+        if raw_tcp.get("length_m") is not None and norm_tcp.get("length_m") is not None:
+            length_diff = abs(float(raw_tcp["length_m"]) - float(norm_tcp["length_m"]))
+        clearance_diff = None
+        if raw_min_clearance is not None and norm_min_clearance is not None:
+            clearance_diff = abs(
+                float(raw_min_clearance) - float(norm_min_clearance)
+            )
+        singular_diff = None
+        if raw_min_sv is not None and norm_min_sv is not None:
+            singular_diff = abs(float(raw_min_sv) - float(norm_min_sv))
+        return {
+            "available": True,
+            "comparison": "raw и normalized (TOTG)",
+            "tcp_length_difference_m": length_diff,
+            "minimum_clearance_difference_m": clearance_diff,
+            "minimum_singular_value_difference": singular_diff,
+            "raw_collision_detected": bool(raw_clearance.get("collision_detected", False)),
+            "normalized_collision_detected": bool(
+                norm_clearance.get("collision_detected", False)
+            ),
+            "raw_point_count": len(raw_tcp.get("linear", {}).get("interval_values", []))
+            + (1 if raw_tcp.get("available") else 0),
+            "normalized_point_count": len(norm_tcp.get("linear", {}).get("interval_values", []))
+            + (1 if norm_tcp.get("available") else 0),
+        }
+
+    def _experiment_slot_runner(self, slot: dict) -> dict:
+        """Выполняет одну попытку через изолированный worker и TOTG без движения."""
+        started = time.monotonic()
+        run_id = str(slot["run_id"])
+        experiment_id = str(slot["experiment_id"])
+        series_id = str(slot["series_id"])
+        case = slot.get("case") or {}
+        variant = slot.get("variant") or {}
+        params = copy.deepcopy(slot.get("parameters") or {})
+        stage_records: dict = {}
+        cancel_event = threading.Event()
+        with self._experiment_lock:
+            self._experiment_cancel_events[run_id] = cancel_event
+        try:
+            self._experiment_coordinator.register_active_process(
+                run_id, lambda _rid: cancel_event.set(), available=True
+            )
+        except Exception:
+            pass
+        result: dict = {
+            "success": False,
+            "outcome": "FAILED",
+            "code": "PLANNING_FAILED",
+            "message": "",
+            "planning_time_s": None,
+            "duration_s": None,
+            "stage": "prepare",
+            "stages": stage_records,
+            "timings": {},
+            "resources": {},
+            "artifacts": [],
+        }
+        workdir = None
+        try:
+            snapshot = slot.get("scene") or {}
+            scene_cdr = experiment_snapshots.decode_scene_cdr(snapshot)
+            if not scene_cdr:
+                raise ExperimentError(
+                    "INVALID_SCENE",
+                    "В снимке попытки отсутствует Planning Scene CDR",
+                )
+            from rclpy.serialization import deserialize_message
+            from moveit_msgs.msg import PlanningScene as PlanningSceneMessage
+
+            scene_msg = deserialize_message(scene_cdr, PlanningSceneMessage)
+            goal_model = case.get("goal") or {}
+            goal_type = str(goal_model.get("type") or "").strip().lower()
+            goal = PlanningGoal()
+            goal.type = goal_type
+            goal.avoid_collisions = True
+            if goal_type == "joints":
+                goal.joints = [float(value) for value in (goal_model.get("joints") or [])]
+            elif goal_type == "pose":
+                target = goal_model.get("target") or {}
+                pose = Pose()
+                pose.position.x = float(target.get("x", 0.0))
+                pose.position.y = float(target.get("y", 0.0))
+                pose.position.z = float(target.get("z", 0.0))
+                if all(key in target for key in ("qx", "qy", "qz", "qw")):
+                    pose.orientation.x = float(target["qx"])
+                    pose.orientation.y = float(target["qy"])
+                    pose.orientation.z = float(target["qz"])
+                    pose.orientation.w = float(target["qw"])
+                else:
+                    q = _abc_to_quaternion(
+                        float(target.get("a", 0.0)),
+                        float(target.get("b", 0.0)),
+                        float(target.get("c", 0.0)),
+                    )
+                    pose.orientation.x = float(q[0])
+                    pose.orientation.y = float(q[1])
+                    pose.orientation.z = float(q[2])
+                    pose.orientation.w = float(q[3])
+                goal.pose.pose = pose
+                goal.pose.header.frame_id = str(goal_model.get("frame_id") or "world")
+            elif goal_type == "named":
+                goal.named_target = str(goal_model.get("name") or "")
+            else:
+                raise ExperimentError("INVALID_GOAL_TYPE", f"Неизвестный тип цели '{goal_type}'", "goal.type")
+            velocity = float(params.get("velocity_scaling") or self._benchmark_profile.get("velocity_scaling") or 0.3)
+            acceleration = float(params.get("acceleration_scaling") or self._benchmark_profile.get("acceleration_scaling") or 0.3)
+            attempts = int(params.get("planning_attempts") or self._benchmark_profile.get("planning_attempts") or 1)
+            profile_planning = float(params.get("planning_budget_s") or self._benchmark_profile.get("planning_time_s") or 3.0)
+            timeout = float(params.get("timeout_s") or self._benchmark_profile.get("timeout_s") or 5.0)
+            budgets = plan_worker.resolve_execution_budgets(
+                float(goal_model.get("planning_time_s") or 0.0) or None,
+                profile_planning_s=profile_planning,
+                plugin_internal_limit_s=params.get("planning_time_limit"),
+                timeout_s=timeout,
+            )
+            goal.velocity_scaling = velocity
+            goal.acceleration_scaling = acceleration
+            goal.planning_attempts = attempts
+            goal.planning_time = budgets["effective_planning_time_s"]
+            pipeline = str(slot.get("pipeline") or "")
+            planner_id = str(slot.get("planner_id") or "")
+            entry = SimpleNamespace(
+                id=f"{pipeline}/{planner_id}",
+                pipeline=pipeline,
+                planner_id=planner_id,
+                plugin="",
+                version=str((variant.get("parameters") or {}).get("version") or ""),
+                available=True,
+            )
+            workdir = Path(tempfile.mkdtemp(prefix="iiwa_experiment_", dir="/tmp"))
+            scene_path = workdir / "scene.cdr"
+            goal_path = workdir / "goal.cdr"
+            self._serialize_message(scene_path, scene_msg)
+            self._serialize_message(goal_path, goal)
+            base_params = self._collect_parameters()
+            worker_requested = copy.deepcopy(slot.get("requested_parameters") or {})
+            worker_result = self._run_benchmark_worker(
+                workdir=workdir,
+                index=0,
+                series_id=series_id,
+                scene_path=scene_path,
+                goal_path=goal_path,
+                entry=entry,
+                start_q=list(case.get("start") or [0.0] * 7),
+                timeout=timeout,
+                base_params=base_params,
+                cancel_event=cancel_event,
+                requested_parameters=worker_requested,
+                effective_parameters=params,
+                budgets=budgets,
+            )
+            stage_records.update(copy.deepcopy(worker_result.get("stages") or {}))
+            result["resources"] = worker_result.get("resources") or {}
+            result["timings"] = copy.deepcopy(worker_result.get("timings") or {})
+            outcome = str(worker_result.get("outcome") or "FAILED")
+            code = str(worker_result.get("code") or "PLANNING_FAILED")
+            message = str(worker_result.get("message") or "")
+            planning_time = worker_result.get("planning_time_s")
+            trajectory = worker_result.get("trajectory")
+            result.update(
+                {
+                    "outcome": outcome,
+                    "code": code,
+                    "message": message,
+                    "planning_time_s": planning_time,
+                    "stage": "plan",
+                }
+            )
+            if outcome == benchmarks.BenchmarkCode.OUTCOME_SUCCESS and trajectory is not None:
+                raw_record = experiment_trajectory.trajectory_to_dict(trajectory, version="raw", source="moveit")
+                raw_geometry_evaluations, raw_geometry_metadata = (
+                    self._experiment_evaluate_geometry(trajectory, scene_msg, snapshot)
+                )
+                raw_record = self._experiment_annotate_geometry(
+                    raw_record, raw_geometry_evaluations, raw_geometry_metadata
+                )
+                raw_geometry_summary = self._experiment_geometry_summary(raw_record)
+                try:
+                    from rclpy.serialization import serialize_message
+
+                    raw_bytes = bytes(serialize_message(trajectory))
+                    artifact = experiment_artifacts.publish(
+                        run_id, "raw", raw_bytes, store=self._experiment_store,
+                        name="raw.cdr", metadata={"version": "raw"},
+                    )
+                    result["artifacts"].append(artifact)
+                except Exception:
+                    pass
+                retime_request = RetimeTrajectory.Request()
+                retime_request.trajectory = copy.deepcopy(trajectory)
+                retime_request.planning_scene = copy.deepcopy(scene_msg)
+                retime_request.group_name = self._planning_group
+                retime_request.velocity_scaling_factor = velocity
+                retime_request.acceleration_scaling_factor = acceleration
+                retime_request.sample_period = float(
+                    params.get("discretization_step_s")
+                    or self._benchmark_profile.get("discretization_step_s")
+                    or 0.01
+                )
+                retime_request.method = "time_optimal"
+                retime_request.path_tolerance = float(
+                    params.get("path_tolerance_rad")
+                    or self._benchmark_profile.get("path_tolerance_rad")
+                    or 0.00001
+                )
+                retime_request.revision = int(snapshot.get("scene", {}).get("revision", 0) or 0)
+                retime_request.epoch = int(snapshot.get("scene", {}).get("epoch", 0) or 0)
+                stage_records["normalization"] = plan_worker.make_stage_record(
+                    "normalization", "running",
+                )
+                normalization_started = time.monotonic()
+                response, error = self._call_sync(
+                    "retime", retime_request,
+                    timeout=max(20.0, timeout + 15.0),
+                )
+                normalization_finished = time.monotonic()
+                if error or response is None or not response.success:
+                    detail = error or (response.message if response is not None else "нет ответа")
+                    result.update(
+                        {
+                            "success": False,
+                            "outcome": "FAILED",
+                            "code": "PARAMETRIZATION_FAILED",
+                            "message": f"Не удалось нормализовать траекторию TOTG: {detail}",
+                            "stage": "normalization",
+                            "trajectories": {"raw": raw_record},
+                            "normalization": {
+                                "status": "failed",
+                                "method": "moveit_time_optimal (TOTG)",
+                                "reason": self._sanitize_server_text(detail),
+                                "raw_preserved": True,
+                            },
+                        }
+                    )
+                    stage_records["normalization"] = plan_worker.make_stage_record(
+                        "normalization", "failed",
+                        started_at=normalization_started,
+                        finished_at=normalization_finished,
+                        code="PARAMETRIZATION_FAILED",
+                        message=self._sanitize_server_text(detail),
+                    )
+                else:
+                    normalized_trajectory = response.trajectory
+                    normalized_record = experiment_trajectory.trajectory_to_dict(
+                        normalized_trajectory, version="normalized", source="moveit_totg"
+                    )
+                    normalized_geometry_evaluations, normalized_geometry_metadata = (
+                        self._experiment_evaluate_geometry(
+                            normalized_trajectory, scene_msg, snapshot
+                        )
+                    )
+                    normalized_record = self._experiment_annotate_geometry(
+                        normalized_record,
+                        normalized_geometry_evaluations,
+                        normalized_geometry_metadata,
+                    )
+                    normalized_geometry_summary = self._experiment_geometry_summary(
+                        normalized_record
+                    )
+                    geometry_comparison = {
+                        "available": True,
+                        "raw": raw_geometry_summary,
+                        "normalized": normalized_geometry_summary,
+                        "discrepancy": self._experiment_geometry_discrepancy(
+                            raw_geometry_summary, normalized_geometry_summary
+                        ),
+                    }
+                    stage_records["geometry"] = plan_worker.make_stage_record(
+                        "geometry", "ok",
+                        message=(
+                            "Проверены TCP, якобиан и зазоры raw и normalized на "
+                            "локальной копии снимка"
+                        ),
+                    )
+                    stage_records["normalization"] = plan_worker.make_stage_record(
+                        "normalization", "ok",
+                        started_at=normalization_started,
+                        finished_at=normalization_finished,
+                    )
+                    try:
+                        from rclpy.serialization import serialize_message
+
+                        normalized_bytes = bytes(serialize_message(normalized_trajectory))
+                        artifact = experiment_artifacts.publish(
+                            run_id, "normalized", normalized_bytes,
+                            store=self._experiment_store, name="normalized.cdr",
+                            metadata={"version": "normalized"},
+                        )
+                        result["artifacts"].append(artifact)
+                    except Exception:
+                        pass
+                    validation_started = time.monotonic()
+                    try:
+                        validation_request = ValidateTrajectory.Request()
+                        validation_request.trajectory = copy.deepcopy(normalized_trajectory)
+                        validation_request.planning_scene = copy.deepcopy(scene_msg)
+                        validation_request.group_name = self._planning_group
+                        validation_request.revision = int(
+                            snapshot.get("scene", {}).get("revision", 0) or 0
+                        )
+                        validation_request.epoch = int(
+                            snapshot.get("scene", {}).get("epoch", 0) or 0
+                        )
+                        validation_response, validation_error = self._call_sync(
+                            "validate_trajectory",
+                            validation_request,
+                            timeout=max(20.0, timeout + 15.0),
+                        )
+                        if validation_error or validation_response is None:
+                            raise PlanningValidationError(
+                                PlanningCode.SCENE_STATE_UNAVAILABLE,
+                                "Сервис проверки траектории недоступен: "
+                                + str(validation_error or "нет ответа"),
+                            )
+                        violations = [
+                            str(item) for item in getattr(validation_response, "violations", [])
+                        ]
+                        non_jerk = [item for item in violations if "рывок" not in item.lower()]
+                        if not bool(validation_response.success):
+                            if (
+                                str(validation_response.code) == "LIMIT_VIOLATION"
+                                and violations
+                                and not non_jerk
+                                and not bool(getattr(validation_response, "collision", False))
+                            ):
+                                # TOTG не ограничивает производную ускорения; порог
+                                # рывка сохраняется как предупреждение проверки.
+                                validation = {
+                                    "status": "warning",
+                                    "valid": True,
+                                    "errors": [],
+                                    "warnings": violations,
+                                    "max_jerk_excess": float(
+                                        getattr(validation_response, "max_jerk_excess", 0.0) or 0.0
+                                    ),
+                                    "method": "ValidateTrajectory после TOTG",
+                                }
+                                validation_status = "warning"
+                                validation_code = ""
+                            else:
+                                raise PlanningValidationError(
+                                    str(validation_response.code or "VALIDATION_FAILED"),
+                                    str(validation_response.message or "Траектория не прошла проверку"),
+                                )
+                        else:
+                            validation = {
+                                "status": "ok",
+                                "valid": True,
+                                "errors": [],
+                                "warnings": violations,
+                                "method": "ValidateTrajectory после TOTG",
+                            }
+                            validation_status = "ok"
+                            validation_code = ""
+                    except Exception as exc:
+                        validation = {
+                            "status": "failed",
+                            "valid": False,
+                            "errors": [self._sanitize_server_text(str(exc))],
+                        }
+                        validation_status = "failed"
+                        validation_code = str(getattr(exc, "code", "VALIDATION_FAILED"))
+                    stage_records["validation"] = plan_worker.make_stage_record(
+                        "validation", validation_status,
+                        started_at=validation_started,
+                        finished_at=time.monotonic(),
+                        code=validation_code,
+                        message=(validation["errors"][0] if validation["errors"] else ""),
+                    )
+                    metrics_started = time.monotonic()
+                    try:
+                        valid_clearances = [
+                            float(evaluation["clearance_m"])
+                            for evaluation in normalized_geometry_evaluations
+                            if evaluation.get("clearance_m") is not None
+                            and math.isfinite(float(evaluation["clearance_m"]))
+                            and float(evaluation["clearance_m"]) < 1.0e9
+                        ]
+                        clearance = (
+                            min(valid_clearances) if valid_clearances else None
+                        )
+                        metrics = benchmarks.compute_trajectory_metrics(
+                            normalized_trajectory,
+                            planning_time_s=planning_time,
+                            clearance_m=clearance,
+                        )
+                        normalized_joint_metrics = experiment_metrics.joint_metrics(
+                            normalized_record.get("points") or [],
+                            settings={"planning_time_s": planning_time},
+                        )
+                        normalized_record["joint_metrics"] = normalized_joint_metrics
+                        raw_record["joint_metrics"] = experiment_metrics.joint_metrics(
+                            raw_record.get("points") or [],
+                            settings={"planning_time_s": planning_time},
+                        )
+                        analysis_error = ""
+                    except Exception as exc:
+                        metrics = benchmarks.empty_metrics(planning_time)
+                        clearance = None
+                        geometry_comparison = {
+                            "available": False,
+                            "reason": self._sanitize_server_text(str(exc)),
+                        }
+                        analysis_error = self._sanitize_server_text(str(exc))
+                    stage_records["analysis"] = plan_worker.make_stage_record(
+                        "analysis", "failed" if analysis_error else "ok",
+                        started_at=metrics_started,
+                        finished_at=time.monotonic(),
+                        message=analysis_error,
+                    )
+                    result.update(
+                        {
+                            "success": validation["valid"] and not analysis_error,
+                            "outcome": "SUCCESS" if validation["valid"] and not analysis_error else "FAILED",
+                            "code": "OK" if validation["valid"] and not analysis_error else (validation_code or "ANALYSIS_FAILED"),
+                            "message": (
+                                "План построен, нормализован TOTG, проверен и проанализирован"
+                                if validation["valid"] and not analysis_error
+                                else (validation["errors"][0] if validation["errors"] else analysis_error)
+                            ),
+                            "stage": "analysis",
+                            "trajectories": {
+                                "raw": raw_record,
+                                "normalized": normalized_record,
+                            },
+                            "normalization": {
+                                "status": "ok",
+                                "method": "moveit_time_optimal (TOTG)",
+                                "reason": "",
+                                "sample_period_s": float(retime_request.sample_period),
+                                "path_tolerance_rad": float(retime_request.path_tolerance),
+                            },
+                            "validation": validation,
+                            "metrics": metrics,
+                            "clearance_m": clearance,
+                            "geometry": geometry_comparison,
+                        }
+                    )
+            else:
+                result["stage"] = "plan"
+            resolved_variant = variant.get("parameters") if isinstance(variant.get("parameters"), dict) else {}
+            try:
+                verification = experiment_parameters.verify_parameters(
+                    {
+                        "pipeline": pipeline,
+                        "planner_id": planner_id,
+                        "plugin": str(resolved_variant.get("plugin") or ""),
+                        "parameters": resolved_variant.get("parameters") or {},
+                    },
+                    observed={key: value for key, value in params.items() if value is not None},
+                    strict=False,
+                )
+            except Exception as exc:
+                verification = {
+                    "status": "unconfirmed",
+                    "confirmed": False,
+                    "reason": str(exc),
+                }
+            result["parameter_verification"] = verification
+            result["parameters"] = copy.deepcopy(params)
+            result["budgets"] = budgets
+            result["stages"] = stage_records
+            result["duration_s"] = time.monotonic() - started
+            result["outcome"] = result.get("outcome", outcome)
+            result["code"] = result.get("code", code)
+            result["planning_time_s"] = result.get("planning_time_s", planning_time)
+            result["message"] = result.get("message") or message
+            result["success"] = bool(result["outcome"] == "SUCCESS")
+            if result.get("seed_confirmed") is None:
+                result["seed"] = None
+                result["seed_confirmed"] = None
+                result["seed_absence_reason"] = slot.get("seed_absence_reason") or (
+                    "планировщик не подтверждает управление зерном"
+                )
+        except Exception as exc:
+            result["success"] = False
+            result["outcome"] = "FAILED"
+            result["code"] = str(getattr(exc, "code", "EXPERIMENT_SLOT_FAILED"))
+            result["message"] = self._sanitize_server_text(str(exc))
+            result["duration_s"] = time.monotonic() - started
+        finally:
+            try:
+                self._experiment_coordinator.unregister_active_process(run_id)
+            except Exception:
+                pass
+            with self._experiment_lock:
+                self._experiment_cancel_events.pop(run_id, None)
+            if workdir is not None:
+                try:
+                    import shutil
+
+                    shutil.rmtree(workdir, ignore_errors=True)
+                except Exception:
+                    pass
+        return result
+
+    def _find_experiment_id(self, payload: dict) -> str:
+        experiment_id = str(payload.get("experiment_id") or "").strip()
+        if experiment_id:
+            return experiment_id
+        task_id = str(payload.get("task_id") or "").strip()
+        if task_id:
+            task = self._experiment_store.get_task(task_id)
+            if task and task.get("experiment_id"):
+                return str(task["experiment_id"])
+            experiment_id = task_id if self._experiment_store.get_experiment(task_id) else ""
+        return experiment_id
+
+    def _experiment_summary(self, experiment_id: str, *, include_configuration: bool = True) -> dict:
+        experiment = self._experiment_store.get_experiment(experiment_id)
+        if experiment is None:
+            raise ExperimentStoreError("EXPERIMENT_NOT_FOUND", f"Эксперимент '{experiment_id}' не найден")
+        progress = self._experiment_coordinator.progress(experiment_id)
+        series = self._experiment_store.list_series(experiment_id)
+        runs = experiment_analysis.collect_observations if False else None
+        payload = {
+            "success": True,
+            "experiment_id": experiment_id,
+            "parent_id": experiment.get("parent_id"),
+            "name": experiment.get("name", ""),
+            "description": experiment.get("description", ""),
+            "tags": list(experiment.get("tags") or []),
+            "status": experiment.get("status"),
+            "state": experiment.get("status"),
+            "fingerprint": experiment.get("fingerprint"),
+            "plan_id": experiment.get("plan_id"),
+            "created_at": experiment.get("created_at"),
+            "finished_at": experiment.get("finished_at"),
+            "generation": int(experiment.get("generation", 1)),
+            "progress": progress,
+            "series": series,
+            "series_ids": [str(item["series_id"]) for item in series],
+            "series_id": str(series[0]["series_id"]) if series else "",
+            "message": f"Эксперимент '{experiment_id}' прочитан",
+        }
+        if include_configuration:
+            payload["configuration"] = copy.deepcopy(experiment.get("config") or {})
+        return payload
+
+    def _experiment_run_payload(self, run_id: str, *, include_payload: bool = True) -> dict:
+        run = self._experiment_store.get_run(run_id)
+        if run is None:
+            raise ExperimentStoreError("RUN_NOT_FOUND", f"Попытка '{run_id}' не найдена")
+        payload = {
+            "success": True,
+            "run_id": run_id,
+            "experiment_id": run.get("experiment_id", ""),
+            "series_id": run.get("series_id", ""),
+            "slot_id": run.get("slot_id", ""),
+            "case_id": run.get("case_id", ""),
+            "variant_id": run.get("variant_id", ""),
+            "operation_id": run.get("operation_id", ""),
+            "pipeline": run.get("pipeline", ""),
+            "planner_id": run.get("planner_id", ""),
+            "repeat": run.get("repeat"),
+            "order": run.get("order"),
+            "outcome": run.get("outcome"),
+            "stage": run.get("stage"),
+            "code": run.get("code"),
+            "message": run.get("message"),
+            "planning_time_s": run.get("planning_time_s"),
+            "duration_s": run.get("duration_s"),
+            "seed": run.get("seed"),
+            "seed_requested": run.get("seed_requested"),
+            "seed_confirmed": run.get("seed_confirmed"),
+            "seed_absence_reason": run.get("seed_absence_reason", ""),
+            "started_at": run.get("started_at"),
+            "finished_at": run.get("finished_at"),
+            "partial": bool(run.get("partial", False)),
+            "warmup": bool(run.get("warmup", False)),
+            "retry_of": run.get("retry_of"),
+            "parameters": copy.deepcopy(run.get("parameters") or {}),
+            "metrics": copy.deepcopy(run.get("metrics") or {}),
+            "stages": copy.deepcopy(run.get("stages") or {}),
+            "timings": copy.deepcopy(run.get("timings") or {}),
+            "resources": copy.deepcopy(run.get("resources") or {}),
+            "validation": copy.deepcopy(run.get("validation") or {}),
+            "normalization": copy.deepcopy(run.get("normalization") or {}),
+            "parameter_verification": copy.deepcopy(run.get("parameter_verification") or {}),
+            "artifacts": copy.deepcopy(run.get("artifacts") or []),
+            "diagnostics": copy.deepcopy(run.get("artifacts") or []),
+        }
+        if include_payload:
+            result = run.get("result")
+            if isinstance(result, dict):
+                payload["trajectories"] = {
+                    key: {
+                        "version": key,
+                        "point_count": len((value or {}).get("points") or []),
+                        "duration_s": (value or {}).get("duration_s"),
+                        "last_step_incomplete": (value or {}).get("last_step_incomplete"),
+                    }
+                    for key, value in (result.get("trajectories") or {}).items()
+                }
+            payload["result"] = result if isinstance(result, dict) else {}
+        return payload
+
+    def _experiment_timeseries(self, payload: dict) -> dict:
+        run_id = str(payload.get("run_id") or "").strip()
+        if not run_id:
+            raise ExperimentError("RUN_REQUIRED", "Не указан идентификатор попытки", "run_id")
+        version = str(payload.get("version") or "normalized").strip().lower()
+        settings = copy.deepcopy(payload.get("settings") or {})
+        if payload.get("segments") is not None:
+            settings["segments"] = payload["segments"]
+        observations = experiment_analysis.collect_observations(
+            [run_id], settings, store=self._experiment_store
+        )
+        observation = observations[0]
+        trajectories = observation.get("trajectories") or {}
+        if version not in trajectories:
+            raise ExperimentError(
+                "VERSION_NOT_AVAILABLE",
+                f"Версия траектории '{version}' недоступна для попытки '{run_id}'",
+                "version",
+            )
+        record = trajectories[version]
+        points = copy.deepcopy(record.get("points") or [])
+        segment = payload.get("segment")
+        if segment is not None:
+            segments_def = settings.get("segments") or []
+            if isinstance(segment, str):
+                matching = [item for item in segments_def if str(item.get("name")) == segment]
+                if not matching:
+                    raise ExperimentError("SEGMENT_NOT_FOUND", f"Участок '{segment}' не найден", "segment")
+                segments_valid = experiment_analysis.validate_segments(segments_def, record)
+                selected = next(item for item in segments_valid if item["name"] == segment)
+                points = points[selected["start_index"]:selected["end_index"] + 1]
+            elif isinstance(segment, dict):
+                start = int(segment.get("start_index", 0))
+                end = int(segment.get("end_index", len(points) - 1))
+                points = points[max(0, start):min(len(points), end + 1)]
+        axis = payload.get("axis")
+        rows = []
+        for point in points:
+            row = {
+                "run_id": run_id,
+                "version": version,
+                "index": point.get("index"),
+                "time_sec": (point.get("time_from_start") or {}).get("sec"),
+                "time_nanosec": (point.get("time_from_start") or {}).get("nanosec"),
+                "time_from_start_s": point.get("time_from_start_s"),
+                "positions": point.get("positions"),
+                "velocities": point.get("velocities"),
+                "accelerations": point.get("accelerations"),
+                "clearance_m": point.get("clearance_m"),
+                "collision": point.get("collision"),
+                "tcp_position": point.get("tcp_position"),
+                "tcp_orientation": point.get("tcp_orientation"),
+            }
+            if axis:
+                axis_name = str(axis)
+                if axis_name.startswith("joint") and "_" not in axis_name:
+                    try:
+                        index = int(axis_name.replace("joint", "")) - 1
+                    except ValueError:
+                        index = -1
+                    if 0 <= index < 7:
+                        row["value"] = (point.get("positions") or [None] * 7)[index]
+                        row["position_value"] = row["value"]
+                        if point.get("velocities"):
+                            row["velocity_value"] = point["velocities"][index]
+                        if point.get("accelerations"):
+                            row["acceleration_value"] = point["accelerations"][index]
+                else:
+                    row["value"] = point.get(axis_name)
+            rows.append(row)
+        fmt = str(payload.get("format") or "json").lower()
+        if fmt == "csv":
+            columns = [
+                "run_id", "version", "index", "time_sec", "time_nanosec",
+                "time_from_start_s", "value", "position_value", "velocity_value",
+                "acceleration_value", "clearance_m", "collision",
+            ]
+            return {
+                "success": True,
+                "run_id": run_id,
+                "version": version,
+                "format": "csv",
+                "axis": axis,
+                "segment": segment,
+                "content": experiment_export._csv_bytes(columns, rows).decode("utf-8"),
+                "csv": experiment_export._csv_bytes(columns, rows).decode("utf-8"),
+                "rows": rows,
+                "message": "Временной ряд экспортирован в CSV",
+            }
+        return {
+            "success": True,
+            "run_id": run_id,
+            "version": version,
+            "format": "json",
+            "axis": axis,
+            "segment": segment,
+            "rows": rows,
+            "points": rows,
+            "message": "Временной ряд получен",
+        }
+
+    def _publish_replay(self, prepared: dict, run: dict) -> dict:
+        """Публикует отдельную копию траектории и маркеры TCP в RViz."""
+        from builtin_interfaces.msg import Duration
+        from trajectory_msgs.msg import JointTrajectoryPoint
+
+        trajectory = prepared.get("trajectory")
+        if not isinstance(trajectory, dict) or not trajectory.get("points"):
+            raise ExperimentError(
+                "INVALID_TRAJECTORY",
+                "Для показа отсутствует сохранённая траектория",
+                "version",
+            )
+        display = DisplayTrajectory()
+        display.model_id = str(run.get("robot_model") or "iiwa")
+        robot_trajectory = RobotTrajectory()
+        trajectory_msg = robot_trajectory.joint_trajectory
+        trajectory_msg.joint_names = [f"joint{i}" for i in range(1, 8)]
+        for point in trajectory.get("points") or []:
+            message_point = JointTrajectoryPoint()
+            message_point.positions = [float(value) for value in point.get("positions") or [0.0] * 7]
+            velocities = point.get("velocities")
+            if isinstance(velocities, list) and len(velocities) == 7:
+                message_point.velocities = [float(value) for value in velocities]
+            accelerations = point.get("accelerations")
+            if isinstance(accelerations, list) and len(accelerations) == 7:
+                message_point.accelerations = [float(value) for value in accelerations]
+            time_parts = point.get("time_from_start") or {}
+            duration = Duration()
+            duration.sec = int(time_parts.get("sec", int(float(point.get("time_from_start_s") or 0.0))))
+            duration.nanosec = int(
+                time_parts.get("nanosec", int(round((float(point.get("time_from_start_s") or 0.0) % 1) * 1e9)))
+            )
+            message_point.time_from_start = duration
+            trajectory_msg.points.append(message_point)
+        display.trajectory = [robot_trajectory]
+        sent = False
+        try:
+            self._replay_publisher.publish(display)
+            sent = True
+        except Exception as exc:
+            prepared["publish_error"] = self._sanitize_server_text(str(exc))
+        # Маршрут TCP отдельными маркерами, только если известна кинематика.
+        marker_points = []
+        for point in trajectory.get("points") or []:
+            try:
+                pose = self._fk_pose([float(v) for v in point.get("positions") or []], self._pose_link)
+                marker_points.append(pose.position)
+            except Exception:
+                break
+        if marker_points:
+            markers = MarkerArray()
+            marker = Marker()
+            marker.header.frame_id = str(
+                prepared.get("markers", {}).get("frame_id") or "world"
+            )
+            marker.ns = "benchmark_replay_tcp"
+            marker.id = 0
+            marker.type = Marker.LINE_STRIP
+            marker.action = Marker.ADD
+            marker.scale.x = 0.006
+            marker.color = ColorRGBA(r=0.1, g=0.8, b=0.2, a=1.0)
+            marker.pose.orientation.w = 1.0
+            for position in marker_points:
+                from geometry_msgs.msg import Point
+
+                marker.points.append(Point(x=float(position.x), y=float(position.y), z=float(position.z)))
+            markers.markers.append(marker)
+            try:
+                self._tcp_marker_publisher.publish(markers)
+            except Exception:
+                pass
+        return experiment_replay.mark_replay_sent(prepared, sent=sent, now=time.time())
+
+    def _experiment_visualize(self, payload: dict) -> dict:
+        run_id = str(payload.get("run_id") or "").strip()
+        if not run_id:
+            raise ExperimentError("RUN_REQUIRED", "Не указан идентификатор попытки", "run_id")
+        run = self._experiment_store.get_run(run_id)
+        if run is None:
+            raise ExperimentStoreError("RUN_NOT_FOUND", f"Попытка '{run_id}' не найдена")
+        result = run.get("result") if isinstance(run.get("result"), dict) else {}
+        run_for_replay = copy.deepcopy(run)
+        for key in ("raw", "normalized", "trajectories", "trajectory"):
+            if key in result:
+                run_for_replay[key] = copy.deepcopy(result[key])
+        current_snapshot, _scene = self._capture_current_snapshot({"run_id": run_id})
+        current_scene = current_snapshot.get("scene") or {}
+        run_scene = run.get("scene") if isinstance(run.get("scene"), dict) else None
+        if isinstance(run_scene, dict) and isinstance(run_scene.get("scene"), dict):
+            run_scene = run_scene.get("scene")
+        if run_scene is None:
+            try:
+                observation = experiment_analysis.collect_observations(
+                    [run_id], {}, store=self._experiment_store
+                )[0]
+                for key in ("raw", "normalized", "trajectories"):
+                    if key in (observation.get("raw_record") or {}):
+                        run_for_replay[key] = observation["raw_record"][key]
+                run_scene = (observation.get("raw_record") or {}).get("scene")
+            except Exception:
+                pass
+        if not run_scene:
+            run_scene = run.get("snapshot")
+        prepared = experiment_replay.prepare_replay(
+            run_for_replay,
+            version=str(payload.get("version") or "raw"),
+            speed_factor=float(payload.get("speed_factor") or 1.0),
+            repeat=bool(payload.get("repeat", False)),
+            show_tcp=bool(payload.get("show_tcp", False)),
+            current_scene=current_scene,
+            current_model=str(current_snapshot.get("robot", {}).get("model_name") or "iiwa"),
+            run_scene=run_scene,
+            run_model=str(run.get("robot_model") or "iiwa"),
+        )
+        prepared = self._publish_replay(prepared, run_for_replay)
+        prepared.update(
+            {
+                "success": True,
+                "run_id": run_id,
+                "message": (
+                    "Показ отправлен в отдельную тему RViz; подтверждение просмотра "
+                    "интерфейсом не гарантируется"
+                    if prepared.get("sent")
+                    else "Сообщение показа не отправлено"
+                ),
+            }
+        )
+        return prepared
+
+    def _experiment_capture_source(self, capture: dict) -> dict:
+        source_id = f"cap_src_{uuid.uuid4().hex[:12]}"
+        data = {
+            "format": "capture",
+            "capture": copy.deepcopy(capture),
+            "segments": copy.deepcopy(capture.get("segments") or []),
+            "received_at": copy.deepcopy(capture.get("received_at")),
+            "publisher": capture.get("publisher"),
+            "publishers": list(capture.get("publishers") or []),
+            "message_hash": capture.get("message_hash"),
+            "raw_message": copy.deepcopy(capture.get("raw_message")),
+            "settings": copy.deepcopy(capture.get("settings")),
+            "unknown": list(capture.get("unknown") or []),
+        }
+        return self._experiment_store.save_source(
+            source_id,
+            "capture",
+            origin=str(capture.get("publisher") or "rviz"),
+            data=data,
+            available=True,
+            confirmed=copy.deepcopy(capture.get("confirmed") or {}),
+            reported=copy.deepcopy(capture.get("settings") or {}),
+            computed={},
+            unknown=list(capture.get("unknown") or []),
+        )
+
+    def _experiment_download_prepare(self, payload: dict) -> dict:
+        kind = str(payload.get("kind") or ("experiment" if payload.get("experiment_id") else "series")).lower()
+        analysis_id = payload.get("analysis_id")
+        if kind == "experiment":
+            experiment_id = self._find_experiment_id(payload)
+            if not experiment_id:
+                raise ExperimentError("EXPERIMENT_REQUIRED", "Не указан идентификатор эксперимента", "experiment_id")
+            content = experiment_export.export_experiment(
+                self._experiment_store, experiment_id, analysis_id=analysis_id
+            )
+            owner_id = experiment_id
+            filename = f"experiment_{experiment_id}.zip"
+        elif kind == "series":
+            series_id = str(payload.get("series_id") or "").strip()
+            if not series_id:
+                raise ExperimentError("SERIES_REQUIRED", "Не указан идентификатор серии", "series_id")
+            content = experiment_export.export_series(
+                self._experiment_store, series_id, analysis_id=analysis_id
+            )
+            owner_id = series_id
+            filename = f"series_{series_id}.zip"
+        else:
+            raise ExperimentError("INVALID_TRANSFER_KIND", f"Неизвестный вид архива '{kind}'", "kind")
+        archive_owner = f"{owner_id}_archive_{uuid.uuid4().hex[:8]}"
+        published = experiment_artifacts.publish(
+            archive_owner,
+            "archive",
+            content,
+            store=self._experiment_store,
+            name="archive.zip",
+            owner_type="archive",
+            metadata={"kind": kind, "owner_id": owner_id, "analysis_id": str(analysis_id or "")},
+        )
+        transfer_id = f"archive_{uuid.uuid4().hex[:12]}"
+        started = experiment_artifacts.begin_download(
+            self._experiment_store,
+            transfer_id,
+            published["rel_path"],
+            ttl_s=float(self._experiment_config.get("transfer_ttl_s") or 3600.0),
+        )
+        archive_check = experiment_export.verify_archive(content)
+        return {
+            "success": True,
+            "kind": kind,
+            "id": owner_id,
+            "filename": filename,
+            "transfer_id": transfer_id,
+            "size": int(published["size"]),
+            "sha256": published["sha256"],
+            "next_offset": 0,
+            "archive_complete": bool(archive_check.get("complete", False)),
+            "archive_valid": bool(archive_check.get("valid", False)),
+            "archive_partial": bool(archive_check.get("partial", True)),
+            "message": "Архив подготовлен для потоковой выдачи порциями до 256 КиБ",
+        }
+
+    def _dispatch_experiment_operation(self, operation: str, payload: dict, task_id: str) -> dict:
+        if operation in ("parameters", "catalog"):
+            pipeline = str(payload.get("pipeline") or "")
+            planner_id = str(payload.get("planner_id") or "")
+            version = payload.get("version")
+            result = experiment_parameters.catalog(
+                pipeline, planner_id, version, profile=self._benchmark_profile
+            )
+            result["success"] = bool(result.get("available", False))
+            result["message"] = (
+                f"Каталог параметров {pipeline}/{planner_id} получен"
+                if result.get("available")
+                else str(result.get("reason") or "Пара планировщика недоступна")
+            )
+            return result
+        if operation in ("validate", "prepare"):
+            return self._experiment_prepare(payload)
+        if operation in ("start", "experiment_start"):
+            actual_task_id = str(payload.get("task_id") or task_id or f"experiment_task_{uuid.uuid4().hex[:12]}")
+            request_plan = payload.get("plan")
+            if isinstance(request_plan, dict) and request_plan.get("slots"):
+                plan = experiment_plan.PreparedPlan.from_dict(request_plan)
+            else:
+                plan = self._experiment_plan_from_payload(payload)
+            return self._experiment_start_from_plan(
+                plan, task_id=actual_task_id, payload=payload
+            )
+        if operation == "repeat":
+            parent_id = str(payload.get("parent_id") or payload.get("experiment_id") or "").strip()
+            if not parent_id:
+                raise ExperimentError("PARENT_REQUIRED", "Не указан родительский эксперимент", "parent_id")
+            overrides = payload.get("overrides")
+            if not isinstance(overrides, dict):
+                overrides = {
+                    key: copy.deepcopy(payload[key])
+                    for key in (
+                        "planners", "repeats", "parameters", "variants", "grid",
+                        "analysis", "name", "description", "tags", "metadata",
+                        "expected_scene_version", "cases", "tasks",
+                    )
+                    if key in payload
+                }
+            _registry, registry_map = self._experiment_registry_dict()
+            plan = experiment_snapshots.repeat(
+                parent_id,
+                overrides,
+                store=self._experiment_store,
+                profile=self._benchmark_profile,
+                registry=registry_map,
+                now=time.time(),
+            )
+            actual_task_id = str(payload.get("task_id") or task_id or f"experiment_repeat_{uuid.uuid4().hex[:12]}")
+            start_payload = dict(payload)
+            start_payload.pop("experiment_id", None)
+            start_payload.pop("parent_id", None)
+            start_payload["name"] = str(overrides.get("name") or payload.get("name") or f"Повтор {parent_id}")
+            start_payload["description"] = str(overrides.get("description") or payload.get("description") or "")
+            return self._experiment_start_from_plan(
+                plan,
+                task_id=actual_task_id,
+                payload=start_payload,
+                parent_id=parent_id,
+            )
+        if operation == "resume":
+            experiment_id = self._find_experiment_id(payload)
+            if not experiment_id:
+                raise ExperimentError("EXPERIMENT_REQUIRED", "Не указан идентификатор эксперимента", "experiment_id")
+            actual_task_id = str(payload.get("task_id") or task_id or f"experiment_resume_{uuid.uuid4().hex[:12]}")
+            resumed = self._experiment_coordinator.resume(
+                experiment_id,
+                task_id=actual_task_id,
+                expected_fingerprint=payload.get("expected_fingerprint"),
+                overrides=payload.get("overrides"),
+            )
+            thread = threading.Thread(
+                target=self._run_experiment_background,
+                args=(experiment_id, actual_task_id, resumed["generation"]),
+                daemon=True,
+                name=f"experiment_resume_{experiment_id[:12]}",
+            )
+            with self._experiment_lock:
+                self._experiment_threads[actual_task_id] = thread
+                thread.start()
+            series_list = self._experiment_store.list_series(experiment_id)
+            return {
+                **resumed,
+                "task_id": actual_task_id,
+                "state": "running",
+                "series_id": series_list[0]["series_id"] if series_list else "",
+                "message": (
+                    f"Продолжение эксперимента '{experiment_id}' запущено с поколения "
+                    f"{resumed['generation']}; терминальные результаты пропущены"
+                ),
+            }
+        if operation in ("status", "get_status"):
+            experiment_id = self._find_experiment_id(payload)
+            task_id_value = str(payload.get("task_id") or task_id or "")
+            if experiment_id:
+                progress = self._experiment_coordinator.progress(experiment_id)
+                experiment = self._experiment_store.get_experiment(experiment_id) or {}
+                series_list = self._experiment_store.list_series(experiment_id)
+                return {
+                    "success": True,
+                    "experiment_id": experiment_id,
+                    "state": str(experiment.get("status") or progress.get("status") or ""),
+                    "status": str(experiment.get("status") or progress.get("status") or ""),
+                    "progress": progress,
+                    "series_id": series_list[0]["series_id"] if series_list else "",
+                    "series_ids": [str(item["series_id"]) for item in series_list],
+                    "counts": {
+                        key: progress.get(key)
+                        for key in ("total", "not_started", "active", "succeeded", "failed", "timeout", "cancelled")
+                    },
+                    "message": f"Состояние эксперимента '{experiment_id}' получено",
+                }
+            if task_id_value:
+                task = self._experiment_store.get_task(task_id_value)
+                if task is not None:
+                    return {
+                        "success": True,
+                        "task_id": task_id_value,
+                        "state": task.get("state", ""),
+                        "status": task.get("state", ""),
+                        "result": task.get("result") or {},
+                        "message": "Состояние задачи получено",
+                    }
+            raise ExperimentStoreError("EXPERIMENT_NOT_FOUND", "Эксперимент не найден")
+        if operation == "cancel":
+            experiment_id = self._find_experiment_id(payload)
+            if not experiment_id:
+                raise ExperimentError("EXPERIMENT_REQUIRED", "Не указан идентификатор эксперимента", "experiment_id")
+            result = self._experiment_coordinator.request_cancel(
+                experiment_id,
+                task_id=str(payload.get("task_id") or task_id or ""),
+                reason=str(payload.get("reason") or "Отмена эксперимента пользователем"),
+                executor_available=bool(payload.get("executor_available", True)),
+            )
+            return result
+        if operation in ("read", "get_experiment"):
+            experiment_id = self._find_experiment_id(payload)
+            if not experiment_id:
+                raise ExperimentError("EXPERIMENT_REQUIRED", "Не указан идентификатор эксперимента", "experiment_id")
+            return self._experiment_summary(experiment_id)
+        if operation in ("list_experiments", "experiments_list"):
+            result = self._experiment_store.list_experiments(
+                limit=int(payload.get("limit", 50) or 50),
+                cursor=payload.get("cursor"),
+                operation_id=payload.get("operation_id"),
+                scene_version=payload.get("scene_version"),
+                planner=payload.get("planner"),
+                outcome=payload.get("outcome"),
+                source=payload.get("source"),
+                segment=payload.get("segment"),
+            )
+            result.update(
+                {
+                    "success": True,
+                    "message": f"Получено экспериментов: {len(result.get('items') or [])}",
+                }
+            )
+            return result
+        if operation in ("runs", "list_runs"):
+            experiment_id = self._find_experiment_id(payload)
+            result = self._experiment_store.list_runs(
+                experiment_id or None,
+                series_id=payload.get("series_id"),
+                limit=int(payload.get("limit", 100) or 100),
+                cursor=payload.get("cursor"),
+                operation_id=payload.get("operation_id"),
+                scene_version=payload.get("scene_version"),
+                planner=payload.get("planner"),
+                variant_id=payload.get("variant_id"),
+                source=payload.get("source"),
+                outcome=payload.get("outcome"),
+                segment=payload.get("segment"),
+            )
+            result.update({"success": True, "message": "Список попыток получен"})
+            return result
+        if operation in ("run", "get_run"):
+            run_id = str(payload.get("run_id") or task_id or "").strip()
+            if not run_id:
+                raise ExperimentError("RUN_REQUIRED", "Не указан идентификатор попытки", "run_id")
+            return self._experiment_run_payload(run_id)
+        if operation == "timeseries":
+            return self._experiment_timeseries(payload)
+        if operation == "visualize":
+            return self._experiment_visualize(payload)
+        if operation in ("scenes", "list_scenes"):
+            library = experiment_snapshots.SnapshotLibrary(self._experiment_store)
+            scenes = library.list_scenes()
+            return {
+                "success": True,
+                "scenes": scenes,
+                "versions": library.list_versions(),
+                "count": len(scenes),
+                "message": f"Сцен в библиотеке: {len(scenes)}",
+            }
+        if operation in ("save_scene", "scene_save"):
+            library = experiment_snapshots.SnapshotLibrary(self._experiment_store)
+            snapshot = payload.get("snapshot")
+            if not isinstance(snapshot, dict) or not snapshot.get("scene"):
+                snapshot, _scene_state = self._capture_current_snapshot(
+                    {"name": payload.get("name"), "description": payload.get("description")}
+                )
+            version = library.save_scene(
+                str(payload.get("name") or ""),
+                str(payload.get("description") or ""),
+                snapshot,
+                scene_id=payload.get("scene_id"),
+            )
+            return {
+                "success": True,
+                "scene": version,
+                "message": f"Сцена '{version['scene_id']}' сохранена версией {version['version']}",
+            }
+        if operation in ("get_scene", "scene_get"):
+            library = experiment_snapshots.SnapshotLibrary(self._experiment_store)
+            scene_id = str(payload.get("scene_id") or payload.get("id") or "").strip()
+            version = payload.get("version")
+            if not scene_id:
+                return {
+                    "success": True,
+                    "scenes": library.list_scenes(),
+                    "versions": library.list_versions(),
+                    "message": "Библиотека сцен получена",
+                }
+            scene = library.get_scene(scene_id, str(version) if version else None)
+            scene.update({"success": True, "message": f"Сцена '{scene_id}' получена"})
+            return scene
+        if operation in ("scene_version", "create_scene_version"):
+            library = experiment_snapshots.SnapshotLibrary(self._experiment_store)
+            snapshot = payload.get("snapshot")
+            if not isinstance(snapshot, dict) or not snapshot.get("scene"):
+                snapshot, _ = self._capture_current_snapshot(
+                    {"scene_id": payload.get("scene_id"), "description": payload.get("description")}
+                )
+            created = library.create_version(
+                str(payload.get("scene_id") or ""),
+                snapshot,
+                description=str(payload.get("description") or ""),
+            )
+            created.update({"success": True, "message": "Создана неизменяемая версия сцены"})
+            return created
+        if operation in ("captures_open", "open_capture"):
+            opened = self._capture_registry.open_session()
+            opened["message"] = "Сеанс захвата DisplayTrajectory открыт"
+            return opened
+        if operation in ("captures_list", "list_captures"):
+            capture_id = payload.get("capture_id") or payload.get("id")
+            if capture_id:
+                result = self._capture_registry.list_items(
+                    str(capture_id), after_index=int(payload.get("after_index", 0) or 0)
+                )
+                result["message"] = "Предпросмотры сеанса захвата получены"
+                return result
+            return {
+                "success": True,
+                "sessions": self._capture_registry.list_sessions(),
+                "message": "Сеансы захвата получены",
+            }
+        if operation in ("capture_select", "select_capture"):
+            capture_id = str(payload.get("capture_id") or payload.get("id") or "").strip()
+            if not capture_id:
+                raise ExperimentError("CAPTURE_REQUIRED", "Не указан сеанс захвата", "capture_id")
+            selected = self._capture_registry.select(
+                capture_id,
+                item_index=payload.get("item_index"),
+                item_id=payload.get("item_id"),
+                publisher=payload.get("publisher"),
+            )
+            source = self._experiment_capture_source(selected)
+            return {
+                "success": True,
+                "capture_id": capture_id,
+                "capture": selected,
+                "source_id": str(source["source_id"]),
+                "segments": copy.deepcopy(selected.get("segments") or []),
+                "message": "Конкретный предпросмотр выбран и сохранён источником",
+            }
+        if operation in ("captures_close", "close_capture"):
+            capture_id = str(payload.get("capture_id") or payload.get("id") or "").strip()
+            if not capture_id:
+                raise ExperimentError("CAPTURE_REQUIRED", "Не указан сеанс захвата", "capture_id")
+            closed = self._capture_registry.close_session(capture_id)
+            closed["message"] = "Сеанс захвата закрыт"
+            return closed
+        if operation in ("import_source", "import"):
+            content = payload.get("content")
+            if content is None and payload.get("content_base64"):
+                content = base64.b64decode(str(payload["content_base64"]))
+            if content is None:
+                raise ExperimentError("IMPORT_CONTENT_REQUIRED", "Не передано содержимое импорта", "content")
+            source = experiment_sources.create_source(
+                self._experiment_store,
+                content,
+                fmt=payload.get("format"),
+                origin=str(payload.get("origin") or "upload"),
+                analysis_scene=payload.get("analysis_scene"),
+                origin_scene=payload.get("origin_scene"),
+                kind=str(payload.get("kind") or "import"),
+                metadata=payload.get("metadata"),
+            )
+            parsed = experiment_sources.parse_saved_source(source)
+            return {
+                "success": True,
+                "source_id": source["source_id"],
+                "source": parsed,
+                "format": parsed.get("format"),
+                "has_velocities": parsed.get("has_velocities"),
+                "has_accelerations": parsed.get("has_accelerations"),
+                "unknown_derivatives": parsed.get("unknown_derivatives"),
+                "message": "Источник импортирован; оригинал сохранён без изменений",
+            }
+        if operation in ("sources_list", "list_sources"):
+            result = self._experiment_store.list_sources(
+                limit=int(payload.get("limit", 100) or 100),
+                cursor=payload.get("cursor"),
+                kind=payload.get("kind"),
+            )
+            result.update({"success": True, "message": "Список источников получен"})
+            return result
+        if operation in ("get_source", "source_get"):
+            source_id = str(payload.get("source_id") or payload.get("id") or "").strip()
+            if not source_id:
+                raise ExperimentError("SOURCE_REQUIRED", "Не указан идентификатор источника", "source_id")
+            source = self._experiment_store.get_source(source_id)
+            if source is None:
+                raise ExperimentStoreError("SOURCE_NOT_FOUND", f"Источник '{source_id}' не найден")
+            parsed = experiment_sources.parse_saved_source(source)
+            parsed.update(
+                {
+                    "success": True,
+                    "kind": source.get("kind"),
+                    "origin": source.get("origin"),
+                    "created_at": source.get("created_at"),
+                    "available": source.get("available"),
+                    "metadata": copy.deepcopy((source.get("data") or {}).get("metadata")),
+                    "message": f"Источник '{source_id}' получен",
+                }
+            )
+            return parsed
+        if operation in ("analyze", "analysis_create"):
+            source_ids = payload.get("source_ids") or payload.get("run_ids") or []
+            if isinstance(source_ids, str):
+                source_ids = [source_ids]
+            settings = copy.deepcopy(payload.get("settings") or {})
+            if payload.get("analysis_id"):
+                settings["analysis_id"] = payload["analysis_id"]
+            if payload.get("parent_id"):
+                settings["parent_id"] = payload["parent_id"]
+            if payload.get("experiment_id"):
+                settings["experiment_id"] = payload["experiment_id"]
+            if payload.get("series_id"):
+                settings["series_id"] = payload["series_id"]
+            analysis = experiment_analysis.analyze(
+                source_ids, settings, store=self._experiment_store
+            )
+            analysis["success"] = True
+            analysis["message"] = (
+                f"Анализ '{analysis['analysis_id']}' сформирован без планирования и движения"
+            )
+            return analysis
+        if operation in ("get_analysis", "analysis_get"):
+            analysis_id = str(payload.get("analysis_id") or payload.get("id") or "").strip()
+            if not analysis_id:
+                raise ExperimentError("ANALYSIS_REQUIRED", "Не указан идентификатор анализа", "analysis_id")
+            analysis = self._experiment_store.get_analysis(analysis_id)
+            if analysis is None:
+                raise ExperimentStoreError("ANALYSIS_NOT_FOUND", f"Анализ '{analysis_id}' не найден")
+            analysis = copy.deepcopy(analysis)
+            analysis.update({"success": True, "message": f"Анализ '{analysis_id}' получен"})
+            return analysis
+        if operation in ("analysis_table", "get_analysis_table"):
+            analysis_id = str(payload.get("analysis_id") or payload.get("id") or "").strip()
+            name = str(payload.get("name") or payload.get("table") or "").strip()
+            analysis = self._experiment_store.get_analysis(analysis_id)
+            if analysis is None:
+                raise ExperimentStoreError("ANALYSIS_NOT_FOUND", f"Анализ '{analysis_id}' не найден")
+            table = experiment_analysis.analysis_table(analysis, name)
+            fmt = str(payload.get("format") or "json").lower()
+            if fmt == "csv":
+                content = experiment_analysis.export_analysis_table_csv(analysis, name)
+                return {
+                    "success": True,
+                    "analysis_id": analysis_id,
+                    "name": name,
+                    "format": "csv",
+                    "content": content,
+                    "csv": content,
+                    "message": f"Таблица '{name}' экспортирована в CSV",
+                }
+            return {
+                "success": True,
+                "analysis_id": analysis_id,
+                "name": name,
+                "format": "json",
+                "table": table,
+                "rows": table if isinstance(table, list) else [table],
+                "message": f"Таблица '{name}' получена",
+            }
+        if operation in ("prepare_download", "archive_prepare", "archive_download"):
+            return self._experiment_download_prepare(payload)
+        if operation == "archive":
+            prepared = self._experiment_download_prepare(payload)
+            store = self._experiment_store
+            row = store.connection.execute(
+                "SELECT rel_path FROM transfers WHERE transfer_id=?",
+                (prepared["transfer_id"],),
+            ).fetchone()
+            target = store.artifacts_root / row["rel_path"]
+            content = target.read_bytes()
+            prepared["content_base64"] = base64.b64encode(content).decode("ascii")
+            prepared["size"] = len(content)
+            prepared["sha256"] = hashlib.sha256(content).hexdigest()
+            return prepared
+        if operation in ("list_tasks", "restore_tasks"):
+            tasks = self._experiment_store.list_tasks()
+            return {
+                "success": True,
+                "tasks": tasks,
+                "count": len(tasks),
+                "message": f"Задач в журнале экспериментов: {len(tasks)}",
+            }
+        if operation in ("bind_task", "record_task"):
+            task_id_value = str(payload.get("task_id") or task_id or "").strip()
+            experiment_id = str(payload.get("experiment_id") or "").strip()
+            if not task_id_value or not experiment_id:
+                raise ExperimentError("INVALID_REQUEST", "Нужны task_id и experiment_id", "task_id")
+            task = self._experiment_coordinator.bind_task(
+                task_id_value,
+                experiment_id,
+                series_id=str(payload.get("series_id") or ""),
+                state=str(payload.get("state") or "queued"),
+            )
+            return {"success": True, "task": task, "message": "Связь задачи сохранена"}
+        raise ExperimentError("INVALID_OPERATION", f"Неизвестная операция эксперимента '{operation}'", "operation")
+
+    def _handle_experiment_command(self, request, response):
+        """Обработчик /planning/experiment/command: закрытая операция и строгий JSON."""
+        response.success = False
+        response.code = "INVALID_OPERATION"
+        response.message = "Команда эксперимента не выполнена"
+        response.result_json = "{}"
+        try:
+            operation = str(request.operation or "").strip()
+            version = str(request.version or "1").strip() or "1"
+            allowed_operations = {
+                "parameters", "catalog", "validate", "prepare", "start", "repeat",
+                "resume", "status", "get_status", "cancel", "read", "get_experiment",
+                "list_experiments", "experiments_list", "runs", "list_runs", "run",
+                "get_run", "timeseries", "visualize", "scenes", "list_scenes",
+                "save_scene", "scene_save", "get_scene", "scene_get",
+                "scene_version", "create_scene_version", "captures_open",
+                "open_capture", "captures_list", "list_captures", "capture_select",
+                "select_capture", "captures_close", "close_capture", "import_source",
+                "import", "sources_list", "list_sources", "get_source", "source_get",
+                "analyze", "analysis_create", "get_analysis", "analysis_get",
+                "analysis_table", "get_analysis_table", "prepare_download",
+                "archive_prepare", "archive_download", "archive", "list_tasks",
+                "restore_tasks", "bind_task", "record_task",
+            }
+            if version not in ("1", "iiwa-planner-experiment-v1"):
+                raise ExperimentError(
+                    "UNSUPPORTED_VERSION",
+                    f"Версия команды эксперимента '{version}' не поддерживается",
+                    "version",
+                )
+            if operation not in allowed_operations:
+                raise ExperimentError(
+                    "INVALID_OPERATION",
+                    f"Неизвестная операция эксперимента '{operation}'",
+                    "operation",
+                )
+            try:
+                payload = json.loads(str(request.request_json or "{}") or "{}")
+            except Exception as exc:
+                raise ExperimentError("INVALID_JSON", f"Некорректный JSON запроса: {exc}", "request_json") from exc
+            if not isinstance(payload, dict):
+                raise ExperimentError("INVALID_REQUEST", "Запрос эксперимента должен быть объектом JSON", "request_json")
+            if not payload.get("task_id") and request.task_id:
+                payload["task_id"] = str(request.task_id)
+            result = self._dispatch_experiment_operation(operation, payload, str(request.task_id or ""))
+            if not isinstance(result, dict):
+                result = {"result": result}
+            result.setdefault("success", True)
+            result.setdefault("message", f"Операция '{operation}' выполнена")
+            response.success = bool(result.get("success", True))
+            response.code = str(result.get("code") or ("OK" if response.success else "FAILED"))
+            response.message = self._sanitize_server_text(result.get("message", ""))
+            clean_result = self._sanitize_experiment_payload(result)
+            response.result_json = json.dumps(
+                clean_result, ensure_ascii=False, sort_keys=True, allow_nan=False
+            )
+        except (ExperimentError, ExperimentStoreError, benchmarks.BenchmarkError, PlanningValidationError) as exc:
+            code = str(getattr(exc, "code", "EXPERIMENT_ERROR"))
+            message = self._sanitize_server_text(getattr(exc, "message", str(exc)))
+            field_name = str(getattr(exc, "field", "") or "")
+            response.success = False
+            response.code = code
+            response.message = message
+            error_payload = {"success": False, "code": code, "message": message}
+            if field_name:
+                error_payload["field"] = field_name
+            response.result_json = json.dumps(
+                error_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        except Exception as exc:
+            import traceback
+            self.get_logger().error(
+                "Внутренняя ошибка команды эксперимента: " + traceback.format_exc()
+            )
+            code = "EXPERIMENT_ERROR"
+            message = self._sanitize_server_text(f"Внутренняя ошибка команды эксперимента: {exc}")
+            response.success = False
+            response.code = code
+            response.message = message
+            response.result_json = json.dumps(
+                {"success": False, "code": code, "message": message},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        return response
+
+    def _handle_experiment_chunk(self, request, response):
+        """Обработчик /planning/experiment/chunk: порции до 256 КиБ без путей клиента."""
+        response.success = False
+        response.code = "TRANSFER_ERROR"
+        response.message = "Порционная передача не выполнена"
+        response.status = "failed"
+        response.data = []
+        response.next_offset = 0
+        response.done = False
+        response.size = 0
+        response.sha256 = ""
+        try:
+            direction = str(request.direction or "").strip().lower()
+            transfer_id = str(request.transfer_id or "").strip()
+            offset = int(request.offset)
+            length = int(request.length) if request.length else None
+            if direction == "upload":
+                result = experiment_artifacts.handle_chunk(
+                    self._experiment_store,
+                    direction="upload",
+                    transfer_id=transfer_id,
+                    offset=offset,
+                    data=bytes(request.data or b""),
+                    expected_size=int(request.expected_size) if request.expected_size else None,
+                    expected_sha256=str(request.sha256 or ""),
+                    final=bool(request.final),
+                    ttl_s=float(self._experiment_config.get("transfer_ttl_s") or 3600.0),
+                )
+                response.success = True
+                response.code = "OK"
+                response.message = (
+                    "Загрузка завершена и зарегистрирована"
+                    if result.get("done") else "Порция загрузки принята"
+                )
+                response.status = str(result.get("status") or "open")
+                response.data = []
+                response.next_offset = int(result.get("next_offset", 0))
+                response.done = bool(result.get("done", False))
+                response.size = int(result.get("size", result.get("received", 0)))
+                response.sha256 = str(result.get("sha256") or "")
+            elif direction == "download":
+                result = experiment_artifacts.handle_chunk(
+                    self._experiment_store,
+                    direction="download",
+                    transfer_id=transfer_id,
+                    offset=offset,
+                    data=b"",
+                    length=length,
+                )
+                response.success = True
+                response.code = "OK"
+                response.message = (
+                    "Передача порции завершена" if result.get("done") else "Порция файла передана"
+                )
+                response.status = str(result.get("status") or "open")
+                response.data = list(result.get("data") or b"")
+                response.next_offset = int(result.get("next_offset", 0))
+                response.done = bool(result.get("done", False))
+                response.size = int(result.get("size", 0))
+                response.sha256 = str(result.get("sha256") or "")
+            else:
+                raise ExperimentError(
+                    "INVALID_TRANSFER_DIRECTION",
+                    "Направление передачи должно быть upload или download",
+                    "direction",
+                )
+        except Exception as exc:
+            code = str(getattr(exc, "code", "TRANSFER_ERROR"))
+            message = self._sanitize_server_text(getattr(exc, "message", str(exc)))
+            response.success = False
+            response.code = code
+            response.message = message
+            response.status = "failed"
         return response
 
     # ------------------------------------------------------------------

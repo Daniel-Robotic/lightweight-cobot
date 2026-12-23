@@ -39,9 +39,17 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
         "model": ErrorResponse,
         "description": "Конфликт состояния или блокировка движения",
     },
+    413: {
+        "model": ErrorResponse,
+        "description": "Превышен допустимый размер файла или порции передачи",
+    },
     422: {
         "model": ErrorResponse,
         "description": "Ошибка входных данных",
+    },
+    429: {
+        "model": ErrorResponse,
+        "description": "Превышена квота очереди или хранилища; содержит условия повтора",
     },
     503: {
         "model": ErrorResponse,

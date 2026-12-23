@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <regex>
@@ -16,6 +17,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <Eigen/SVD>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <pluginlib/class_loader.hpp>
@@ -28,6 +30,7 @@
 #include <moveit/planning_scene/planning_scene.hpp>
 #include <moveit/robot_model/joint_model_group.hpp>
 #include <moveit/robot_model/robot_model.hpp>
+#include <moveit/robot_model/revolute_joint_model.hpp>
 #include <moveit/robot_model_loader/robot_model_loader.hpp>
 #include <moveit/robot_state/conversions.hpp>
 #include <moveit/robot_state/robot_state.hpp>
@@ -40,7 +43,10 @@
 #include <iiwa_msgs/msg/planner_info.hpp>
 #include <iiwa_msgs/msg/planner_registry.hpp>
 #include <iiwa_msgs/msg/scene_snapshot.hpp>
+#include <iiwa_msgs/msg/geometry_batch_point.hpp>
+#include <iiwa_msgs/msg/geometry_batch_result.hpp>
 #include <iiwa_msgs/srv/get_planner_registry.hpp>
+#include <iiwa_msgs/srv/evaluate_geometry_batch.hpp>
 #include <iiwa_msgs/srv/get_scene.hpp>
 #include <iiwa_msgs/srv/plan_braking.hpp>
 #include <iiwa_msgs/srv/plan_sequence.hpp>
@@ -242,6 +248,9 @@ public:
     braking_service_ = create_service<iiwa_msgs::srv::PlanBraking>(
         "planning/plan_braking",
         std::bind(&PlanningNative::handlePlanBraking, this, std::placeholders::_1, std::placeholders::_2));
+    geometry_batch_service_ = create_service<iiwa_msgs::srv::EvaluateGeometryBatch>(
+        "planning/evaluate_geometry_batch",
+        std::bind(&PlanningNative::handleEvaluateGeometryBatch, this, std::placeholders::_1, std::placeholders::_2));
 
     buildRegistry();
     registry_publisher_->publish(registry_);
@@ -492,6 +501,208 @@ private:
     response->message = response->success ? "Реестр планировщиков сформирован" :
                                             "Реестр планировщиков пуст: плагины MoveIt не загружены";
     response->registry = registry_;
+  }
+
+  void handleEvaluateGeometryBatch(
+      const std::shared_ptr<iiwa_msgs::srv::EvaluateGeometryBatch::Request> request,
+      std::shared_ptr<iiwa_msgs::srv::EvaluateGeometryBatch::Response> response)
+  {
+    response->success = false;
+    response->code = "INVALID_REQUEST";
+    response->message = "Пакетная оценка геометрии не выполнена";
+    response->chunk_count = 1;
+    if (!group_)
+    {
+      response->code = "INVALID_GROUP";
+      response->message = "Группа планирования отсутствует в модели робота";
+      return;
+    }
+    if (!request->group_name.empty() && request->group_name != group_name_)
+    {
+      response->code = "INVALID_GROUP";
+      response->message = "Запрошена неизвестная группа планирования '" + request->group_name + "'";
+      return;
+    }
+    const double characteristic_length = request->characteristic_length_m > 0.0
+        ? request->characteristic_length_m : 1.0;
+    if (!std::isfinite(characteristic_length) || characteristic_length <= 0.0)
+    {
+      response->code = "INVALID_CHARACTERISTIC_LENGTH";
+      response->message = "Характерная длина якобиана должна быть положительным конечным числом";
+      return;
+    }
+    const double tolerance = request->rank_tolerance > 0.0 ? request->rank_tolerance : 1e-9;
+    const std::vector<std::string> variables = group_->getVariableNames();
+    if (variables.size() != 7)
+    {
+      response->code = "INVALID_GROUP";
+      response->message = "Для пакетной геометрии требуется группа из семи суставов";
+      return;
+    }
+    const std::string link_name = request->link_name.empty() ? pose_link_ : request->link_name;
+    if (!robot_model_->hasLinkModel(link_name))
+    {
+      response->code = "UNKNOWN_LINK";
+      response->message = "Ссылка '" + link_name + "' отсутствует в модели робота";
+      return;
+    }
+    planning_scene::PlanningScene local_scene(robot_model_);
+    const auto& scene_msg = request->planning_scene;
+    const bool empty_scene = scene_msg.world.collision_objects.empty() &&
+        scene_msg.robot_state.attached_collision_objects.empty() &&
+        scene_msg.robot_state.joint_state.name.empty() &&
+        scene_msg.robot_model_name.empty();
+    if (!empty_scene)
+    {
+      std::string scene_error_code;
+      std::string scene_error_message;
+      if (!applySceneSnapshot(local_scene, scene_msg, scene_error_code, scene_error_message))
+      {
+        response->code = scene_error_code;
+        response->message = scene_error_message;
+        return;
+      }
+    }
+    else if (request->snapshot_id.empty())
+    {
+      response->code = "INVALID_SCENE";
+      response->message = "Снимок Planning Scene пуст: отсутствует идентификатор снимка";
+      return;
+    }
+    const moveit::core::LinkModel* link = robot_model_->getLinkModel(link_name);
+    response->results.clear();
+    for (const auto& point : request->points)
+    {
+      std::vector<double> q(7, 0.0);
+      for (std::size_t i = 0; i < 7; ++i)
+      {
+        q[i] = point.positions[i];
+        if (!std::isfinite(q[i]))
+        {
+          response->code = "INVALID_JOINT_POSITIONS";
+          response->message = "Точка содержит нечисловое положение сустава";
+          response->results.clear();
+          return;
+        }
+      }
+      moveit::core::RobotState state(robot_model_);
+      state.setToDefaultValues();
+      state.setJointGroupPositions(group_, q);
+      state.update();
+      Eigen::Isometry3d model_to_link = state.getGlobalLinkTransform(link);
+      Eigen::Isometry3d pose_in_frame = model_to_link;
+      Eigen::Matrix3d rotation_to_frame = Eigen::Matrix3d::Identity();
+      const std::string frame_id = request->frame_id.empty() ? "world" : request->frame_id;
+      if (!frame_id.empty() && frame_id != "world")
+      {
+        bool frame_found = false;
+        const Eigen::Isometry3d frame_transform = state.getFrameTransform(frame_id, &frame_found);
+        if (!frame_found)
+        {
+          response->code = "UNKNOWN_FRAME";
+          response->message = "Фрейм '" + frame_id + "' отсутствует в модели робота";
+          response->results.clear();
+          return;
+        }
+        pose_in_frame = frame_transform.inverse() * model_to_link;
+        rotation_to_frame = frame_transform.linear().inverse();
+      }
+      iiwa_msgs::msg::GeometryBatchResult result;
+      result.tcp_pose.position.x = pose_in_frame.translation().x();
+      result.tcp_pose.position.y = pose_in_frame.translation().y();
+      result.tcp_pose.position.z = pose_in_frame.translation().z();
+      const Eigen::Quaterniond quaternion(pose_in_frame.rotation());
+      result.tcp_pose.orientation.x = quaternion.x();
+      result.tcp_pose.orientation.y = quaternion.y();
+      result.tcp_pose.orientation.z = quaternion.z();
+      result.tcp_pose.orientation.w = quaternion.w();
+      Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(6, static_cast<int>(variables.size()));
+      bool jacobian_ok = true;
+      const auto& active_joints = group_->getActiveJointModels();
+      for (std::size_t column = 0; column < active_joints.size() && column < variables.size(); ++column)
+      {
+        const moveit::core::JointModel* joint = active_joints[column];
+        if (joint->getType() != moveit::core::JointModel::REVOLUTE)
+        {
+          jacobian_ok = false;
+          break;
+        }
+        const auto* revolute = static_cast<const moveit::core::RevoluteJointModel*>(joint);
+          const Eigen::Isometry3d joint_transform = state.getGlobalLinkTransform(joint->getChildLinkModel());
+        const Eigen::Vector3d axis_world = joint_transform.linear() * revolute->getAxis();
+        const Eigen::Vector3d origin_world = joint_transform.translation();
+        const Eigen::Vector3d linear_world = axis_world.cross(model_to_link.translation() - origin_world);
+        const Eigen::Vector3d angular_world = axis_world;
+        jacobian.block<3, 1>(0, static_cast<Eigen::Index>(column)) = rotation_to_frame * linear_world;
+        jacobian.block<3, 1>(3, static_cast<Eigen::Index>(column)) = rotation_to_frame * angular_world;
+      }
+      if (!jacobian_ok)
+      {
+        response->code = "JACOBIAN_FAILED";
+        response->message = "Геометрический якобиан требует только вращательные суставы";
+        response->results.clear();
+        return;
+      }
+      for (int row = 0; row < 6; ++row)
+      {
+        for (int column = 0; column < 7; ++column)
+        {
+          result.jacobian[row * 7 + column] = jacobian(row, column);
+        }
+      }
+      Eigen::MatrixXd normalized = jacobian;
+      normalized.topRows(3) /= characteristic_length;
+      Eigen::JacobiSVD<Eigen::MatrixXd> svd(normalized);
+      const Eigen::VectorXd singular = svd.singularValues();
+      result.singular_values.assign(singular.data(), singular.data() + singular.size());
+      int rank = 0;
+      for (int i = 0; i < singular.size(); ++i)
+      {
+        if (singular(i) > tolerance)
+        {
+          ++rank;
+        }
+      }
+      const bool full_rank = rank == std::min(6, static_cast<int>(normalized.cols()));
+      result.rank = static_cast<uint32_t>(rank);
+      const double min_singular = singular.size() > 0 ? singular(singular.size() - 1) : 0.0;
+      result.condition_number = full_rank && min_singular > tolerance
+          ? singular(0) / min_singular
+          : std::numeric_limits<double>::quiet_NaN();
+      double manipulability = full_rank ? 1.0 : 0.0;
+      if (full_rank)
+      {
+        for (int i = 0; i < std::min(6, static_cast<int>(singular.size())); ++i)
+        {
+          manipulability *= singular(i);
+        }
+      }
+      result.manipulability = manipulability;
+      try
+      {
+        state.updateCollisionBodyTransforms();
+        collision_detection::CollisionRequest collision_request;
+        collision_request.group_name = group_name_;
+        collision_request.distance = true;
+        collision_request.contacts = false;
+        collision_detection::CollisionResult collision_result;
+        local_scene.checkCollision(collision_request, collision_result, state);
+        const double distance = collision_result.distance;
+        result.min_distance = std::isfinite(distance) ? std::max(0.0, distance) : distance;
+        result.collision = bool(collision_result.collision) || result.min_distance <= 1e-9;
+        result.self_collision = local_scene.isStateColliding(state, group_name_, false);
+      }
+      catch (const std::exception&)
+      {
+        result.min_distance = std::numeric_limits<double>::quiet_NaN();
+        result.collision = false;
+        result.self_collision = false;
+      }
+      response->results.push_back(result);
+    }
+    response->success = true;
+    response->code = "OK";
+    response->message = "Пакетная оценка геометрии выполнена на локальной копии снимка";
   }
 
   bool checkSceneConsistency(
@@ -1742,6 +1953,7 @@ private:
   rclcpp::Service<iiwa_msgs::srv::RetimeTrajectory>::SharedPtr retime_service_;
   rclcpp::Service<iiwa_msgs::srv::PlanSequence>::SharedPtr sequence_service_;
   rclcpp::Service<iiwa_msgs::srv::PlanBraking>::SharedPtr braking_service_;
+  rclcpp::Service<iiwa_msgs::srv::EvaluateGeometryBatch>::SharedPtr geometry_batch_service_;
   iiwa_msgs::msg::PlannerRegistry registry_;
   rclcpp::Subscription<iiwa_msgs::msg::SceneSnapshot>::SharedPtr scene_snapshot_subscription_;
   std::mutex scene_mutex_;

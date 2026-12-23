@@ -1,0 +1,11 @@
+# Команда владельцу архивов экспериментов: подготовка, чтение, сцена, анализ,
+# захват, импорт, показ и подготовка передачи. Запрос передаётся строгим JSON.
+string operation
+string task_id
+string version
+string request_json
+---
+bool success
+string code
+string message
+string result_json

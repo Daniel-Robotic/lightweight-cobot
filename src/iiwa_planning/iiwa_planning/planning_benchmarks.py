@@ -74,6 +74,19 @@ DEFAULT_BENCHMARK_PROFILE = {
     }
 }
 
+DEFAULT_EXPERIMENTS_PROFILE = {
+    "storage_root": "~/.local/share/iiwa_experiments",
+    "quota_bytes": 1024 * 1024 * 1024,
+    "reserve_bytes": 64 * 1024 * 1024,
+    "max_import_bytes": 16 * 1024 * 1024,
+    "max_total_runs": 1000,
+    "preparation_ttl_s": 900.0,
+    "transfer_ttl_s": 3600.0,
+    "chunk_bytes": 256 * 1024,
+    "estimated_bytes_per_attempt": 1024 * 1024,
+}
+
+
 CSV_COLUMNS = [
     "series_id",
     "index",
@@ -218,6 +231,28 @@ def _require_positive_int(value: Any, key: str) -> int:
     return result
 
 
+def _require_nonnegative_int(value: Any, key: str) -> int:
+    """Проверяет неотрицательное целое число параметра профиля."""
+    if isinstance(value, bool):
+        raise BenchmarkError(
+            BenchmarkCode.INVALID_PROFILE,
+            f"Параметр профиля '{key}' должен быть целым числом",
+        )
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as exc:
+        raise BenchmarkError(
+            BenchmarkCode.INVALID_PROFILE,
+            f"Параметр профиля '{key}' должен быть целым числом: {value!r}",
+        ) from exc
+    if result < 0:
+        raise BenchmarkError(
+            BenchmarkCode.INVALID_PROFILE,
+            f"Параметр профиля '{key}' не может быть отрицательным",
+        )
+    return result
+
+
 def load_benchmark_profile(path: str | Path | None) -> dict:
     """Загружает и проверяет профиль сравнения планировщиков."""
     data: dict = {}
@@ -293,6 +328,49 @@ def load_benchmark_profile(path: str | Path | None) -> dict:
             BenchmarkCode.INVALID_PROFILE,
             "В профиле бенчмарка не указан способ оценки зазора",
         )
+    raw_experiments = merged.get("experiments")
+    if raw_experiments is None:
+        raw_experiments = {}
+    if not isinstance(raw_experiments, dict):
+        raise BenchmarkError(
+            BenchmarkCode.INVALID_PROFILE,
+            "Секция 'experiments' профиля бенчмарка должна быть объектом",
+        )
+    exp = dict(DEFAULT_EXPERIMENTS_PROFILE)
+    exp.update(raw_experiments)
+    storage_root = str(exp.get("storage_root") or "").strip()
+    if not storage_root:
+        raise BenchmarkError(
+            BenchmarkCode.INVALID_PROFILE,
+            "Каталог архива экспериментов storage_root не должен быть пустым",
+        )
+    chunk_bytes = _require_positive_int(exp.get("chunk_bytes"), "experiments.chunk_bytes")
+    if chunk_bytes > 256 * 1024:
+        raise BenchmarkError(
+            BenchmarkCode.INVALID_PROFILE,
+            "Размер порции experiments.chunk_bytes не может превышать 262144 байт",
+        )
+    experiments = {
+        "storage_root": storage_root,
+        "quota_bytes": _require_positive_int(exp.get("quota_bytes"), "experiments.quota_bytes"),
+        "reserve_bytes": _require_nonnegative_int(exp.get("reserve_bytes"), "experiments.reserve_bytes"),
+        "max_import_bytes": _require_positive_int(exp.get("max_import_bytes"), "experiments.max_import_bytes"),
+        "max_total_runs": _require_nonnegative_int(exp.get("max_total_runs"), "experiments.max_total_runs"),
+        "preparation_ttl_s": _require_finite_positive(exp.get("preparation_ttl_s"), "experiments.preparation_ttl_s"),
+        "transfer_ttl_s": _require_finite_positive(exp.get("transfer_ttl_s"), "experiments.transfer_ttl_s"),
+        "chunk_bytes": chunk_bytes,
+        "estimated_bytes_per_attempt": _require_nonnegative_int(
+            exp.get("estimated_bytes_per_attempt"), "experiments.estimated_bytes_per_attempt"
+        ),
+    }
+    if experiments["reserve_bytes"] >= experiments["quota_bytes"]:
+        raise BenchmarkError(
+            BenchmarkCode.INVALID_PROFILE,
+            "Резерв experiments.reserve_bytes должен быть меньше квоты experiments.quota_bytes",
+        )
+    result["experiments"] = experiments
+    for key, value in experiments.items():
+        result.setdefault(key, value)
     return result
 
 

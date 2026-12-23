@@ -1,0 +1,16 @@
+# Пакетная оценка FK, Якобиана и расстояний на локальной копии снимка сцены.
+# Точки ограничиваются блоками; живая сцена и переданный снимок не изменяются.
+string snapshot_id
+string frame_id
+string link_name
+string group_name
+float64 characteristic_length_m
+float64 rank_tolerance
+moveit_msgs/PlanningScene planning_scene
+GeometryBatchPoint[] points
+---
+bool success
+string code
+string message
+uint32 chunk_count
+GeometryBatchResult[] results

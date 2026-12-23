@@ -9,14 +9,216 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
+import resource
 import sys
 import time
 import traceback
 from pathlib import Path
 
 import numpy as np
+
+
+MOVEIT_TIMED_OUT = -6
+MOVEIT_GOAL_STATE_INVALID = -27
+
+
+def classify_moveit_error(code_value: int, message: str = "") -> dict:
+    """Различает TIMED_OUT (−6) и GOAL_STATE_INVALID (−27) MoveIt Jazzy."""
+    code = int(code_value)
+    if code == MOVEIT_TIMED_OUT:
+        return {
+            "outcome": "TIMEOUT",
+            "code": "PLANNER_TIMEOUT",
+            "moveit_code": code,
+            "timed_out": True,
+            "goal_state_invalid": False,
+            "message": "Планировщик не уложился в отведённый бюджет времени (TIMED_OUT)",
+        }
+    if code == MOVEIT_GOAL_STATE_INVALID:
+        return {
+            "outcome": "FAILED",
+            "code": "GOAL_STATE_INVALID",
+            "moveit_code": code,
+            "timed_out": False,
+            "goal_state_invalid": True,
+            "message": "Целевое состояние недопустимо для планирования (GOAL_STATE_INVALID)",
+        }
+    return {
+        "outcome": "FAILED",
+        "code": "PLANNING_FAILED",
+        "moveit_code": code,
+        "timed_out": False,
+        "goal_state_invalid": False,
+        "message": _error_text(code),
+    }
+
+
+def resolve_execution_budgets(
+    requested_planning_s: float | None,
+    *,
+    profile_planning_s: float | None,
+    plugin_internal_limit_s: float | None,
+    timeout_s: float | None,
+) -> dict:
+    """Сохраняет раздельно бюджет запроса, лимит профиля/плагина и таймаут."""
+    requested = (
+        float(requested_planning_s)
+        if requested_planning_s is not None and float(requested_planning_s) > 0.0
+        else None
+    )
+    internal = (
+        float(plugin_internal_limit_s)
+        if plugin_internal_limit_s is not None and float(plugin_internal_limit_s) > 0.0
+        else None
+    )
+    profile = (
+        float(profile_planning_s)
+        if profile_planning_s is not None and float(profile_planning_s) > 0.0
+        else None
+    )
+    timeout = (
+        float(timeout_s)
+        if timeout_s is not None and float(timeout_s) > 0.0
+        else None
+    )
+    if internal is None:
+        internal = profile
+    if requested is not None:
+        effective = requested
+    elif profile is not None:
+        effective = profile
+    else:
+        effective = 2.0
+    if internal is not None:
+        effective = min(effective, internal)
+    if timeout is not None:
+        effective = min(effective, timeout)
+    return {
+        "requested_planning_s": requested,
+        "profile_planning_s": profile,
+        "plugin_internal_limit_s": internal,
+        "timeout_s": timeout,
+        "effective_planning_time_s": float(effective),
+        "priority_rule": (
+            "явный бюджет запроса ограничивается внутренним лимитом плагина "
+            "и внешним таймаутом процесса; фактические ограничения фиксируются отдельно"
+        ),
+    }
+
+
+def collect_process_resources() -> dict:
+    """Возвращает процессорное время и пик резидентной памяти процесса."""
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return {
+        "scope": "process_self",
+        "units": {"cpu": "с", "memory": "МБ"},
+        "user_cpu_s": float(usage.ru_utime),
+        "system_cpu_s": float(usage.ru_stime),
+        "total_cpu_s": float(usage.ru_utime + usage.ru_stime),
+        "peak_rss_mb": float(usage.ru_maxrss) / 1024.0,
+        "children_user_cpu_s": float(children.ru_utime),
+        "children_system_cpu_s": float(children.ru_stime),
+        "children_peak_rss_mb": float(children.ru_maxrss) / 1024.0,
+    }
+
+
+def make_stage_record(
+    stage: str,
+    status: str,
+    *,
+    started_at: float | None = None,
+    finished_at: float | None = None,
+    code: str = "",
+    message: str = "",
+    details: dict | None = None,
+) -> dict:
+    """Формирует запись этапа с монотонными границами и длительностью."""
+    duration = (
+        max(0.0, float(finished_at) - float(started_at))
+        if started_at is not None and finished_at is not None
+        else None
+    )
+    return {
+        "stage": str(stage),
+        "status": str(status),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_s": duration,
+        "code": str(code),
+        "message": str(message),
+        "details": copy.deepcopy(details or {}),
+    }
+
+
+def classify_termination(
+    returncode: int | None,
+    *,
+    cancelled: bool = False,
+    timed_out: bool = False,
+    elapsed_s: float | None = None,
+    timeout_s: float | None = None,
+) -> dict:
+    """Классифицирует прекращение процесса отдельно от отказа планировщика."""
+    if cancelled:
+        return {
+            "outcome": "CANCELLED",
+            "code": "CANCELLED",
+            "timed_out": False,
+            "cancelled": True,
+            "aborted": False,
+            "planning_time_s": elapsed_s,
+            "message": "Рабочий процесс планирования отменён пользователем",
+        }
+    if timed_out:
+        return {
+            "outcome": "TIMEOUT",
+            "code": "PLANNER_TIMEOUT",
+            "timed_out": True,
+            "cancelled": False,
+            "aborted": False,
+            "planning_time_s": float(timeout_s) if timeout_s is not None else elapsed_s,
+            "message": (
+                "Рабочий процесс остановлен по внешнему таймауту"
+                + (f" {float(timeout_s):.3f} с" if timeout_s is not None else "")
+            ),
+        }
+    if returncode is not None and int(returncode) != 0:
+        return {
+            "outcome": "ABORTED",
+            "code": "WORKER_TERMINATED",
+            "timed_out": False,
+            "cancelled": False,
+            "aborted": True,
+            "planning_time_s": None,
+            "message": f"Рабочий процесс аварийно завершился с кодом {int(returncode)}",
+        }
+    return {
+        "outcome": "FAILED",
+        "code": "PLANNING_FAILED",
+        "timed_out": False,
+        "cancelled": False,
+        "aborted": False,
+        "planning_time_s": elapsed_s,
+        "message": "Рабочий процесс завершился без подтверждённого результата",
+    }
+
+
+def write_local_params_file(path: str | Path, node_name: str, parameters: dict) -> Path:
+    """Пишет локальную копию параметров узла, не изменяя исходный словарь."""
+    import yaml
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {str(node_name): {"ros__parameters": copy.deepcopy(parameters)}}
+    target.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=True),
+        encoding="utf-8",
+    )
+    return target
 
 
 def _parse_args(argv: list[str]) -> dict:
@@ -53,8 +255,8 @@ def _serialize(temp_path: Path, message) -> None:
 def _error_text(code_value: int) -> str:
     """Возвращает русское пояснение кода ошибки MoveIt."""
     mapping = {
-        -27: "планировщик не уложился в отведённое время",
-        -6: "планировщик не смог построить траекторию",
+        -27: "целевое состояние недопустимо для планирования (GOAL_STATE_INVALID)",
+        -6: "планировщик не уложился в отведённое время (TIMED_OUT)",
         -2: "запрос недопустим или путь заблокирован для выбранного планировщика",
         -17: "недопустимое начальное состояние робота",
         -3: "неизвестная группа планирования",
@@ -133,10 +335,63 @@ def _make_state(model, group_name: str, joints: list[float]):
 
 def run_worker(args: dict) -> int:
     """Инициализирует MoveItPy, сообщает готовность и выполняет план."""
+    process_started = time.monotonic()
     request_path = Path(args["request"])
     result_path = Path(args["result"])
     trajectory_path = Path(args["trajectory"])
-    request = json.loads(request_path.read_text(encoding="utf-8"))
+    stages: dict = {}
+    timings: dict = {}
+    result = {
+        "schema_version": "1",
+        "success": False,
+        "outcome": "FAILED",
+        "code": "PLANNING_FAILED",
+        "message": "Планирование не выполнено",
+        "timed_out": False,
+        "cancelled": False,
+        "aborted": False,
+        "goal_state_invalid": False,
+        "planning_time": None,
+        "points": 0,
+        "stages": stages,
+        "timings": timings,
+        "resources": {},
+        "request_parameters": {},
+        "passed_parameters": {},
+        "normalization": {
+            "status": "not_run",
+            "reason": "нормализация TOTG выполняется владельцем архива после исходного ответа",
+        },
+        "analysis": {
+            "status": "not_run",
+            "reason": "анализ готового пути выполняется отдельно и не создаёт времени поиска",
+        },
+    }
+    prepare_started = time.monotonic()
+    try:
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        result["code"] = "INVALID_WORKER_REQUEST"
+        result["message"] = f"Не удалось прочитать запрос рабочего процесса: {exc}"
+        result["outcome"] = "FAILED"
+        stages["prepare"] = make_stage_record(
+            "prepare", "failed", started_at=prepare_started,
+            finished_at=time.monotonic(), code=result["code"], message=result["message"],
+        )
+        result["stages"] = stages
+        result["resources"] = collect_process_resources()
+        result_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        return 1
+    result["request_parameters"] = copy.deepcopy(
+        request.get("requested_parameters")
+        or request.get("parameters")
+        or {}
+    )
+    result["passed_parameters"] = copy.deepcopy(
+        request.get("effective_parameters")
+        or request.get("passed_parameters")
+        or {}
+    )
 
     import subprocess
 
@@ -157,14 +412,6 @@ def run_worker(args: dict) -> int:
     start_joints = [float(value) for value in request["start_joints"]]
     timeout = float(request.get("timeout", 0.0) or 0.0)
 
-    result = {
-        "success": False,
-        "code": utils.PlanningCode.PLANNING_FAILED,
-        "message": "Планирование не выполнено",
-        "timed_out": False,
-        "planning_time": 0.0,
-        "points": 0,
-    }
     publisher_process = None
     rclpy.init()
     moveit = None
@@ -230,30 +477,65 @@ def run_worker(args: dict) -> int:
         params.planning_attempts = int(goal_msg.planning_attempts) if goal_msg.planning_attempts > 0 else 1
         params.max_velocity_scaling_factor = float(goal_msg.velocity_scaling or 0.3)
         params.max_acceleration_scaling_factor = float(goal_msg.acceleration_scaling or 0.3)
+        result["passed_parameters"] = {
+            **result.get("passed_parameters", {}),
+            "pipeline": pipeline,
+            "planner_id": planner_id,
+            "planning_time_s": float(params.planning_time),
+            "planning_attempts": int(params.planning_attempts),
+            "velocity_scaling": float(params.max_velocity_scaling_factor),
+            "acceleration_scaling": float(params.max_acceleration_scaling_factor),
+            "timeout_s": timeout,
+        }
+        prepare_finished = time.monotonic()
+        timings["prepare_s"] = prepare_finished - prepare_started
+        stages["prepare"] = make_stage_record(
+            "prepare", "ok", started_at=prepare_started, finished_at=prepare_finished,
+        )
 
         print("READY", flush=True)
         line = sys.stdin.readline()
         if line.strip() != "GO":
+            result["cancelled"] = True
+            result["outcome"] = "CANCELLED"
+            result["code"] = "CANCELLED"
+            result["message"] = "Рабочий процесс отменён до вызова планирования"
+            stages["plan"] = make_stage_record(
+                "plan", "cancelled", code="CANCELLED", message=result["message"],
+            )
+            stages["transfer"] = make_stage_record(
+                "transfer", "skipped", code="CANCELLED", message="Вызов планирования отменён",
+            )
             print("CANCELLED", flush=True)
             return 2
 
-        start_time = time.monotonic()
+        plan_started = time.monotonic()
         plan_result = component.plan(single_plan_parameters=params, planning_scene=scene)
-        elapsed = time.monotonic() - start_time
-        result["planning_time"] = elapsed
+        elapsed = time.monotonic() - plan_started
+        result["planning_time"] = float(elapsed)
+        timings["plan_s"] = float(elapsed)
+        result["analysis"] = {
+            "status": "skipped",
+            "reason": "анализ выполняется отдельно и не изменяет время поиска plan()",
+            "planning_time_s_created": False,
+        }
+        stages["analysis"] = make_stage_record(
+            "analysis", "not_run", code="ANALYSIS_OUT_OF_SEARCH_SCOPE",
+            message="Анализ выполняется владельцем архива и не создаёт времени поиска",
+        )
         if not plan_result:
             code_value = -1
             try:
                 code_value = int(plan_result.error_code.val)
             except Exception:
                 pass
+            failure = classify_moveit_error(code_value)
             result["success"] = False
-            result["code"] = (
-                utils.PlanningCode.PLANNER_TIMEOUT
-                if code_value == -27
-                else utils.PlanningCode.PLANNING_FAILED
-            )
-            result["timed_out"] = code_value == -27
+            result["outcome"] = failure["outcome"]
+            result["code"] = failure["code"]
+            result["moveit_code"] = int(code_value)
+            result["timed_out"] = bool(failure["timed_out"])
+            result["goal_state_invalid"] = bool(failure["goal_state_invalid"])
             detail = ""
             try:
                 detail = str(plan_result.error_code.message or "").strip()
@@ -261,28 +543,88 @@ def run_worker(args: dict) -> int:
                 detail = ""
             result["message"] = (
                 f"Планировщик '{pipeline}/{planner_id}' не построил траекторию: "
-                f"{_error_text(code_value)} (код MoveIt {code_value})"
+                f"{failure['message']} (код MoveIt {code_value})"
                 + (f": {detail}" if detail else "")
             )
-        else:
-            trajectory_msg = plan_result.trajectory.get_robot_trajectory_msg()
-            _serialize(trajectory_path, trajectory_msg)
-            points = len(trajectory_msg.joint_trajectory.points)
-            result["success"] = True
-            result["code"] = utils.PlanningCode.OK
-            result["message"] = (
-                f"План построен планировщиком '{pipeline}/{planner_id}' "
-                f"({points} точек за {elapsed:.3f} с)"
+            stages["plan"] = make_stage_record(
+                "plan", "timeout" if result["timed_out"] else "failed",
+                started_at=plan_started, finished_at=time.monotonic(),
+                code=result["code"], message=result["message"],
+                details={"moveit_code": int(code_value)},
             )
-            result["points"] = points
+            stages["transfer"] = make_stage_record(
+                "transfer", "not_run", code=result["code"],
+                message="Траектория не получена: передача не выполнялась",
+            )
+        else:
+            transfer_started = time.monotonic()
+            try:
+                trajectory_msg = plan_result.trajectory.get_robot_trajectory_msg()
+                _serialize(trajectory_path, trajectory_msg)
+                transfer_finished = time.monotonic()
+                points = len(trajectory_msg.joint_trajectory.points)
+                result["success"] = True
+                result["outcome"] = "SUCCESS"
+                result["code"] = utils.PlanningCode.OK
+                result["message"] = (
+                    f"План построен планировщиком '{pipeline}/{planner_id}' "
+                    f"({points} точек за {elapsed:.3f} с)"
+                )
+                result["points"] = points
+                result["raw_trajectory_file"] = str(trajectory_path)
+                stages["plan"] = make_stage_record(
+                    "plan", "ok", started_at=plan_started, finished_at=transfer_started,
+                    details={"moveit_code": 1, "points": points},
+                )
+                stages["transfer"] = make_stage_record(
+                    "transfer", "ok", started_at=transfer_started,
+                    finished_at=transfer_finished, details={"points": points},
+                )
+                timings["transfer_s"] = transfer_finished - transfer_started
+            except Exception as exc:
+                result["success"] = False
+                result["outcome"] = "FAILED"
+                result["code"] = "TRANSFER_FAILED"
+                result["message"] = f"Не удалось передать исходную траекторию: {exc}"
+                stages["plan"] = make_stage_record(
+                    "plan", "ok", started_at=plan_started, finished_at=transfer_started,
+                )
+                stages["transfer"] = make_stage_record(
+                    "transfer", "failed", started_at=transfer_started,
+                    finished_at=time.monotonic(), code=result["code"],
+                    message=result["message"],
+                )
     except utils.PlanningValidationError as exc:
         result["success"] = False
+        result["outcome"] = "FAILED"
         result["code"] = exc.code
         result["message"] = exc.message
+        if "prepare" not in stages:
+            stages["prepare"] = make_stage_record(
+                "prepare", "failed", started_at=prepare_started,
+                finished_at=time.monotonic(), code=exc.code, message=exc.message,
+            )
+        stages.setdefault(
+            "plan",
+            make_stage_record("plan", "not_run", code=exc.code, message=exc.message),
+        )
     except Exception as exc:
         result["success"] = False
+        result["outcome"] = "FAILED"
         result["code"] = "PLANNING_FAILED"
-        result["message"] = f"Ошибка рабочего процесса планирования: {exc}\n{traceback.format_exc(limit=3)}"
+        result["message"] = (
+            f"Ошибка рабочего процесса планирования: {exc}\n"
+            f"{traceback.format_exc(limit=3)}"
+        )
+        if "prepare" not in stages:
+            stages["prepare"] = make_stage_record(
+                "prepare", "failed", started_at=prepare_started,
+                finished_at=time.monotonic(), code=result["code"], message=result["message"],
+            )
+        stages.setdefault(
+            "plan",
+            make_stage_record("plan", "failed", code=result["code"], message=result["message"]),
+        )
     finally:
         if publisher_process is not None:
             try:
@@ -293,7 +635,43 @@ def run_worker(args: dict) -> int:
                     publisher_process.kill()
                 except Exception:
                     pass
-        result_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        result["resources"] = collect_process_resources()
+        process_finished = time.monotonic()
+        stages["process"] = make_stage_record(
+            "process", "ok", started_at=process_started, finished_at=process_finished,
+            details={"outcome": result.get("outcome", "")},
+        )
+        stages.setdefault(
+            "analysis",
+            make_stage_record(
+                "analysis", "not_run",
+                message="Анализ выполняется отдельно и не создаёт времени поиска",
+            ),
+        )
+        stages.setdefault(
+            "write", make_stage_record("write", "in_progress"),
+        )
+        result["stages"] = stages
+        timings["process_s"] = process_finished - process_started
+        result["timings"] = timings
+        write_started = time.monotonic()
+        # Первая запись измеряет стоимость записи; итоговая запись содержит её длительность.
+        result_path.write_text(
+            json.dumps(result, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        write_finished = time.monotonic()
+        stages["write"] = make_stage_record(
+            "write", "ok", started_at=write_started, finished_at=write_finished,
+        )
+        timings["write_s"] = write_finished - write_started
+        try:
+            result_path.write_text(
+                json.dumps(result, ensure_ascii=False, sort_keys=True),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
         try:
             if moveit is not None:
                 moveit.shutdown()
@@ -305,7 +683,6 @@ def run_worker(args: dict) -> int:
             pass
     print("DONE", flush=True)
     return 0
-
 
 def main() -> None:
     """Точка входа рабочего процесса."""

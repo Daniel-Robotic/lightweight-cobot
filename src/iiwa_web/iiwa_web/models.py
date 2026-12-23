@@ -1150,3 +1150,337 @@ class TaskCancelRequest(ApiModel):
             "Motion Manager, а не прямой командой контроллеру"
         ),
     )
+
+
+class ExperimentTaskModel(ApiModel):
+    """Одна технологическая задача эксперимента: старт и цель на снимке сцены.
+
+    Углы и положения суставов заданы в радианах [рад], координаты и допуски — в метрах [м].
+    """
+
+    operation_id: str = Field("", description="Идентификатор технологической операции")
+    case_id: str = Field("", description="Идентификатор варианта условий case_id")
+    start: list[float] = Field(
+        ..., min_length=7, max_length=7,
+        description="Начальные положения joint1…joint7 [рад]",
+    )
+    goal: Optional[dict] = Field(None, description="Вложенная цель {type, joints|target|name, frame_id}")
+    goal_type: Optional[Literal["joints", "pose", "named"]] = Field(
+        None, description="Плоский тип цели: joints, pose или named"
+    )
+    joints: Optional[list[float]] = Field(
+        None, min_length=7, max_length=7, description="Целевые положения joint1…joint7 [рад]"
+    )
+    target: Optional[PoseInput] = Field(None, description="Декартова цель TCP [м, рад]")
+    name: Optional[str] = Field(None, min_length=1, description="Имя именованной цели")
+    frame_id: Optional[str] = Field(
+        None, min_length=1, description="Фрейм пространственной цели (обязателен для pose)"
+    )
+    expected_scene_version: Optional[str] = Field(
+        None, description="Ожидаемая неизменяемая версия снимка сцены"
+    )
+    expected_revision: Optional[int] = Field(None, ge=0, description="Ожидаемая ревизия сцены")
+    expected_epoch: Optional[int] = Field(None, ge=0, description="Ожидаемая эпоха мира")
+    group_name: str = Field("iiwa_arm", description="Группа планирования")
+    pose_link: str = Field("tool0", description="Ссылка инструмента/TCP")
+    metadata: dict = Field(default_factory=dict, description="Дополнительные сведения задачи")
+
+    @model_validator(mode="after")
+    def _check_task_goal(self):
+        if self.goal is not None and any(
+            value is not None for value in (self.goal_type, self.joints, self.target, self.name, self.frame_id)
+        ):
+            raise ValueError("Нельзя одновременно задавать goal и плоские поля цели")
+        if self.goal is None:
+            if self.goal_type is None:
+                raise ValueError("Не задан тип цели goal_type")
+            if self.goal_type == "joints":
+                if self.joints is None or len(self.joints) != 7:
+                    raise ValueError("Для цели joints требуется семь положений суставов")
+            elif self.goal_type == "pose":
+                if self.target is None:
+                    raise ValueError("Для цели pose требуется target")
+                if not self.frame_id:
+                    raise ValueError("Для пространственной цели pose обязателен frame_id")
+            else:
+                if not self.name:
+                    raise ValueError("Для цели named требуется имя name")
+        return self
+
+
+class ExperimentRequestModel(ApiModel):
+    """Запрос подготовки или запуска эксперимента без исполнения движения.
+
+    Все длины в метрах, углы и положения суставов в радианах, время в секундах.
+    Явные пары planners pipeline/planner_id обязательны; auto запрещён.
+    """
+
+    schema_version: str = Field("1", description="Версия контракта запроса эксперимента")
+    tasks: Optional[list[ExperimentTaskModel]] = Field(
+        None, min_length=1, description="Список задач эксперимента"
+    )
+    planners: Optional[list[str]] = Field(
+        None,
+        description="Явный список пар pipeline/planner_id (например ompl/RRTConnect)",
+    )
+    plan: Optional[dict] = Field(
+        None, description="Готовый PreparedPlan из POST /validate для постановки"
+    )
+    repeats: int = Field(1, ge=1, description="Число внешних повторов каждого варианта")
+    parameters: dict = Field(
+        default_factory=dict,
+        description="Общие параметры и параметры, адресованные парам pipeline/planner_id",
+    )
+    variants: Optional[list[dict]] = Field(
+        None, description="Явный список наборов параметров"
+    )
+    grid: Optional[dict] = Field(
+        None, description="Сетка значений факторов: ось → непустой список значений"
+    )
+    analysis: dict = Field(default_factory=dict, description="Настройки анализа")
+    preparation_id: Optional[str] = Field(
+        None, description="Идентификатор ранее подготовленного плана"
+    )
+    fingerprint: Optional[str] = Field(None, description="Ожидаемый отпечаток плана SHA-256")
+    experiment_id: Optional[str] = Field(None, description="Желаемый идентификатор эксперимента")
+    warmup: Optional[int] = Field(None, ge=0, description="Число прогревочных запусков")
+    order_seed: Optional[int] = Field(
+        None, description="Отдельное зерно перестановки порядка слотов"
+    )
+    parent_id: Optional[str] = Field(None, description="Родительский эксперимент")
+    start: Optional[list[float]] = Field(
+        None, min_length=7, max_length=7, description="Плоское стартовое состояние joint1…joint7 [рад]"
+    )
+    goal_type: Optional[Literal["joints", "pose", "named"]] = Field(
+        None, description="Плоский тип цели единственной задачи"
+    )
+    joints: Optional[list[float]] = Field(
+        None, min_length=7, max_length=7, description="Плоские целевые положения [рад]"
+    )
+    target: Optional[PoseInput] = Field(None, description="Плоская декартова цель TCP [м, рад]")
+    name: str = Field("", description="Название эксперимента или имя именованной цели")
+    frame_id: Optional[str] = Field(
+        None, min_length=1, description="Фрейм пространственной цели (обязателен для pose)"
+    )
+    expected_scene_version: Optional[str] = Field(
+        None, description="Ожидаемая версия снимка сцены"
+    )
+    expected_revision: Optional[int] = Field(None, ge=0, description="Ожидаемая ревизия сцены")
+    expected_epoch: Optional[int] = Field(None, ge=0, description="Ожидаемая эпоха мира")
+    operation_id: Optional[str] = Field(None, description="Идентификатор операции единственной задачи")
+    case_id: Optional[str] = Field(None, description="Идентификатор условий единственной задачи")
+    metadata: dict = Field(default_factory=dict, description="Метаданные эксперимента")
+    description: str = Field("", description="Описание эксперимента")
+    tags: list[str] = Field(default_factory=list, description="Теги эксперимента")
+
+    @field_validator("planners")
+    @classmethod
+    def _check_planners(cls, values):
+        if values is None:
+            return values
+        cleaned = [str(item).strip() for item in values]
+        if not cleaned:
+            raise ValueError("Список планировщиков не должен быть пустым")
+        if any("/" not in item or item.count("/") != 1 for item in cleaned):
+            raise ValueError("Каждый планировщик должен быть задан явной парой pipeline/planner_id")
+        if any(part.strip().lower() == "auto" for item in cleaned for part in item.split("/")):
+            raise ValueError("Автоматический выбор планировщика 'auto' запрещён")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("Список планировщиков содержит дубликаты")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _check_experiment_request(self):
+        if self.variants is not None and self.grid is not None:
+            raise ValueError("Нельзя одновременно задавать variants и grid")
+        flat_fields = any(
+            value is not None
+            for value in (
+                self.start, self.goal_type, self.joints, self.target,
+            )
+        )
+        if self.tasks is not None and flat_fields:
+            raise ValueError("Нельзя одновременно задавать tasks и плоские поля единственной задачи")
+        if self.preparation_id is None and self.plan is None and not self.planners:
+            raise ValueError("Не задан явный список планировщиков pipeline/planner_id")
+        if self.tasks is None and self.preparation_id is None and self.plan is None:
+            if self.start is None:
+                raise ValueError("Не задано стартовое состояние start")
+            if self.goal_type is None:
+                raise ValueError("Для плоской задачи требуется тип цели goal_type")
+            if self.goal_type == "pose" and not self.frame_id:
+                raise ValueError("Для пространственной цели pose обязателен frame_id")
+            if self.goal_type == "named" and not self.name:
+                raise ValueError("Для цели named требуется имя name")
+        return self
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "schema_version": "1",
+                "tasks": [
+                    {
+                        "operation_id": "op_home_work",
+                        "case_id": "case_a",
+                        "start": [0.0, 0.2, -0.1, 0.3, 0.1, -0.2, 0.0],
+                        "goal": {"type": "joints", "joints": [0.1, 0.3, -0.2, 0.4, 0.2, -0.1, 0.0]},
+                    }
+                ],
+                "planners": ["ompl/RRTConnect"],
+                "repeats": 2,
+                "parameters": {"planning_budget_s": 2.0, "velocity_scaling": 0.4},
+            }
+        },
+    )
+
+
+class ExperimentValidateRequest(ApiModel):
+    """Тело POST /validate: запрос подготовки либо ссылка на сохранённую подготовку."""
+
+    request: Optional[ExperimentRequestModel] = Field(
+        None, description="Полный запрос эксперимента"
+    )
+    preparation_id: Optional[str] = Field(
+        None, description="Идентификатор сохранённой подготовки"
+    )
+
+
+class SceneSaveRequest(ApiModel):
+    """Сохранение подтверждённой сцены в библиотеку."""
+
+    name: str = Field(..., min_length=1, description="Имя сцены")
+    description: str = Field("", description="Описание сцены")
+    scene_id: Optional[str] = Field(None, description="Внутренний идентификатор сцены")
+    snapshot: Optional[dict] = Field(
+        None, description="Готовый подтверждённый снимок; при отсутствии фиксируется текущая сцена"
+    )
+
+
+class SceneVersionRequest(ApiModel):
+    """Создание новой неизменяемой версии сцены."""
+
+    description: str = Field("", description="Описание новой версии сцены")
+    snapshot: Optional[dict] = Field(
+        None, description="Подтверждённый снимок; при отсутствии фиксируется текущая сцена"
+    )
+
+
+class RepeatRequest(ApiModel):
+    """Замены при повторе эксперимента из сохранённого шаблона."""
+
+    planners: Optional[list[str]] = Field(
+        None, min_length=1, description="Новый явный список pipeline/planner_id"
+    )
+    repeats: Optional[int] = Field(None, ge=1, description="Новое число повторов")
+    parameters: Optional[dict] = Field(None, description="Замены параметров")
+    variants: Optional[list[dict]] = Field(None, description="Новый список вариантов")
+    grid: Optional[dict] = Field(None, description="Новая сетка факторов")
+    analysis: Optional[dict] = Field(None, description="Настройки анализа")
+    name: Optional[str] = Field(None, description="Название нового эксперимента")
+    description: Optional[str] = Field(None, description="Описание нового эксперимента")
+    tags: Optional[list[str]] = Field(None, description="Теги нового эксперимента")
+    metadata: Optional[dict] = Field(None, description="Метаданные нового эксперимента")
+    expected_scene_version: Optional[str] = Field(
+        None, description="Новая архивная версия сцены для повтора"
+    )
+
+    @field_validator("planners")
+    @classmethod
+    def _check_repeat_planners(cls, values):
+        if values is None:
+            return values
+        cleaned = [str(item).strip() for item in values]
+        if any(item.count("/") != 1 or "auto" in [p.lower() for p in item.split("/")] for item in cleaned):
+            raise ValueError("Планировщики повтора должны быть явными парами pipeline/planner_id без auto")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("Список планировщиков содержит дубликаты")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _check_repeat_variants(self):
+        if self.variants is not None and self.grid is not None:
+            raise ValueError("Нельзя одновременно задавать variants и grid")
+        return self
+
+
+class ResumeRequest(ApiModel):
+    """Продолжение эксперимента с проверкой отпечатка условий."""
+
+    expected_fingerprint: Optional[str] = Field(
+        None, description="Ожидаемый SHA-256 отпечаток условий"
+    )
+    overrides: Optional[dict] = Field(
+        None, description="Замены условий запрещены; передача непустого объекта отклоняется"
+    )
+
+
+class CaptureSelectRequest(ApiModel):
+    """Выбор конкретного предпросмотра из сеанса захвата."""
+
+    item_index: Optional[int] = Field(None, ge=0, description="Индекс предпросмотра в сеансе")
+    item_id: Optional[str] = Field(None, description="Идентификатор предпросмотра")
+    publisher: Optional[str] = Field(
+        None, description="Явный издатель при нескольких издателях в сеансе"
+    )
+
+
+class ImportSourceRequest(ApiModel):
+    """Импорт внешнего JSON/CSV источника без исполнения движения."""
+
+    content: Optional[str] = Field(None, description="Текстовое содержимое CSV или JSON (UTF-8)")
+    content_base64: Optional[str] = Field(None, description="Содержимое файла в base64")
+    format: Optional[Literal["json", "csv"]] = Field(None, description="Формат файла")
+    origin: str = Field("upload", description="Происхождение файла")
+    kind: str = Field("import", description="Тип источника")
+    analysis_scene: Optional[dict] = Field(
+        None, description="Отдельная сцена последующего анализа"
+    )
+    origin_scene: Optional[dict] = Field(None, description="Сцена происхождения траектории")
+    metadata: Optional[dict] = Field(None, description="Дополнительные сведения")
+
+    @model_validator(mode="after")
+    def _check_content(self):
+        if self.content is None and self.content_base64 is None:
+            raise ValueError("Требуется content или content_base64")
+        return self
+
+
+class AnalyzeRequest(ApiModel):
+    """Запрос анализа сохранённых попыток или внешних источников."""
+
+    source_ids: Optional[list[str]] = Field(
+        None, min_length=1, description="Идентификаторы попыток run_id и/или источников"
+    )
+    run_ids: Optional[list[str]] = Field(
+        None, min_length=1, description="Псевдоним source_ids для попыток"
+    )
+    settings: dict = Field(default_factory=dict, description="Настройки и пороги анализа")
+    analysis_id: Optional[str] = Field(None, description="Идентификатор анализа")
+    parent_id: Optional[str] = Field(None, description="Родительский анализ")
+    experiment_id: Optional[str] = Field(None, description="Связь с экспериментом")
+    series_id: Optional[str] = Field(None, description="Связь с серией")
+
+    @model_validator(mode="after")
+    def _check_sources(self):
+        if not self.source_ids and not self.run_ids:
+            raise ValueError("Укажите source_ids или run_ids")
+        return self
+
+
+class VisualizeRequest(ApiModel):
+    """Повторный показ сохранённой траектории в RViz без исполнения."""
+
+    version: Literal["raw", "normalized"] = Field(
+        "raw", description="Версия траектории: raw или normalized"
+    )
+    speed_factor: float = Field(
+        1.0, gt=0.0, le=10.0, description="Коэффициент скорости анимации (0,5 удваивает длительность)"
+    )
+    repeat: bool = Field(False, description="Повторять показ")
+    show_tcp: bool = Field(False, description="Показать отдельные маркеры пути TCP")
+
+    @field_validator("speed_factor")
+    @classmethod
+    def _check_speed(cls, value: float) -> float:
+        return _finite(value, "speed_factor")

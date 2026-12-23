@@ -1,0 +1,20 @@
+# Порционная передача файла эксперимента до 256 КиБ за вызов.
+# direction: upload или download; offset и length проверяются строго.
+string direction
+string transfer_id
+uint64 offset
+uint64 length
+uint8[] data
+uint64 expected_size
+string sha256
+bool final
+---
+bool success
+string code
+string message
+string status
+uint8[] data
+uint64 next_offset
+bool done
+uint64 size
+string sha256

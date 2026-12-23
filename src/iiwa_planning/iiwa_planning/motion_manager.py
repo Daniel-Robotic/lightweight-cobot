@@ -83,6 +83,7 @@ from iiwa_msgs.srv import (
     DeleteTrajectory,
     ExecuteTrajectory,
     ExecuteTrajectoryTask,
+    ExperimentCommand,
     ExportTrajectory,
     GetMotionControllers,
     GetMotionStatus,
@@ -106,6 +107,7 @@ from iiwa_msgs.srv import (
     SceneAdmission,
     StartServo,
     SubmitBenchmarkTask,
+    SubmitExperimentTask,
     SubmitMotion,
     SubmitMotionTask,
     SubmitParallelTask,
@@ -2099,6 +2101,8 @@ class MotionManager(Node):
         self._async_condition = threading.Condition(self._lock)
         self._async_worker_started = False
         self._benchmark_task_series: dict[str, str] = {}
+        self._experiment_task_links: dict[str, dict] = {}
+        self._experiment_links_loaded = False
         self._plans: dict[str, PlanRecord] = {}
         self._plan_order: list[str] = []
         self._trajectories: dict[str, TrajectoryRecord] = {}
@@ -2211,6 +2215,10 @@ class MotionManager(Node):
             CancelPlannerBenchmark, "/planning/benchmark/cancel",
             callback_group=self._cb_group,
         )
+        self._experiment_command_client = self.create_client(
+            ExperimentCommand, "/planning/experiment/command",
+            callback_group=self._cb_group,
+        )
         self.add_on_set_parameters_callback(self._on_parameters_changed)
 
         SimulationStatus = __import__(
@@ -2288,6 +2296,10 @@ class MotionManager(Node):
         self.create_service(
             SubmitBenchmarkTask, "/motion/submit_benchmark",
             self._handle_submit_benchmark, callback_group=cb,
+        )
+        self.create_service(
+            SubmitExperimentTask, "/motion/submit_experiment",
+            self._handle_submit_experiment, callback_group=cb,
         )
         self.create_service(
             ExecuteTrajectoryTask, "/motion/trajectories/execute_task",
@@ -4482,6 +4494,7 @@ class MotionManager(Node):
 
     def _handle_list_tasks(self, request, response):
         """Обработчик /motion/tasks."""
+        self._restore_experiment_task_links()
         limit = int(request.limit or 0)
         with self._lock:
             tasks = [
@@ -4654,6 +4667,8 @@ class MotionManager(Node):
                     self._run_parallel_task(task_id, payload)
                 elif kind == "benchmark":
                     self._run_benchmark_task(task_id, payload)
+                elif kind == "experiment":
+                    self._run_experiment_task(task_id, payload)
             except Exception as exc:
                 with self._lock:
                     self._record_task_result_locked(
@@ -5027,8 +5042,385 @@ class MotionManager(Node):
                 },
             )
 
+    def _handle_submit_experiment(self, request, response):
+        """Обработчик /motion/submit_experiment: постановка экспериментальной задачи."""
+        response.success = False
+        response.code = "INVALID_REQUEST"
+        response.message = "Задача эксперимента не поставлена"
+        response.task_id = ""
+        response.state = ""
+        operation = str(getattr(request, "operation", "") or "").strip()
+        allowed = {
+            "validate", "prepare", "start", "resume", "repeat", "cancel", "read",
+            "capture", "capture_finish", "prepare_upload",
+            "status", "list", "parameters", "scenes", "sources", "analyses",
+        }
+        version = str(getattr(request, "version", "1") or "1").strip() or "1"
+        if version not in ("1", "iiwa-planner-experiment-v1"):
+            response.code = "UNSUPPORTED_VERSION"
+            response.message = f"Версия команды эксперимента '{version}' не поддерживается"
+            return response
+        if operation not in allowed:
+            response.code = "INVALID_OPERATION"
+            response.message = f"Неизвестная операция эксперимента '{operation}'"
+            return response
+        try:
+            payload = json.loads(str(getattr(request, "request_json", "{}") or "{}") or "{}")
+        except Exception as exc:
+            response.code = "INVALID_JSON"
+            response.message = f"Некорректный JSON запроса эксперимента: {exc}"
+            return response
+        if not isinstance(payload, dict):
+            response.code = "INVALID_REQUEST"
+            response.message = "Запрос эксперимента должен быть объектом JSON"
+            return response
+        with self._async_condition:
+            if self._state == MotionState.FAULT:
+                response.code = "FAULT_STATE"
+                response.message = "Motion Manager в состоянии FAULT: выполните reset_fault"
+                return response
+            # В LOCKED исследования разрешены: они не меняют защёлку и не
+            # вызывают публикацию команд приводу или контролируемый останов.
+            if self._state in (MotionState.PLANNING, MotionState.EXECUTING, MotionState.SERVO, MotionState.STOPPING):
+                response.code = MotionCode.MOTION_BUSY
+                response.message = (
+                    "Активна задача движения; дождитесь завершения или отмените её "
+                    "перед запуском эксперимента"
+                )
+                response.state = self._state
+                return response
+            task_id = self._create_task_locked(
+                mode="experiment",
+                source="web",
+                target_type=f"experiment:{operation}",
+                state="QUEUED",
+            )
+            mapping = {
+                "operation": operation,
+                "version": version,
+                "request": payload,
+                "experiment_id": str(payload.get("experiment_id") or payload.get("parent_id") or ""),
+                "series_id": str(payload.get("series_id") or ""),
+                "active_series_id": str(payload.get("series_id") or ""),
+                "state": "queued",
+            }
+            self._experiment_task_links[task_id] = mapping
+            self._record_task_result_locked(
+                task_id,
+                state="QUEUED",
+                code="QUEUED",
+                message="Задача эксперимента поставлена в очередь Motion Manager",
+                result={
+                    "task_id": task_id,
+                    "state": "queued",
+                    "code": "QUEUED",
+                    "message": "Задача эксперимента поставлена в очередь Motion Manager",
+                    "operation": operation,
+                    "experiment_id": mapping["experiment_id"],
+                    "series_id": mapping["series_id"],
+                    "active_series_id": mapping["active_series_id"],
+                    "locked": bool(self._locked or self._state == MotionState.LOCKED),
+                },
+            )
+            self._async_requests[task_id] = ("experiment", mapping)
+            self._async_queue.append(task_id)
+            self._ensure_async_worker_locked()
+            self._async_condition.notify_all()
+        response.success = True
+        response.code = MotionCode.OK
+        response.message = f"Задача эксперимента {task_id} поставлена в очередь"
+        response.task_id = task_id
+        response.state = "queued"
+        return response
+
+    def _experiment_command(self, payload: dict, *, task_id: str, operation: str, timeout: float = 20.0):
+        request = ExperimentCommand.Request()
+        request.operation = str(operation)
+        request.task_id = str(task_id or "")
+        request.version = str(payload.get("version") or "1")
+        request.request_json = json.dumps(
+            _json_safe(payload.get("request") or {}), ensure_ascii=False, sort_keys=True
+        )
+        response, error = self._call_service_sync(
+            self._experiment_command_client,
+            request,
+            timeout=float(timeout),
+            service_name="/planning/experiment/command",
+        )
+        if error or response is None:
+            return None, error or "Сервис экспериментов недоступен"
+        parsed = {}
+        if getattr(response, "result_json", ""):
+            try:
+                parsed = json.loads(str(response.result_json))
+            except Exception:
+                parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        return {"response": response, "result": parsed}, ""
+
+    def _experiment_task_state_to_task_state(self, state: str) -> str:
+        normalized = str(state or "").lower()
+        if normalized in ("completed", "complete", "done", "succeeded"):
+            return "DONE"
+        if normalized in ("cancelled", "canceled"):
+            return "CANCELED"
+        if normalized in ("failed", "partial", "cancelled_partial"):
+            return "FAILED"
+        return "RUNNING"
+
+    def _run_experiment_task(self, task_id: str, payload: dict) -> None:
+        """Выполняет операцию эксперимента и опрашивает статус до терминального."""
+        operation = str(payload.get("operation") or "")
+        version = str(payload.get("version") or "1")
+        request_payload = copy.deepcopy(payload.get("request") or {})
+        request_payload["task_id"] = request_payload.get("task_id") or task_id
+        command_payload = {"version": version, "request": request_payload}
+        response, error = self._experiment_command(
+            command_payload, task_id=task_id, operation=operation, timeout=30.0
+        )
+        if response is None:
+            with self._lock:
+                self._record_task_result_locked(
+                    task_id,
+                    state="FAILED",
+                    code="EXPERIMENT_UNAVAILABLE",
+                    message="Сервис экспериментов недоступен: " + str(error),
+                    result={
+                        "task_id": task_id,
+                        "state": "failed",
+                        "code": "EXPERIMENT_UNAVAILABLE",
+                        "message": "Сервис экспериментов недоступен: " + str(error),
+                        "operation": operation,
+                    },
+                )
+            return
+        rosponse = response["response"]
+        result = response["result"]
+        if not bool(rosponse.success):
+            with self._lock:
+                self._record_task_result_locked(
+                    task_id,
+                    state="FAILED",
+                    code=str(rosponse.code or result.get("code") or "EXPERIMENT_FAILED"),
+                    message=str(rosponse.message or result.get("message") or "Операция отклонена"),
+                    result={
+                        **result,
+                        "task_id": task_id,
+                        "state": "failed",
+                        "code": str(rosponse.code or result.get("code") or "EXPERIMENT_FAILED"),
+                        "message": str(rosponse.message or result.get("message") or "Операция отклонена"),
+                    },
+                )
+            return
+        experiment_id = str(result.get("experiment_id") or payload.get("experiment_id") or "")
+        series_id = str(result.get("series_id") or payload.get("series_id") or "")
+        active_series = str(payload.get("active_series_id") or series_id or "")
+        with self._lock:
+            link = self._experiment_task_links.setdefault(task_id, {})
+            link.update(
+                {
+                    "experiment_id": experiment_id,
+                    "series_id": series_id,
+                    "active_series_id": active_series,
+                    "state": "running",
+                    "operation": operation,
+                }
+            )
+            self._record_task_result_locked(
+                task_id,
+                state="RUNNING",
+                code="RUNNING",
+                message="Эксперимент выполняется Motion Manager",
+                result={
+                    **result,
+                    "task_id": task_id,
+                    "state": "running",
+                    "experiment_id": experiment_id,
+                    "series_id": series_id,
+                    "active_series_id": active_series,
+                },
+            )
+        # Для операций запуска/продолжения/повтора опрашиваем владельца до
+        # терминального состояния и сохраняем все исходы пакета.
+        poll_required = operation in ("start", "resume", "repeat") and bool(experiment_id)
+        if not poll_required:
+            final_state = "DONE" if result.get("state") not in ("failed",) else "FAILED"
+            public_state = "succeeded" if final_state == "DONE" else "failed"
+            with self._lock:
+                self._record_task_result_locked(
+                    task_id,
+                    state=final_state,
+                    code=str(result.get("code") or ("OK" if final_state == "DONE" else "EXPERIMENT_FAILED")),
+                    message=str(result.get("message") or "Операция эксперимента выполнена"),
+                    result={
+                        **result,
+                        "task_id": task_id,
+                        "state": public_state,
+                        "experiment_id": experiment_id,
+                        "series_id": series_id,
+                        "active_series_id": active_series,
+                    },
+                )
+            return
+        deadline = time.monotonic() + 6.0 * 3600.0
+        while time.monotonic() < deadline:
+            with self._lock:
+                task_entry = self._tasks.get(task_id)
+                cancel_requested = bool(task_entry is not None and task_entry.cancel_requested)
+            if cancel_requested:
+                cancel_payload = {
+                    "version": version,
+                    "request": {
+                        "experiment_id": experiment_id,
+                        "task_id": task_id,
+                        "reason": "Отмена задачи эксперимента пользователем",
+                        "executor_available": True,
+                    },
+                }
+                self._experiment_command(
+                    cancel_payload, task_id=task_id, operation="cancel", timeout=10.0
+                )
+            status_response, status_error = self._experiment_command(
+                {"version": version, "request": {"experiment_id": experiment_id, "task_id": task_id}},
+                task_id=task_id,
+                operation="status",
+                timeout=10.0,
+            )
+            if status_response is None:
+                time.sleep(0.2)
+                continue
+            if status_response is not None and bool(status_response["response"].success):
+                status_result = status_response["result"]
+                current_state = str(status_result.get("state") or status_result.get("status") or "").lower()
+                with self._lock:
+                    self._record_task_result_locked(
+                        task_id,
+                        state="RUNNING",
+                        code="RUNNING",
+                        message="Эксперимент выполняется Motion Manager",
+                        result={
+                            **status_result,
+                            "task_id": task_id,
+                            "state": "running",
+                            "experiment_id": experiment_id,
+                            "series_id": series_id,
+                            "active_series_id": active_series,
+                        },
+                    )
+                if current_state in ("completed", "cancelled", "canceled", "failed", "partial"):
+                    task_state = self._experiment_task_state_to_task_state(current_state)
+                    public_state = {
+                        "DONE": "succeeded", "CANCELED": "canceled", "FAILED": "failed", "RUNNING": "running"
+                    }[task_state]
+                    final_result = {
+                        **status_result,
+                        "task_id": task_id,
+                        "state": public_state,
+                        "experiment_id": experiment_id,
+                        "series_id": series_id,
+                        "active_series_id": active_series,
+                        "outcomes": copy.deepcopy((status_result.get("progress") or {}).get("outcomes") or {}),
+                    }
+                    with self._lock:
+                        self._record_task_result_locked(
+                            task_id,
+                            state=task_state,
+                            code=(
+                                "OK" if task_state == "DONE"
+                                else ("CANCELED" if task_state == "CANCELED" else "EXPERIMENT_FAILED")
+                            ),
+                            message=str(status_result.get("message") or "Эксперимент завершён"),
+                            result=final_result,
+                        )
+                    return
+            time.sleep(0.25)
+        with self._lock:
+            self._record_task_result_locked(
+                task_id,
+                state="FAILED",
+                code="EXPERIMENT_TIMEOUT",
+                message="Опрос эксперимента превысил допустимое время",
+                result={
+                    "task_id": task_id,
+                    "state": "failed",
+                    "code": "EXPERIMENT_TIMEOUT",
+                    "message": "Опрос эксперимента превысил допустимое время",
+                    "experiment_id": experiment_id,
+                    "series_id": series_id,
+                },
+            )
+
+    def _restore_experiment_task_links(self, *, timeout: float = 0.5) -> None:
+        """Восстанавливает связи task_id с экспериментом из журнала владельца."""
+        if self._experiment_links_loaded:
+            return
+        command_request = ExperimentCommand.Request()
+        command_request.operation = "list_tasks"
+        command_request.version = "1"
+        command_request.request_json = "{}"
+        response, error = self._call_service_sync(
+            self._experiment_command_client,
+            command_request,
+            timeout=float(timeout),
+            service_name="/planning/experiment/command",
+        )
+        if error or response is None or not bool(getattr(response, "success", False)):
+            return
+        try:
+            parsed = json.loads(str(response.result_json or "{}"))
+        except Exception:
+            return
+        tasks = parsed.get("tasks") if isinstance(parsed, dict) else []
+        with self._lock:
+            for task in tasks or []:
+                if not isinstance(task, dict):
+                    continue
+                task_id = str(task.get("task_id") or "")
+                if not task_id or task_id in self._tasks:
+                    continue
+                kind = str(task.get("kind") or "experiment")
+                if kind != "experiment":
+                    continue
+                mapping = {
+                    "experiment_id": str(task.get("experiment_id") or ""),
+                    "series_id": str(task.get("series_id") or ""),
+                    "active_series_id": str(task.get("series_id") or ""),
+                    "state": str(task.get("state") or "queued"),
+                    "operation": "status",
+                }
+                self._experiment_task_links[task_id] = mapping
+                task_msg = MotionTask()
+                task_msg.task_id = task_id
+                task_msg.source = "web"
+                task_msg.mode = "experiment"
+                task_msg.target_type = "experiment:restore"
+                raw_state = str(task.get("state") or "queued").lower()
+                if raw_state in ("succeeded", "completed"):
+                    task_msg.state = "DONE"
+                elif raw_state in ("canceled", "cancelled"):
+                    task_msg.state = "CANCELED"
+                elif raw_state in ("failed",):
+                    task_msg.state = "FAILED"
+                elif raw_state in ("running", "cancel_requested"):
+                    task_msg.state = "FAILED" if raw_state != "running" else "RUNNING"
+                else:
+                    task_msg.state = "QUEUED"
+                task_msg.code = str((task.get("result") or {}).get("code") or raw_state.upper())
+                task_msg.message = str((task.get("result") or {}).get("message") or "Связь задачи восстановлена из журнала")
+                task_msg.result_json = json.dumps(
+                    _json_safe(task.get("result") or {}), ensure_ascii=False, sort_keys=True
+                )
+                now_msg = self._now_msg()
+                task_msg.created_at = now_msg
+                task_msg.updated_at = now_msg
+                self._tasks[task_id] = task_msg
+                self._task_order.append(task_id)
+            self._experiment_links_loaded = True
+
     def _handle_get_task(self, request, response):
         """Обработчик /motion/task/get: состояние и результат задачи."""
+        self._restore_experiment_task_links()
         task_id = str(request.task_id or "").strip()
         with self._lock:
             task = self._tasks.get(task_id)
@@ -5118,7 +5510,26 @@ class MotionManager(Node):
                 response.stop_confirmed = True
                 response.task = copy.deepcopy(task)
                 return response
-            if task.mode == "benchmark":
+            if task.mode == "experiment":
+                if task.cancel_requested:
+                    response.success = True
+                    response.code = "CANCEL_REQUESTED"
+                    response.message = "Отмена эксперимента уже запрошена; ожидается подтверждение"
+                    response.state = "cancel_requested"
+                    response.cancel_requested = True
+                    response.stop_confirmed = False
+                    response.task = copy.deepcopy(task)
+                    return response
+                task.cancel_requested = True
+                response.success = True
+                response.code = "CANCEL_REQUESTED"
+                response.message = "Запрос отмены эксперимента направлен владельцу архива"
+                response.state = "cancel_requested"
+                response.cancel_requested = True
+                response.stop_confirmed = False
+                response.task = copy.deepcopy(task)
+                action = "experiment"
+            elif task.mode == "benchmark":
                 if task.cancel_requested:
                     response.success = True
                     response.code = "CANCEL_REQUESTED"
@@ -5183,6 +5594,79 @@ class MotionManager(Node):
                 daemon=True,
                 name=f"motion_cancel_{task_id}",
             ).start()
+        elif action == "experiment":
+            link = copy.deepcopy(self._experiment_task_links.get(task_id) or {})
+            cancel_request = ExperimentCommand.Request()
+            cancel_request.operation = "cancel"
+            cancel_request.task_id = str(task_id)
+            cancel_request.version = "1"
+            cancel_request.request_json = json.dumps(
+                _json_safe(
+                    {
+                        "experiment_id": str(link.get("experiment_id") or ""),
+                        "task_id": str(task_id),
+                        "reason": str(reason),
+                        "executor_available": True,
+                    }
+                ),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            cancel_response, cancel_error = self._call_service_sync(
+                self._experiment_command_client,
+                cancel_request,
+                timeout=10.0,
+                service_name="/planning/experiment/command",
+            )
+            parsed_cancel = {}
+            if cancel_response is not None and getattr(cancel_response, "success", False):
+                try:
+                    parsed_cancel = json.loads(str(cancel_response.result_json or "{}"))
+                except Exception:
+                    parsed_cancel = {}
+            if cancel_error or cancel_response is None or not bool(getattr(cancel_response, "success", False)):
+                code = (
+                    str(getattr(cancel_response, "code", "") or "")
+                    if cancel_response is not None else ""
+                ) or "EXPERIMENT_CANCEL_UNAVAILABLE"
+                message = (
+                    str(getattr(cancel_response, "message", "") or "")
+                    if cancel_response is not None else ""
+                ) or ("Владелец эксперимента недоступен для отмены: " + str(cancel_error))
+                # Признак ожидающей отмены сохраняется; ложное подтверждение не выдаётся.
+                response.success = False
+                response.code = code
+                response.message = message
+                response.state = "cancel_requested"
+                response.cancel_requested = True
+                response.stop_confirmed = False
+                response.task = copy.deepcopy(self._tasks.get(task_id)) if task_id in self._tasks else None
+            else:
+                confirmed = bool(
+                    parsed_cancel.get("confirmed", parsed_cancel.get("stop_confirmed", False))
+                )
+                response.success = True
+                response.code = str(cancel_response.code or "CANCEL_REQUESTED")
+                response.message = str(cancel_response.message or "Запрос отмены эксперимента принят")
+                response.state = "canceled" if confirmed else "cancel_requested"
+                response.cancel_requested = True
+                response.stop_confirmed = confirmed
+                if task_id in self._tasks:
+                    self._tasks[task_id].cancel_requested = True
+                    response.task = copy.deepcopy(self._tasks[task_id])
+                with self._lock:
+                    self._record_task_result_locked(
+                        task_id,
+                        state="CANCELED" if confirmed else "RUNNING",
+                        code=response.code,
+                        message=response.message,
+                        result={
+                            **parsed_cancel,
+                            "task_id": task_id,
+                            "state": "canceled" if confirmed else "cancel_requested",
+                            "stop_confirmed": confirmed,
+                        },
+                    )
         elif action == "benchmark":
             cancel_request = CancelPlannerBenchmark.Request()
             cancel_request.series_id = str(task_id)

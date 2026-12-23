@@ -32,6 +32,7 @@
   <depend>pluginlib</depend>
   <depend>ament_index_cpp</depend>
   <depend>tf_transformations</depend>
+  <depend>python3-numpy</depend>
   <depend>python3-scipy</depend>
   <depend>iiwa_msgs</depend>
   <depend>ruckig</depend>
