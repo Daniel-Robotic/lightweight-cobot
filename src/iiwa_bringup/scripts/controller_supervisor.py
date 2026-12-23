@@ -127,7 +127,9 @@ class ControllerSupervisor(Node):
         # штатный gazebo_clock_bridge может не переоткрыть gz-transport к новому
         # экземпляру сервера, тогда контроллеры привода не получают время.
         self._public_clock_seq = 0
+        self._drive_clock_seq = 0
         self._clock_baseline = 0
+        self._drive_clock_baseline = 0
         self._clock_watch_deadline = 0.0
         self._clock_recovery_attempts = 0
         self._clock_gz_retries = 0
@@ -165,6 +167,12 @@ class ControllerSupervisor(Node):
             self._drive_node = self
         else:
             self._setup_drive_context(int(controller_domain))
+        self._drive_node.create_subscription(
+            Clock,
+            "/clock",
+            self._on_drive_clock,
+            QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT),
+        )
 
         self._admission_client = self.create_client(
             SceneAdmission,
@@ -282,6 +290,11 @@ class ControllerSupervisor(Node):
         """Считает принятые в публичном графе сообщения часов."""
         with self._lock:
             self._public_clock_seq += 1
+
+    def _on_drive_clock(self, _msg: Clock) -> None:
+        """Считает сообщения часов, дошедшие до домена привода."""
+        with self._lock:
+            self._drive_clock_seq += 1
 
     # ------------------------------------------------------------------
     # Вызовы сервисов домена привода и сцены
@@ -648,14 +661,57 @@ class ControllerSupervisor(Node):
         except Exception as exc:
             self.get_logger().error(f"Не удалось запустить новый gzserver: {exc}")
             return False
-        # Даём новому серверу подняться до готовности мира и создаём модель
-        # робота из общего описания.
+        # Даём новому серверу подняться до готовности мира, затем запускаем
+        # мост часов и дожидаемся /clock в обоих доменах до создания модели
+        # робота: иначе controller_manager из gz_ros2_control инициализируется
+        # без времени и перестаёт публиковать /joint_states, из-за чего сцена
+        # не может завершить восстановление после сброса мира.
         deadline = time.monotonic() + 12.0
         settle_until = time.monotonic() + 4.0
         while time.monotonic() < settle_until:
             if self._gzserver_proc.poll() is not None:
                 break
             time.sleep(0.1)
+        if self._gzserver_proc.poll() is not None:
+            self.get_logger().error(
+                "Новый gzserver завершился до запуска моста часов с кодом "
+                f"{self._gzserver_proc.returncode}."
+            )
+            return False
+        clock_ready = False
+        for attempt in range(3):
+            if self._gzserver_proc.poll() is not None:
+                break
+            with self._lock:
+                public_base = int(self._public_clock_seq)
+                drive_base = int(self._drive_clock_seq)
+            if self._start_recovery_clock_bridge():
+                clock_deadline = time.monotonic() + 2.0
+                while time.monotonic() < clock_deadline:
+                    with self._lock:
+                        public_now = int(self._public_clock_seq)
+                        drive_now = int(self._drive_clock_seq)
+                    if public_now > public_base and drive_now > drive_base:
+                        clock_ready = True
+                        break
+                    if self._gzserver_proc.poll() is not None:
+                        break
+                    time.sleep(0.02)
+            if clock_ready:
+                break
+            self.get_logger().warning(
+                "Мост часов Gazebo не подтвердил /clock в публичном графе и "
+                f"домене привода (попытка {attempt + 1} из 3)."
+            )
+        if not clock_ready:
+            self.get_logger().error(
+                "Не удалось подтвердить /clock в обоих доменах до создания модели робота."
+            )
+            return False
+        self.get_logger().info(
+            "Мост часов Gazebo подтвердил /clock в публичном графе и домене привода "
+            "до создания модели робота."
+        )
         spawn_payload = dict(self._spawn_params)
         if not spawn_payload:
             self.get_logger().error(
@@ -689,7 +745,37 @@ class ControllerSupervisor(Node):
                     timeout=12.0,
                 )
                 if result.returncode == 0:
-                    return True
+                    # После создания модели gzserver доинициализирует плагины и
+                    # может на секунды приостановить /clock. Возвращаем успех
+                    # только после возобновления часов в обоих доменах, чтобы
+                    # controller_manager и датчики не остались без времени.
+                    time.sleep(0.3)
+                    with self._lock:
+                        public_base = int(self._public_clock_seq)
+                        drive_base = int(self._drive_clock_seq)
+                    clock_deadline = time.monotonic() + 8.0
+                    while time.monotonic() < clock_deadline:
+                        if self._gzserver_proc.poll() is not None:
+                            self.get_logger().error(
+                                "Новый gzserver завершился при ожидании /clock после "
+                                f"создания модели робота (код {self._gzserver_proc.returncode})."
+                            )
+                            return False
+                        with self._lock:
+                            public_now = int(self._public_clock_seq)
+                            drive_now = int(self._drive_clock_seq)
+                        if public_now > public_base and drive_now > drive_base:
+                            self.get_logger().info(
+                                "Мост часов Gazebo подтвердил /clock в публичном графе и "
+                                "домене привода после создания модели робота."
+                            )
+                            return True
+                        time.sleep(0.02)
+                    self.get_logger().error(
+                        "После создания модели робота /clock не поступил в публичный "
+                        "граф и домен привода за отведённое время."
+                    )
+                    return False
                 time.sleep(0.5)
             self.get_logger().error(
                 "Не удалось создать модель робота в новом gzserver: "
@@ -727,8 +813,10 @@ class ControllerSupervisor(Node):
                 return True
             seq = self._public_clock_seq
             baseline = self._clock_baseline
+            drive_seq = self._drive_clock_seq
+            drive_baseline = self._drive_clock_baseline
             attempts = self._clock_recovery_attempts
-        if seq > baseline:
+        if seq > baseline and drive_seq > drive_baseline:
             with self._lock:
                 self._clock_watch_deadline = 0.0
             return True
@@ -738,13 +826,14 @@ class ControllerSupervisor(Node):
             return False
         if attempts == 0:
             self.get_logger().warning(
-                "После перезапуска gzserver не поступает /clock в публичный граф: "
-                "перезапускается мост часов Gazebo."
+                "После перезапуска gzserver не поступает /clock в публичный граф "
+                "или домен привода: перезапускается мост часов Gazebo."
             )
             self._start_recovery_clock_bridge()
             with self._lock:
                 self._clock_recovery_attempts = 1
-                self._clock_baseline = seq
+                self._clock_baseline = self._public_clock_seq
+                self._drive_clock_baseline = self._drive_clock_seq
                 self._clock_watch_deadline = now + 2.0
                 self._next_poll = now + 0.1
             return False
@@ -800,8 +889,9 @@ class ControllerSupervisor(Node):
                     self._restart_required = True
                 else:
                     self._clock_baseline = self._public_clock_seq
+                    self._drive_clock_baseline = self._drive_clock_seq
                     self._clock_recovery_attempts = 0
-                    self._clock_watch_deadline = time.monotonic() + 1.5
+                    self._clock_watch_deadline = time.monotonic() + 2.5
                 self._next_poll = time.monotonic() + (0.1 if restarted else 1.0)
             return
         if not self._clock_ready_for_controllers(now):
