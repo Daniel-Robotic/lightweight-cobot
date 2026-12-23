@@ -1,0 +1,86 @@
+robot:
+  name: iiwa7
+  ip: 192.170.10.2
+  port: 30200
+  fri_cycle_ms: 10
+  joint_position_tau: 0.04
+  joint_velocity_tau: 0.01
+  active_controller: jtc
+  description: pkg://iiwa_description/urdf/iiwa7.urdf.xacro
+runtime:
+  mode: simulation
+  backend: local
+  viewer: headless
+  rviz: false
+digital_twin:
+  gazebo:
+    world: pkg://iiwa_description/gazebo/worlds/workspace.sdf
+    pose:
+      position: -0.25 0 0.79
+      orientation: 0 0 1 0
+    cameras:
+    - path: pkg://iiwa_config/config/cameras/d455_hand.yaml
+      enabled: true
+      points_enabled: false
+    - path: pkg://iiwa_config/config/cameras/d455_top.yaml
+      enabled: true
+      points_enabled: false
+  rviz:
+    config: pkg://iiwa_config/config/rviz/rviz_moveit.rviz
+controller:
+  controller_path: pkg://iiwa_config/config/moveit/iiwa_controller.yaml
+  moveit:
+    srdf: pkg://iiwa_config/config/moveit/iiwa7.srdf
+    kinematics: pkg://iiwa_config/config/moveit/kinematics.yaml
+    joint_limits: pkg://iiwa_config/config/moveit/joint_limits.yaml
+    pilz_limits: pkg://iiwa_config/config/moveit/pilz_cartesian_limits.yaml
+    initial_positions: pkg://iiwa_config/config/moveit/initial_positions.yaml
+    moveit_controllers: pkg://iiwa_config/config/moveit/moveit_controllers.yaml
+    moveit_cpp: pkg://iiwa_config/config/moveit/moveit_cpp.yaml
+    controlled_stop: pkg://iiwa_config/config/moveit/controlled_stop.yaml
+    benchmark: pkg://iiwa_config/config/moveit/planning_benchmark_profile.yaml
+tool:
+  active: patron
+planning:
+  pose_link: tcp
+  planning_group: iiwa_arm
+  default_frame: base_link
+  default_planner: ''
+  planning_attempts: 3
+web:
+  enabled: true
+  host: 0.0.0.0
+  port: 8007
+  joint_limits: pkg://iiwa_config/config/moveit/joint_limits.yaml
+foxglove:
+  enabled: true
+  port: 8765
+  debug: false
+  address: 0.0.0.0
+  tls: false
+  certfile: ''
+  keyfile: ''
+  topic_whitelist:
+  - .*
+  param_whitelist:
+  - .*
+  service_whitelist:
+  - .*
+  client_topic_whitelist:
+  - .*
+  min_qos_depth: 1
+  max_qos_depth: 10
+  num_threads: 0
+  send_buffer_limit: 10000000
+  use_sim_time: false
+  capabilities:
+  - clientPublish
+  - parameters
+  - parametersSubscribe
+  - services
+  - connectionGraph
+  - assets
+  include_hidden: false
+  asset_uri_allowlist:
+  - ^package://(?:[-\w%]+/)*[-\w%.]+\.(?:dae|fbx|glb|gltf|jpeg|jpg|mtl|obj|png|stl|tif|tiff|urdf|webp|xacro)$
+  ignore_unresponsive_param_nodes: true

@@ -37,6 +37,12 @@
 - CI-наборы: `python3 scripts/ci/check.py --suite <suite>` (список и состав — в `scripts/ci/check.py`). Изменения workflow проверяйте `python3 scripts/ci/quality.py`: он проверяет Python, shell, `.github/workflows/*` и `.gitverse/workflows/ci.yml` (нужен PyYAML).
 - Контракты читают корневой `cobot-setting.yaml` как эталон: например, `test_native_only` ждёт `runtime.viewer: headless`. Локальные GUI-правки корня ломают такие тесты — не коммитьте их и не меняйте тест под локальную настройку.
 
+## Актуальность инструкций и граф кода
+- Всегда обновляйте этот `AGENTS.md`, если меняются архитектура, границы пакетов, команды сборки/запуска/проверок, конвенции или подводные камни: правка кода без актуализации инструкций считается незавершённой.
+- Graphify установлен глобально (`uv tool install graphifyy`, бинарь `~/.local/bin/graphify`), интеграция OpenCode — в `~/.config/opencode/skills/graphify` и `~/.config/opencode/plugins/graphify.js`.
+- Граф кода этого репозитория хранится вне репозитория: `/home/daniel/dev/codebases/ros2_iiwa7/graphify-out/` (`graph.json`, `GRAPH_REPORT.md`, `graph.html`). Для вопросов об архитектуре и связях сначала обращайтесь к графу: `graphify query "..." --graph /home/daniel/dev/codebases/ros2_iiwa7/graphify-out/graph.json` или точечно `graphify def|callers|callees|outline ... --graph ...`.
+- После изменений кода обновляйте граф без LLM: `GRAPHIFY_BACKEND=none GRAPHIFY_OUT=/home/daniel/dev/codebases/ros2_iiwa7/graphify-out graphify update /home/daniel/dev/ros2_iiwa7` (после удаления кода с уменьшением графа — с `--force`). Не создавайте `graphify-out/` в корне репозитория.
+
 ## Подводные камни
 - `LANG/LC_NUMERIC=ru_RU.UTF-8` ломает RViz/MoveIt: Qt включает десятичную запятую, и ROS 2 YAML-парсер читает дробные параметры (`0.005`, `2.97`) как строки. `make_rviz_nodes` принудительно задаёт `LC_NUMERIC=C`; при ручных запусках RViz с MoveIt тоже выставляйте `LC_NUMERIC=C`. В RViz передавайте `robot_description_kinematics` и `joint_limits` словарями, а не путями к YAML (`test_rviz_node_receives_moveit_kinematics_and_joint_limits`).
 - Контракт `test_new_code_comments_docstrings_and_interface_descriptions_are_russian` проверяет комментарии/docstring'и ключевых модулей `iiwa_bringup` и `iiwa_utils`, а также описания в `iiwa_msgs`.
