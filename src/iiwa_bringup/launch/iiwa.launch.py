@@ -66,6 +66,34 @@ def resolve_launch_settings(context):
     )
 
 
+def _scene_setting_path(context) -> str:
+    """Возвращает разрешённый путь к файлу настроек для узла сцены."""
+    settings_path = _context_value(context, "setting").strip()
+    if not settings_path:
+        settings_path = LaunchConfiguration("setting").perform(context).strip()
+    if settings_path.startswith("pkg://"):
+        settings_path = setting_loader.resolve_path(settings_path, os.getcwd())
+    return os.path.abspath(settings_path)
+
+
+def _make_scene_node(settings_path: str, simulate: bool, tool_link: str = "tcp") -> Node:
+    """Создаёт узел сцены; в физическом профиле он сам обслуживает фасад симуляции."""
+    return Node(
+        package="iiwa_scene",
+        executable="iiwa_scene",
+        name="iiwa_scene",
+        output="screen",
+        parameters=[{
+            "setting": settings_path,
+            "mode": "simulation" if simulate else "real",
+            "planning_frame": "world",
+            "tool_link": str(tool_link or "tcp"),
+            "serve_simulation_facade": not simulate,
+            "use_sim_time": simulate,
+        }],
+    )
+
+
 def _simulation_timeout(context) -> float:
     """Читает и проверяет настраиваемый таймаут готовности симуляции."""
     raw = _context_value(context, "simulation_timeout").strip() or "60"
@@ -136,6 +164,7 @@ def _runtime_setup(context, *args, **kwargs):
     setup = []
 
     settings = resolve_launch_settings(context)
+    scene_setting_path = _scene_setting_path(context)
     simulate = settings.runtime.mode == "simulation"
     motion_manager_enabled, drive_domain, drive_domain_text = _motion_manager_settings(
         context, simulate
@@ -217,10 +246,16 @@ def _runtime_setup(context, *args, **kwargs):
     if settings.web.enabled:
         optional_nodes.append(make_web_server_node(settings, use_sim_time))
 
-    if settings.runtime.viewer == "gui":
-        if not simulate:
-            raise RuntimeError("Gazebo GUI доступен только в симуляции.")
+    if settings.runtime.viewer == "gui" and simulate:
+        # В физическом профиле окно Gazebo не запускается: выбор viewer
+        # относится к симуляции и не должен блокировать запуск real/FRI.
         optional_nodes.append(ExecuteProcess(cmd=["gz", "sim", "-g"], output="screen"))
+
+    # Узел сцены запускается до планирования: в симуляции — после готовности
+    # Gazebo первым в списке, в физическом профиле — сразу вместе с MoveIt.
+    scene_node = _make_scene_node(
+        scene_setting_path, simulate, tool_link=settings.planning.pose_link
+    )
 
     if simulate:
         # Узлы движения запускаются только после подтверждения готовности Gazebo.
@@ -239,7 +274,7 @@ def _runtime_setup(context, *args, **kwargs):
             settings,
             timeout=simulation_timeout,
             reason_file=reason_file,
-            on_ready_actions=[*moveit_nodes, *rviz_nodes, *optional_nodes],
+            on_ready_actions=[scene_node, *moveit_nodes, *rviz_nodes, *optional_nodes],
             cameras=active_cameras,
             camera_link_map=camera_link_map,
             server_env={"ROS_DOMAIN_ID": drive_domain_text} if motion_manager_enabled else None,
@@ -247,6 +282,7 @@ def _runtime_setup(context, *args, **kwargs):
         )
     else:
         setup.append(controllers_include)
+        setup.append(scene_node)
         setup += moveit_nodes
         setup += rviz_nodes
         setup += optional_nodes

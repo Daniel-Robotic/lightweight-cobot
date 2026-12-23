@@ -104,7 +104,7 @@ cobot rviz
 cobot status
 ```
 
-For automatic startup use `cobot run --gui`, `cobot run --rviz`, or both flags. The flags replace the configured selection. For Docker use `cobot run docker --simulate --gui --rviz` with authorized X11/XWayland. Each client runs in a separate container. Closing a window leaves the server running. `--headless` disables automatic windows only; `--no-api` does not affect windows. Replace `--web`, `viewer: web` and `visualization` with `runtime.viewer: headless` and `runtime.rviz: false`. Keep `web.*` for the API. Use Gazebo for the world and RViz for TF, MoveIt and cameras. Use the scene and trajectory APIs instead of the former browser panels. Arbitrary GUI edits do not synchronize with MoveIt. [Detailed guide and measurements (Russian)](tests/performance/replace-browser-viewer/README.md).
+For automatic startup use `cobot run --gui`, `cobot run --rviz`, or both flags. The flags replace the configured selection. For Docker use `cobot run docker --simulate --gui --rviz` with authorized X11/XWayland. Each client runs in a separate container. Closing a window leaves the server running. `--headless` disables automatic windows only; `--no-api` does not affect windows. Replace `--web`, `viewer: web` and `visualization` with `runtime.viewer: headless` and `runtime.rviz: false`. Keep `web.*` for the API. Use Gazebo for the world and RViz for TF, MoveIt and cameras. Use the scene and trajectory APIs instead of the former browser panels. Arbitrary GUI edits do not synchronize with MoveIt.
 
 ### Physical robot
 

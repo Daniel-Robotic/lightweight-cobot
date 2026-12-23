@@ -107,7 +107,20 @@ def _commands(state, kind):
     prefix = f"source /opt/ros/jazzy/setup.bash && source {shlex.quote(str(root))}/install/setup.bash && "
     if kind == "gazebo":
         prefix += 'export GZ_SIM_RESOURCE_PATH="$(ros2 pkg prefix iiwa_description)/share:${GZ_SIM_RESOURCE_PATH:-}" && '
-        probe = "gz service -l | grep -Fx " + shlex.quote(f"/world/{state['world']}/scene/info")
+        robot_name = str(state.get("robot_name") or "iiwa7")
+        # Ждём загрузку робота и всех начальных объектов сцены: иначе GUI
+        # может подключиться до их спавна и не отобразить объекты.
+        probe_parts = [
+            "gz model --list 2>/dev/null | grep -qF -- "
+            + shlex.quote(f"- {robot_name}")
+        ]
+        scene_object_count = int(state.get("scene_object_count") or 0)
+        if scene_object_count > 0:
+            probe_parts.append(
+                "test \"$(gz model --list 2>/dev/null | grep -c 'iiwa_obstacle_')\" "
+                f"-ge {scene_object_count}"
+            )
+        probe = " && ".join(probe_parts)
         client = "gz sim -g"
     else:
         probe = "ros2 topic list --no-daemon --spin-time 1 | grep -Ex '/(tf|robot_description)' | grep -c ."

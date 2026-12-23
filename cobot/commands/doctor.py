@@ -18,14 +18,6 @@ from cobot.ui import done
 _ISSUE = Tuple[str, str]
 
 
-def _executable_issue(name: str, purpose: str, action: str) -> _ISSUE:
-    """Формирует пару причина/действие для отсутствующего исполняемого файла."""
-    return (
-        f"Отсутствует компонент {name} ({purpose}).",
-        action,
-    )
-
-
 def _check_components(settings, viewer: str, mode: str) -> List[_ISSUE]:
     """Проверяет обязательные компоненты выбранной среды и визуализации."""
     issues: List[_ISSUE] = []

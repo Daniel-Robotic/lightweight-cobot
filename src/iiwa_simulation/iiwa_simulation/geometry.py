@@ -3,168 +3,43 @@
 Модуль не зависит от ROS и Gazebo во время импорта: он содержит чистые
 вычисления для преобразования поз между кадром планирования и Gazebo,
 разбора статических объектов мира SDF и проверки пересечения пути TCP
-с объектами сцены.
+с объектами сцены. Общие геометрические примитивы переиспользуются из
+чистой библиотеки ``iiwa_utils.scene_geometry``.
 """
 
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 
-
-SHAPES = ("box", "cylinder", "sphere")
-PRIMITIVE_BOX = 1
-PRIMITIVE_SPHERE = 2
-PRIMITIVE_CYLINDER = 3
+from iiwa_utils.scene_geometry import (
+    PRIMITIVE_BOX,
+    PRIMITIVE_CYLINDER,
+    PRIMITIVE_SPHERE,
+    SHAPES,
+    check_path_collision,
+    finite_number,
+    identity_pose,
+    normalize_dimensions,
+    object_to_box_half_extents,
+    parse_pose_text,
+    pose_close,
+    pose_compose,
+    pose_inverse,
+    quat_inverse,
+    quat_mul,
+    quat_normalize,
+    quat_rotate,
+    rpy_to_quat,
+    transform_pose,
+)
 
 
 def _finite(value: float) -> bool:
     """Проверяет конечность числа."""
-    return isinstance(value, (int, float)) and math.isfinite(float(value))
-
-
-def identity_pose() -> list[float]:
-    """Возвращает единичную позу [x, y, z, qx, qy, qz, qw]."""
-    return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-
-
-def quat_normalize(q: list[float] | tuple[float, ...]) -> list[float]:
-    """Нормирует кватернион, возвращая нулевой поворот при нулевой норме."""
-    norm = math.sqrt(sum(float(v) * float(v) for v in q))
-    if norm < 1e-12:
-        return [0.0, 0.0, 0.0, 1.0]
-    return [float(v) / norm for v in q]
-
-
-def quat_mul(a: list[float] | tuple[float, ...], b: list[float] | tuple[float, ...]) -> list[float]:
-    """Умножает два кватерниона в порядке [x, y, z, w]."""
-    ax, ay, az, aw = (float(v) for v in a)
-    bx, by, bz, bw = (float(v) for v in b)
-    return [
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    ]
-
-
-def quat_inverse(q: list[float] | tuple[float, ...]) -> list[float]:
-    """Возвращает обратный кватернион."""
-    x, y, z, w = quat_normalize(q)
-    return [-x, -y, -z, w]
-
-
-def quat_rotate(q: list[float] | tuple[float, ...], v: list[float] | tuple[float, ...]) -> list[float]:
-    """Поворачивает вектор кватернионом."""
-    x, y, z, w = quat_normalize(q)
-    vx, vy, vz = (float(c) for c in v)
-    # Поворот вектора: v' = q * (v, 0) * q^-1.
-    tx = 2.0 * (y * vz - z * vy)
-    ty = 2.0 * (z * vx - x * vz)
-    tz = 2.0 * (x * vy - y * vx)
-    return [
-        vx + w * tx + (y * tz - z * ty),
-        vy + w * ty + (z * tx - x * tz),
-        vz + w * tz + (x * ty - y * tx),
-    ]
-
-
-def rpy_to_quat(roll: float, pitch: float, yaw: float) -> list[float]:
-    """Преобразует углы Эйлера XYZ (roll, pitch, yaw) в кватернион."""
-    cr, sr = math.cos(roll / 2.0), math.sin(roll / 2.0)
-    cp, sp = math.cos(pitch / 2.0), math.sin(pitch / 2.0)
-    cy, sy = math.cos(yaw / 2.0), math.sin(yaw / 2.0)
-    return quat_normalize([
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-        cr * cp * cy + sr * sp * sy,
-    ])
-
-
-def pose_compose(
-    parent: list[float] | tuple[float, ...],
-    child: list[float] | tuple[float, ...],
-) -> list[float]:
-    """Композиция поз: поза child в системе координат parent."""
-    px, py, pz = float(parent[0]), float(parent[1]), float(parent[2])
-    pq = quat_normalize(parent[3:7])
-    cx, cy, cz = float(child[0]), float(child[1]), float(child[2])
-    rotated = quat_rotate(pq, [cx, cy, cz])
-    q = quat_mul(pq, child[3:7])
-    return [px + rotated[0], py + rotated[1], pz + rotated[2], *q]
-
-
-def pose_inverse(pose: list[float] | tuple[float, ...]) -> list[float]:
-    """Возвращает обратную позу."""
-    q = quat_normalize(pose[3:7])
-    qi = quat_inverse(q)
-    pos = [-float(pose[0]), -float(pose[1]), -float(pose[2])]
-    inv_pos = quat_rotate(qi, pos)
-    return [*inv_pos, *qi]
-
-
-def transform_pose(
-    pose: list[float] | tuple[float, ...],
-    parent_from_child: list[float] | tuple[float, ...],
-) -> list[float]:
-    """Переводит позу из дочерней системы в родительскую."""
-    return pose_compose(parent_from_child, pose)
-
-
-def parse_pose_text(text: str, *, default: list[float] | None = None) -> list[float]:
-    """Разбирает строку позы из настроек или SDF.
-
-    Поддерживаются шесть чисел (x y z roll pitch yaw) и семь чисел
-    (x y z qx qy qz qw). При пустой строке возвращается default.
-    """
-    if text is None or not str(text).strip():
-        if default is not None:
-            return list(default)
-        raise ValueError("Пустая поза")
-    values = [float(part) for part in str(text).replace(",", " ").split()]
-    if len(values) == 6:
-        x, y, z, roll, pitch, yaw = values
-        return [x, y, z, *rpy_to_quat(roll, pitch, yaw)]
-    if len(values) == 7:
-        x, y, z, qx, qy, qz, qw = values
-        return [x, y, z, *quat_normalize([qx, qy, qz, qw])]
-    raise ValueError(f"Ожидалось 6 или 7 чисел позы, получено: {text!r}")
-
-
-def normalize_dimensions(shape: str, dimensions: list[float]) -> list[float]:
-    """Проверяет и нормализует размеры объекта согласно форме."""
-    shape = shape.strip().lower()
-    if shape not in SHAPES:
-        raise ValueError(f"Неизвестная форма объекта: {shape!r}")
-    if len(dimensions) != 3:
-        raise ValueError("Размеры объекта должны содержать три числа")
-    x, y, z = (float(v) for v in dimensions)
-    if not all(_finite(v) for v in (x, y, z)):
-        raise ValueError("Размеры объекта должны быть конечными числами")
-    if shape == "box":
-        if x <= 0.0 or y <= 0.0 or z <= 0.0:
-            raise ValueError("Размеры параллелепипеда должны быть положительными")
-        return [x, y, z]
-    if shape == "cylinder":
-        if x <= 0.0 or z <= 0.0:
-            raise ValueError("Диаметр и высота цилиндра должны быть положительными")
-        if y <= 0.0:
-            y = x
-        if abs(y - x) > 1e-9:
-            raise ValueError("Цилиндр должен иметь одинаковый диаметр по x и y")
-        return [x, x, z]
-    if x <= 0.0:
-        raise ValueError("Диаметр сферы должен быть положительным")
-    if y <= 0.0:
-        y = x
-    if z <= 0.0:
-        z = x
-    if abs(y - x) > 1e-9 or abs(z - x) > 1e-9:
-        raise ValueError("Сфера должна иметь одинаковый диаметр по всем осям")
-    return [x, x, x]
+    return finite_number(value)
 
 
 def sanitize_gazebo_name(stable_id: str) -> str:
@@ -174,43 +49,111 @@ def sanitize_gazebo_name(stable_id: str) -> str:
     return f"iiwa_obstacle_{safe}_{digest}"
 
 
-def generate_sdf_model(name: str, shape: str, dimensions: list[float], static: bool) -> str:
-    """Создаёт SDF-строку модели препятствия для SpawnEntity."""
+def _primitive_geometry_xml(shape: str, dimensions: list[float]) -> str:
+    """Возвращает XML-фрагмент геометрии SDF для примитива."""
     if shape == "box":
-        geometry = (
+        return (
             f"<box><size>{dimensions[0]:.9g} {dimensions[1]:.9g} "
             f"{dimensions[2]:.9g}</size></box>"
         )
-    elif shape == "cylinder":
+    if shape == "cylinder":
         radius = dimensions[0] / 2.0
-        geometry = (
+        return (
             f"<cylinder><radius>{radius:.9g}</radius>"
             f"<length>{dimensions[2]:.9g}</length></cylinder>"
         )
-    elif shape == "sphere":
+    if shape == "sphere":
         radius = dimensions[0] / 2.0
-        geometry = f"<sphere><radius>{radius:.9g}</radius></sphere>"
-    else:
-        raise ValueError(f"Неизвестная форма объекта: {shape!r}")
-    static_text = "true" if static else "false"
+        return f"<sphere><radius>{radius:.9g}</radius></sphere>"
+    raise ValueError(f"Неизвестная форма объекта: {shape!r}")
+
+
+def _inertia_values(shape: str, dimensions: list[float], mass: float = 1.0) -> tuple[float, float, float]:
+    """Вычисляет главные моменты инерции примитива относительно центра масс."""
+    if shape == "box":
+        x, y, z = (float(v) for v in dimensions[:3])
+        ixx = mass * (y * y + z * z) / 12.0
+        iyy = mass * (x * x + z * z) / 12.0
+        izz = mass * (x * x + y * y) / 12.0
+        return ixx, iyy, izz
+    if shape == "cylinder":
+        radius = float(dimensions[0]) / 2.0
+        length = float(dimensions[2])
+        ixx = mass * (3.0 * radius * radius + length * length) / 12.0
+        izz = mass * radius * radius / 2.0
+        return ixx, ixx, izz
+    if shape == "sphere":
+        radius = float(dimensions[0]) / 2.0
+        value = 2.0 * mass * radius * radius / 5.0
+        return value, value, value
+    raise ValueError(f"Неизвестная форма объекта: {shape!r}")
+
+
+def _inertial_xml(shape: str, dimensions: list[float]) -> str:
+    """Возвращает XML-фрагмент инерции для динамической модели."""
+    mass = 1.0
+    ixx, iyy, izz = _inertia_values(shape, dimensions, mass)
     return (
-        '<?xml version="1.0"?>'
-        '<sdf version="1.6">'
-        f'<model name="{name}">'
-        f"<static>{static_text}</static>"
-        '<link name="link">'
-        '<collision name="collision">'
-        f"<geometry>{geometry}</geometry>"
-        "</collision>"
+        "<inertial>"
+        "<pose>0 0 0 0 0 0</pose>"
+        f"<mass>{mass:.9g}</mass>"
+        "<inertia>"
+        f"<ixx>{ixx:.12g}</ixx>"
+        f"<ixy>0</ixy>"
+        f"<ixz>0</ixz>"
+        f"<iyy>{iyy:.12g}</iyy>"
+        f"<iyz>0</iyz>"
+        f"<izz>{izz:.12g}</izz>"
+        "</inertia>"
+        "</inertial>"
+    )
+
+
+def generate_sdf_model(
+    name: str,
+    shape: str,
+    dimensions: list[float],
+    static: bool,
+    collision_enabled: bool = True,
+) -> str:
+    """Создаёт SDF-строку модели препятствия для SpawnEntity.
+
+    При отключённых коллизиях модель остаётся видимой, но фиксируется
+    в пространстве без блока ``<collision>`` и без инерции. Для динамической
+    модели с включёнными коллизиями добавляется инерция массы 1 кг, чтобы
+    гравитация и контакты Gazebo работали корректно.
+    """
+    geometry = _primitive_geometry_xml(shape, dimensions)
+    collision_enabled = bool(collision_enabled)
+    static_effective = bool(static) or not collision_enabled
+    static_text = "true" if static_effective else "false"
+    safe_name = escape(str(name), {'"': "&quot;"})
+    parts = [
+        '<?xml version="1.0"?>',
+        '<sdf version="1.6">',
+        f'<model name="{safe_name}">',
+        f"<static>{static_text}</static>",
+        '<link name="link">',
+    ]
+    if not static_effective:
+        parts.append(_inertial_xml(shape, dimensions))
+    if collision_enabled:
+        parts.append(
+            '<collision name="collision">'
+            f"<geometry>{geometry}</geometry>"
+            "</collision>"
+        )
+    parts.append(
         '<visual name="visual">'
         f"<geometry>{geometry}</geometry>"
         "<material><ambient>0.8 0.3 0.2 1</ambient>"
         "<diffuse>0.8 0.3 0.2 1</diffuse></material>"
         "</visual>"
-        "</link>"
-        "</model>"
-        "</sdf>"
     )
+    parts.append("</link>")
+    parts.append("</model>")
+    parts.append("</sdf>")
+    return "".join(parts)
 
 
 def parse_sdf_world_name(world_path: str) -> str:
@@ -288,7 +231,8 @@ def load_static_scene_objects(
                 parsed = _parse_sdf_geometry(collision.find("geometry"))
                 if parsed is None:
                     continue
-                shape, dimensions = parsed
+                shape, raw_dimensions = parsed
+                dimensions = normalize_dimensions(shape, raw_dimensions)
                 gz_pose = pose_compose(
                     model_pose,
                     pose_compose(link_pose, collision_pose),
@@ -296,7 +240,7 @@ def load_static_scene_objects(
                 planning_pose = pose_compose(inverse_base, gz_pose)
                 primitives.append({
                     "shape": shape,
-                    "dimensions": normalize_dimensions(shape, dimensions),
+                    "dimensions": dimensions,
                     "pose": planning_pose,
                     "frame_id": planning_frame,
                     "name": f"{name}:{collision.get('name', 'collision')}",
@@ -306,78 +250,28 @@ def load_static_scene_objects(
     return objects
 
 
-def object_to_box_half_extents(shape: str, dimensions: list[float]) -> list[float]:
-    """Возвращает полуразмеры ограничивающего параллелепипеда объекта."""
-    if shape == "box":
-        return [dimensions[0] / 2.0, dimensions[1] / 2.0, dimensions[2] / 2.0]
-    if shape == "cylinder":
-        return [dimensions[0] / 2.0, dimensions[1] / 2.0, dimensions[2] / 2.0]
-    if shape == "sphere":
-        return [dimensions[0] / 2.0, dimensions[0] / 2.0, dimensions[0] / 2.0]
-    raise ValueError(f"Неизвестная форма объекта: {shape!r}")
-
-
-def _segment_intersects_aabb(
-    start: list[float],
-    end: list[float],
-    half_extents: list[float],
-    radius: float,
-) -> bool:
-    """Проверяет пересечение отрезка с параллелепипедом, расширенным радиусом."""
-    t_min = 0.0
-    t_max = 1.0
-    for axis in range(3):
-        origin = start[axis]
-        delta = end[axis] - origin
-        low = -half_extents[axis] - radius
-        high = half_extents[axis] + radius
-        if abs(delta) < 1e-12:
-            if origin < low or origin > high:
-                return False
-            continue
-        t1 = (low - origin) / delta
-        t2 = (high - origin) / delta
-        if t1 > t2:
-            t1, t2 = t2, t1
-        t_min = max(t_min, t1)
-        t_max = min(t_max, t2)
-        if t_min > t_max:
-            return False
-    return t_max >= 0.0 and t_min <= 1.0
-
-
-def check_path_collision(
-    poses: list[list[float]],
-    radius: float,
-    colliders: list[dict],
-) -> str | None:
-    """Возвращает id первого объекта, пересекающего путь TCP, или None.
-
-    Каждый collider содержит id, shape, dimensions и pose в кадре планирования.
-    Цилиндр и сфера проверяются по ограничивающему параллелепипеду,
-    расширенному радиусом; для параллелепипеда проверка точная в его локальном
-    кадре с учётом поворота.
-    """
-    if not poses:
-        return None
-    radius = max(0.0, float(radius))
-    for collider in colliders:
-        inv_pose = pose_inverse(collider["pose"])
-        half = object_to_box_half_extents(collider["shape"], collider["dimensions"])
-        local_points = [
-            pose_compose(inv_pose, pose)[:3]
-            for pose in poses
-        ]
-        if len(local_points) == 1:
-            if _segment_intersects_aabb(local_points[0], local_points[0], half, radius):
-                return collider["id"]
-            continue
-        for index in range(len(local_points) - 1):
-            if _segment_intersects_aabb(
-                local_points[index],
-                local_points[index + 1],
-                half,
-                radius,
-            ):
-                return collider["id"]
-    return None
+__all__ = [
+    "PRIMITIVE_BOX",
+    "PRIMITIVE_CYLINDER",
+    "PRIMITIVE_SPHERE",
+    "SHAPES",
+    "_finite",
+    "check_path_collision",
+    "generate_sdf_model",
+    "identity_pose",
+    "load_static_scene_objects",
+    "normalize_dimensions",
+    "object_to_box_half_extents",
+    "parse_pose_text",
+    "parse_sdf_world_name",
+    "pose_close",
+    "pose_compose",
+    "pose_inverse",
+    "quat_inverse",
+    "quat_mul",
+    "quat_normalize",
+    "quat_rotate",
+    "rpy_to_quat",
+    "sanitize_gazebo_name",
+    "transform_pose",
+]

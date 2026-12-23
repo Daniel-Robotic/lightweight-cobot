@@ -16,6 +16,21 @@ runtime:
   viewer: "gui"        # gui — Gazebo GUI; headless — без Gazebo GUI
   rviz: true           # Независимое окно RViz
 
+
+scene:
+  objects:
+    - id: barrier_1
+      shape: box
+      dimensions: {x: 0.30, y: 0.08, z: 0.40}
+      frame_id: base_link
+      pose: {x: 0.55, y: 0.12, z: 0.20, a: 0.0, b: 0.0, c: 0.0}
+      is_static: true
+      collision_enabled: true
+    - id: column_1
+      shape: cylinder
+      dimensions: {x: 0.10, y: 0.10, z: 0.30}
+      pose: {x: 0.40, y: 0.0, z: 0.15, a: 0.0, b: 0.0, c: 0.0}
+
 digital_twin:
   gazebo:
     # Рабочий мир Gazebo Harmonic: закреплённый стол и оснастка рабочего места.

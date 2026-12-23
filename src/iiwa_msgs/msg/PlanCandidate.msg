@@ -20,6 +20,6 @@ float64 cartesian_fraction
 # Ревизия сцены, на которой построен план
 uint32 revision
 # Эпоха мира, на которой построен план
-uint32 epoch
+uint64 epoch
 # Построенная траектория; пуста при ошибке
 moveit_msgs/RobotTrajectory trajectory

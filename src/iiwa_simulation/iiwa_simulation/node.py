@@ -1,10 +1,12 @@
-"""Узел управления симуляцией Gazebo Harmonic и сценой MoveIt.
+"""Узел управления симуляцией Gazebo Harmonic и внутренний адаптер мира.
 
-Узел iiwa_simulation — единственный владелец отображения Gazebo entity ID ↔
-стабильный ID препятствия и синхронизации с MoveIt Planning Scene. Он
-управляет временем симуляции, создаёт/перемещает/удаляет SDF-объекты,
-выполняет attach/detach, подтверждает изменения реальными снимками Gazebo
-и Planning Scene, отслеживает потерю моста и сброс мира.
+Узел iiwa_simulation является единственным владельцем управления временем
+симуляции, соответствия логического id объекта сущности Gazebo и подтверждения
+операций по потоку поз. Реестр объектов сцены, сервисы ``/scene/*`` и
+Planning Scene принадлежат отдельному узлу ``iiwa_scene``; адаптер общается с
+ним через внутренние сервисы ``/scene_adapter/*`` и событие
+``/scene/adapter_event``. В режиме ``real`` зависимости Gazebo не
+импортируются: узел обслуживает статус и отклоняет управление симуляцией.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -23,47 +26,22 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from geometry_msgs.msg import Pose
-from moveit_msgs.msg import (
-    AttachedCollisionObject,
-    CollisionObject,
-    PlanningScene,
-    PlanningSceneWorld,
-)
-from moveit_msgs.srv import (
-    ApplyPlanningScene,
-    GetPlanningScene,
-)
-from ros_gz_interfaces.msg import Entity, EntityFactory, WorldControl, WorldReset
-from ros_gz_interfaces.srv import (
-    ControlWorld,
-    DeleteEntity,
-    SetEntityPose,
-    SpawnEntity,
-)
-from shape_msgs.msg import SolidPrimitive
-from std_msgs.msg import Header
-from tf2_msgs.msg import TFMessage
-import tf2_ros
-
 from iiwa_msgs.msg import SceneObject, SceneSnapshot, SimulationStatus
 from iiwa_msgs.srv import (
-    AttachObject,
-    CheckCollision,
     ControlSimulation,
-    CreateSceneObject,
-    DeleteSceneObject,
-    DetachObject,
-    GetScene,
+    GetSceneWorld,
     GetSimulationStatus,
-    UpdateSceneObject,
-    ValidatePlan,
+    SceneAdapterCommand,
+    SceneAdapterEvent,
+    SceneAdmission,
 )
+from iiwa_utils import scene_geometry as sg
 
 from . import geometry as geo
 
 
 class SimulationErrorCode:
-    """Стабильные машинные коды узла симуляции."""
+    """Стабильные машинные коды узла симуляции и адаптера."""
 
     OK = "OK"
     SYNCING = "SYNCING"
@@ -73,9 +51,6 @@ class SimulationErrorCode:
     GAZEBO_UNAVAILABLE = "GAZEBO_UNAVAILABLE"
     GAZEBO_COMMAND_FAILED = "GAZEBO_COMMAND_FAILED"
     GAZEBO_CONFIRMATION_FAILED = "GAZEBO_CONFIRMATION_FAILED"
-    PLANNING_SCENE_UNAVAILABLE = "PLANNING_SCENE_UNAVAILABLE"
-    PLANNING_SCENE_FAILED = "PLANNING_SCENE_FAILED"
-    PLANNING_SCENE_CONFIRMATION_FAILED = "PLANNING_SCENE_CONFIRMATION_FAILED"
     WORLD_RESET = "WORLD_RESET"
     INVALID_OPERATION = "INVALID_OPERATION"
     INVALID_SPEED_FACTOR = "INVALID_SPEED_FACTOR"
@@ -89,18 +64,46 @@ class SimulationErrorCode:
     INVALID_POSE = "INVALID_POSE"
     OBJECT_ALREADY_EXISTS = "OBJECT_ALREADY_EXISTS"
     OBJECT_NOT_FOUND = "OBJECT_NOT_FOUND"
-    OBJECT_ATTACHED = "OBJECT_ATTACHED"
-    OBJECT_NOT_ATTACHED = "OBJECT_NOT_ATTACHED"
-    OBJECT_ALREADY_ATTACHED = "OBJECT_ALREADY_ATTACHED"
-    TF_UNAVAILABLE = "TF_UNAVAILABLE"
-    INVALID_PATH = "INVALID_PATH"
-    INVALID_RADIUS = "INVALID_RADIUS"
-    PATH_COLLISION = "PATH_COLLISION"
-    STALE_SCENE_REVISION = "STALE_SCENE_REVISION"
-    STALE_SCENE_EPOCH = "STALE_SCENE_EPOCH"
+    RESET_MOTION_ACTIVE = "RESET_MOTION_ACTIVE"
+    RESET_NOT_READY = "RESET_NOT_READY"
+    RESET_IN_PROGRESS = "RESET_IN_PROGRESS"
 
 
-def _pose_msg_to_list(pose: Pose, *, strict: bool = True) -> list[float]:
+# Типы Gazebo и ros_gz_interfaces загружаются лениво: путь mode=real не должен
+# зависеть от установленных пакетов Gazebo.
+_GAZEBO_TYPES: dict[str, object] | None = None
+
+
+def _load_gazebo_types() -> dict[str, object]:
+    """Лениво импортирует типы сервисов и сообщений Gazebo для симуляции."""
+    global _GAZEBO_TYPES
+    if _GAZEBO_TYPES is None:
+        from ros_gz_interfaces.msg import Entity, EntityFactory, WorldControl, WorldReset
+        from ros_gz_interfaces.srv import (
+            ControlWorld,
+            DeleteEntity,
+            SetEntityPose,
+            SpawnEntity,
+        )
+        from rosgraph_msgs.msg import Clock
+        from tf2_msgs.msg import TFMessage
+
+        _GAZEBO_TYPES = {
+            "Entity": Entity,
+            "EntityFactory": EntityFactory,
+            "WorldControl": WorldControl,
+            "WorldReset": WorldReset,
+            "ControlWorld": ControlWorld,
+            "DeleteEntity": DeleteEntity,
+            "SetEntityPose": SetEntityPose,
+            "SpawnEntity": SpawnEntity,
+            "Clock": Clock,
+            "TFMessage": TFMessage,
+        }
+    return _GAZEBO_TYPES
+
+
+def _pose_msg_to_list(pose: Pose) -> list[float]:
     """Преобразует geometry_msgs/Pose в список [x, y, z, qx, qy, qz, qw]."""
     values = [
         float(pose.position.x),
@@ -113,72 +116,38 @@ def _pose_msg_to_list(pose: Pose, *, strict: bool = True) -> list[float]:
     ]
     if not all(math.isfinite(v) for v in values):
         raise ValueError("Поза содержит нечисловое значение")
-    q_norm = math.sqrt(sum(v * v for v in values[3:7]))
-    if q_norm < 1e-9:
-        if not strict:
-            values[3:7] = [0.0, 0.0, 0.0, 1.0]
-        else:
-            values[3:7] = [0.0, 0.0, 0.0, 1.0]
-            # Нулевой кватернион трактуем как единичный: так удобнее
-            # API-клиентам, которые не задают ориентацию явно.
-    else:
-        values[3:7] = [v / q_norm for v in values[3:7]]
-    return values
+    return sg.normalize_pose_values(values)
 
 
-def _pose_list_to_msg(values: list[float]) -> Pose:
+def _pose_list_to_msg(values: list[float] | tuple[float, ...]) -> Pose:
     """Создаёт geometry_msgs/Pose из списка [x, y, z, qx, qy, qz, qw]."""
+    normalized = sg.normalize_pose_values(values)
     pose = Pose()
-    pose.position.x = float(values[0])
-    pose.position.y = float(values[1])
-    pose.position.z = float(values[2])
-    pose.orientation.x = float(values[3])
-    pose.orientation.y = float(values[4])
-    pose.orientation.z = float(values[5])
-    pose.orientation.w = float(values[6])
+    pose.position.x = float(normalized[0])
+    pose.position.y = float(normalized[1])
+    pose.position.z = float(normalized[2])
+    pose.orientation.x = float(normalized[3])
+    pose.orientation.y = float(normalized[4])
+    pose.orientation.z = float(normalized[5])
+    pose.orientation.w = float(normalized[6])
     return pose
 
 
-def _pose_close(actual: list[float], expected: list[float], pos_tol: float = 3e-3, ang_tol: float = 2e-2) -> bool:
+def _pose_close(
+    actual: list[float],
+    expected: list[float],
+    pos_tol: float = 1e-3,
+    ang_tol: float = 1e-2,
+) -> bool:
     """Проверяет совпадение поз по положению и ориентации."""
-    dpos = math.sqrt(sum((actual[i] - expected[i]) ** 2 for i in range(3)))
-    dot = abs(sum(actual[3 + i] * expected[3 + i] for i in range(4)))
-    dot = max(-1.0, min(1.0, dot))
-    angle = 2.0 * math.acos(dot)
-    return dpos <= pos_tol and angle <= ang_tol
-
-
-def _transform_to_pose(transform) -> list[float]:
-    """Преобразует TransformStamped в список позы."""
-    t = transform.transform.translation
-    r = transform.transform.rotation
-    return [float(t.x), float(t.y), float(t.z), float(r.x), float(r.y), float(r.z), float(r.w)]
-
-
-def _identity_pose_list() -> list[float]:
-    """Возвращает единичную позу."""
-    return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-
-
-def _make_primitive(shape: str, dimensions: list[float]) -> SolidPrimitive:
-    """Создаёт shape_msgs/SolidPrimitive по форме и размерам."""
-    primitive = SolidPrimitive()
-    if shape == "box":
-        primitive.type = SolidPrimitive.BOX
-        primitive.dimensions = [float(dimensions[0]), float(dimensions[1]), float(dimensions[2])]
-    elif shape == "cylinder":
-        primitive.type = SolidPrimitive.CYLINDER
-        primitive.dimensions = [float(dimensions[2]), float(dimensions[0] / 2.0)]
-    elif shape == "sphere":
-        primitive.type = SolidPrimitive.SPHERE
-        primitive.dimensions = [float(dimensions[0] / 2.0)]
-    else:
-        raise ValueError(f"Неизвестная форма объекта: {shape!r}")
-    return primitive
+    try:
+        return sg.pose_close(actual, expected, pos_tol=pos_tol, ang_tol=ang_tol)
+    except ValueError:
+        return False
 
 
 class IiwaSimulationNode(Node):
-    """Узел управления симуляцией Gazebo и согласования с MoveIt."""
+    """Узел управления симуляцией Gazebo и адаптер мира для узла сцены."""
 
     def __init__(self) -> None:
         super().__init__("iiwa_simulation")
@@ -191,54 +160,66 @@ class IiwaSimulationNode(Node):
         self._maintenance_busy = False
         self._cb_group = ReentrantCallbackGroup()
 
-        # Состояние сцены и симуляции.
-        self._consistent = False
-        self._stale = True
+        # Состояние сцены зеркалируется из подписки scene/snapshot.
+        self._scene_snapshot_received = False
+        self._scene_available = False
+        self._scene_revision = 0
+        self._scene_epoch = 0
+        self._scene_consistent = False
+        self._scene_stale = True
+        self._scene_code = ""
+        self._scene_message = ""
+        self._scene_object_count = 0
+
+        # Собственное состояние узла симуляции и моста.
         self._bridge_state = "not_applicable" if not self._simulation else "recovering"
-        self._revision = 0
-        self._epoch = 1 if self._simulation else 0
-        self._paused = False
-        self._stepping = False
-        self._speed_factor = 1.0 if self._simulation else 0.0
-        self._sim_time = 0.0
-        self._ignore_clock_reset = False
-        self._external_reset_detected = False
-        self._code = (
+        self._own_code = (
             SimulationErrorCode.SIMULATION_DISABLED
             if not self._simulation
             else SimulationErrorCode.SYNCING
         )
-        self._message = (
-            "Узел запущен в физическом режиме: операции симуляции отклоняются."
+        self._own_message = (
+            "Узел запущен в физическом режиме: управление симуляцией недоступно."
             if not self._simulation
-            else "Ожидается первичный снимок сцены Gazebo и Planning Scene."
+            else "Ожидается первичный снимок сцены и поток поз Gazebo."
         )
+        self._paused = False
+        self._stepping = False
+        self._gz_stamp_msg = (0, 0)
+        self._speed_factor = 1.0 if self._simulation else 0.0
+        self._sim_time = 0.0
+        self._ignore_clock_reset = False
+        self._reset_ignore_clear_seq = 0
+        self._external_reset_detected = False
+        self._resetting = False
+        # Незавершённая доставка события сброса мира в iiwa_scene и её целевая эпоха.
+        self._pending_reset_epoch = 0
+        self._pending_reset_message = ""
+        self._pending_reset_request_id = ""
+        self._reset_uncertain_request_id = ""
+        self._scene_admission_client = None
+        self._last_control_failure_unknown = False
+        # Последнее недоставленное событие моста (bridge_lost/bridge_restored).
+        self._pending_bridge_event: tuple[str, str] | None = None
+
+        # Карта управляемых объектов адаптера: id -> подтверждённая запись.
         self._objects: dict[str, dict] = {}
         self._static_objects: dict[str, list[dict]] = {}
-        self._initialized = False
-        self._resync_needed = False
-        self._resync_reason = ""
-        self._resync_not_before = 0.0
-        self._reset_target_snapshot_seq = 0
 
         # Состояние снимка Gazebo.
         self._gz_latest: dict[str, dict] = {}
         self._pose_seq = 0
         self._pose_mono = 0.0
-        self._last_bridge_pose_time = 0.0
         self._gz_stamp: float | None = None
-
-        # Внутренние клиенты и транспорт инициализируются только в симуляции.
+        self._clock_stamp: float | None = None
+        self._last_bridge_pose_time = 0.0
+        self._bridge_seen = False
+        self._transport_ready = False
         self._gz_transport_node = None
-        self._tf_buffer = None
-        self._tf_listener = None
-        self._planning_scene_diff_pub = None
-        self._planning_scene_world_pub = None
-        self._monitored_scene_subscribers = 0
-        self._monitored_scene_publish_pending = False
         self._service_clients: dict[str, object] = {}
+        self._scene_event_client = None
 
-        # Публикации состояния.
+        # Публикация статуса: снимок сцены публикует iiwa_scene.
         qos_latched = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.RELIABLE,
@@ -247,14 +228,17 @@ class IiwaSimulationNode(Node):
         self._status_pub = self.create_publisher(
             SimulationStatus, "simulation/state", qos_latched
         )
-        self._snapshot_pub = self.create_publisher(
-            SceneSnapshot, "scene/snapshot", qos_latched
-        )
-        self._objects_pub = self.create_publisher(
-            SceneSnapshot, "simulation/objects", qos_latched
+
+        # Зеркало общего снимка сцены в обоих режимах.
+        self.create_subscription(
+            SceneSnapshot,
+            self._scene_topic,
+            self._on_scene_snapshot,
+            qos_latched,
+            callback_group=self._cb_group,
         )
 
-        # Сервисы узла.
+        # Сервисы узла и внутреннего адаптера.
         self.create_service(
             GetSimulationStatus,
             "simulation/status",
@@ -268,65 +252,33 @@ class IiwaSimulationNode(Node):
             callback_group=self._cb_group,
         )
         self.create_service(
-            CreateSceneObject,
-            "scene/create_object",
-            self._handle_create_object,
+            GetSceneWorld,
+            self._adapter_world_service,
+            self._handle_get_world,
             callback_group=self._cb_group,
         )
         self.create_service(
-            UpdateSceneObject,
-            "scene/update_object",
-            self._handle_update_object,
-            callback_group=self._cb_group,
-        )
-        self.create_service(
-            DeleteSceneObject,
-            "scene/delete_object",
-            self._handle_delete_object,
-            callback_group=self._cb_group,
-        )
-        self.create_service(
-            AttachObject,
-            "scene/attach_object",
-            self._handle_attach_object,
-            callback_group=self._cb_group,
-        )
-        self.create_service(
-            DetachObject,
-            "scene/detach_object",
-            self._handle_detach_object,
-            callback_group=self._cb_group,
-        )
-        self.create_service(
-            CheckCollision,
-            "scene/check_collision",
-            self._handle_check_collision,
-            callback_group=self._cb_group,
-        )
-        self.create_service(
-            CheckCollision,
-            "scene/check_path",
-            self._handle_check_collision,
-            callback_group=self._cb_group,
-        )
-        self.create_service(
-            ValidatePlan,
-            "scene/validate_plan",
-            self._handle_validate_plan,
-            callback_group=self._cb_group,
-        )
-        self.create_service(
-            GetScene,
-            "scene/get_scene",
-            self._handle_get_scene,
+            SceneAdapterCommand,
+            self._adapter_command_service,
+            self._handle_adapter_command,
             callback_group=self._cb_group,
         )
 
-        self._publish_outputs()
+        self._parse_static_scene()
+        self._publish_status()
 
         if self._simulation:
+            self._scene_event_client = self.create_client(
+                SceneAdapterEvent,
+                self._scene_event_service,
+                callback_group=self._cb_group,
+            )
+            self._scene_admission_client = self.create_client(
+                SceneAdmission,
+                "/scene/admission",
+                callback_group=self._cb_group,
+            )
             self._init_simulation_transport()
-            self._parse_static_scene()
             self._status_timer = self.create_timer(
                 1.0, self._publish_status_timer, callback_group=self._cb_group
             )
@@ -362,12 +314,13 @@ class IiwaSimulationNode(Node):
         self.declare_parameter("create_service", "")
         self.declare_parameter("delete_service", "")
         self.declare_parameter("set_pose_service", "")
-        self.declare_parameter("apply_planning_scene_service", "/apply_planning_scene")
-        self.declare_parameter("get_planning_scene_service", "/get_planning_scene")
         self.declare_parameter("pose_bridge_topic", "")
+        self.declare_parameter("scene_topic", "scene/snapshot")
+        self.declare_parameter("adapter_world_service", "/scene_adapter/get_world")
+        self.declare_parameter("adapter_command_service", "/scene_adapter/command")
+        self.declare_parameter("scene_event_service", "/scene/adapter_event")
         self.declare_parameter("bridge_timeout", 2.0)
         self.declare_parameter("service_timeout", 2.0)
-        self.declare_parameter("planning_timeout", 5.0)
         self.declare_parameter("maintenance_period", 0.2)
         self.declare_parameter("reset_settle_period", 0.25)
 
@@ -415,28 +368,35 @@ class IiwaSimulationNode(Node):
             str(self.get_parameter("set_pose_service").value).strip()
             or f"{prefix}/set_pose"
         )
-        self._apply_scene_service = (
-            str(self.get_parameter("apply_planning_scene_service").value).strip()
-            or "/apply_planning_scene"
-        )
-        self._get_scene_service = (
-            str(self.get_parameter("get_planning_scene_service").value).strip()
-            or "/get_planning_scene"
-        )
         self._pose_bridge_topic = (
             str(self.get_parameter("pose_bridge_topic").value).strip()
             or f"{prefix}/pose_info"
         )
+        self._scene_topic = (
+            str(self.get_parameter("scene_topic").value).strip() or "scene/snapshot"
+        )
+        self._adapter_world_service = (
+            str(self.get_parameter("adapter_world_service").value).strip()
+            or "/scene_adapter/get_world"
+        )
+        self._adapter_command_service = (
+            str(self.get_parameter("adapter_command_service").value).strip()
+            or "/scene_adapter/command"
+        )
+        self._scene_event_service = (
+            str(self.get_parameter("scene_event_service").value).strip()
+            or "/scene/adapter_event"
+        )
         self._bridge_timeout = max(0.3, float(self.get_parameter("bridge_timeout").value))
         self._service_timeout = max(0.3, float(self.get_parameter("service_timeout").value))
-        self._planning_timeout = max(0.5, float(self.get_parameter("planning_timeout").value))
         self._maintenance_period = max(0.05, float(self.get_parameter("maintenance_period").value))
         self._reset_settle_period = max(
             0.0, float(self.get_parameter("reset_settle_period").value)
         )
 
     def _init_simulation_transport(self) -> None:
-        """Создаёт клиентов сервисов Gazebo/Planning Scene и подписки снимков."""
+        """Создаёт клиентов Gazebo и подписки снимков только в симуляции."""
+        types = _load_gazebo_types()
         qos_clock = QoSProfile(
             depth=50,
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -448,52 +408,43 @@ class IiwaSimulationNode(Node):
             durability=DurabilityPolicy.VOLATILE,
         )
         self.create_subscription(
-            TFMessage,
+            types["TFMessage"],
             self._pose_bridge_topic,
             self._on_bridge_pose_info,
             qos_bridge,
             callback_group=self._cb_group,
         )
-
-        qos_scene = QoSProfile(
-            depth=10,
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.VOLATILE,
-        )
-        self._planning_scene_diff_pub = self.create_publisher(
-            PlanningScene, "/planning_scene", qos_scene
-        )
-        # Полный мир Planning Scene нужен, чтобы MoveIt-мониторы опубликовали
-        # полный снимок в /monitored_planning_scene для поздно подключённого RViz:
-        # штатный поток /monitored_planning_scene состоит из diff-сообщений.
-        self._planning_scene_world_pub = self.create_publisher(
-            PlanningSceneWorld, "/planning_scene_world", qos_scene
+        self.create_subscription(
+            types["Clock"],
+            "/clock",
+            self._on_clock,
+            qos_clock,
+            callback_group=self._cb_group,
         )
         self._service_clients = {
             "control": self.create_client(
-                ControlWorld, self._control_service, callback_group=self._cb_group
+                types["ControlWorld"],
+                self._control_service,
+                callback_group=self._cb_group,
             ),
             "create": self.create_client(
-                SpawnEntity, self._create_service, callback_group=self._cb_group
+                types["SpawnEntity"],
+                self._create_service,
+                callback_group=self._cb_group,
             ),
             "delete": self.create_client(
-                DeleteEntity, self._delete_service, callback_group=self._cb_group
+                types["DeleteEntity"],
+                self._delete_service,
+                callback_group=self._cb_group,
             ),
             "set_pose": self.create_client(
-                SetEntityPose, self._set_pose_service, callback_group=self._cb_group
-            ),
-            "apply_scene": self.create_client(
-                ApplyPlanningScene, self._apply_scene_service, callback_group=self._cb_group
-            ),
-            "get_scene": self.create_client(
-                GetPlanningScene, self._get_scene_service, callback_group=self._cb_group
+                types["SetEntityPose"],
+                self._set_pose_service,
+                callback_group=self._cb_group,
             ),
         }
-        self._tf_buffer = tf2_ros.Buffer()
-        self._tf_listener = tf2_ros.TransformListener(
-            self._tf_buffer, self, spin_thread=False
-        )
 
+        gz_ok = False
         try:
             import gz.transport13 as gz_transport
             from gz.msgs10.pose_v_pb2 import Pose_V
@@ -504,14 +455,18 @@ class IiwaSimulationNode(Node):
                 f"/world/{self._world_name}/pose/info",
                 self._on_gz_pose_info,
             )
+            gz_ok = True
         except Exception as exc:  # pragma: no cover - диагностика импорта gz
             self.get_logger().error(
                 f"Не удалось подключиться к потоку поз Gazebo: {exc}"
             )
+            self._gz_transport_node = None
+        self._transport_ready = gz_ok
 
     def _parse_static_scene(self) -> None:
         """Разбирает статические препятствия мира SDF в кадр планирования."""
         if not self._world_path:
+            self._static_objects = {}
             return
         try:
             self._static_objects = geo.load_static_scene_objects(
@@ -527,15 +482,74 @@ class IiwaSimulationNode(Node):
             self._static_objects = {}
 
     # ------------------------------------------------------------------
-    # Снимки Gazebo и /clock
+    # Снимки Gazebo, /clock и сцена
     # ------------------------------------------------------------------
 
-    def _on_bridge_pose_info(self, _msg: TFMessage) -> None:
+    def _on_scene_snapshot(self, msg: SceneSnapshot) -> None:
+        """Обновляет зеркало состояния сцены из общего снимка iiwa_scene."""
+        with self._lock:
+            if self._simulation:
+                snapshot_epoch = int(msg.epoch)
+                # Старый снимок сцены не должен откатывать эпоху и снимать
+                # состояние WORLD_RESET до подтверждения доставки сброса.
+                if snapshot_epoch < int(self._scene_epoch):
+                    self._status_pub.publish(self._build_status_locked())
+                    return
+                if self._pending_reset_epoch and snapshot_epoch < int(self._pending_reset_epoch):
+                    self._status_pub.publish(self._build_status_locked())
+                    return
+                if self._pending_reset_epoch and snapshot_epoch >= int(self._pending_reset_epoch):
+                    self._pending_reset_epoch = 0
+                    self._pending_reset_message = ""
+            self._scene_snapshot_received = True
+            self._scene_available = True
+            self._scene_revision = int(msg.revision)
+            self._scene_epoch = int(msg.epoch)
+            self._scene_consistent = bool(msg.consistent)
+            self._scene_stale = bool(msg.stale)
+            self._scene_code = str(msg.code or "")
+            self._scene_message = str(msg.message or "")
+            self._scene_object_count = len(msg.objects)
+            if self._simulation:
+                if self._scene_consistent and self._bridge_state != "lost":
+                    self._bridge_state = "connected"
+                if (
+                    self._scene_consistent
+                    and not self._scene_stale
+                    and self._bridge_state != "lost"
+                    and self._own_code
+                    in (
+                        SimulationErrorCode.SYNCING,
+                        SimulationErrorCode.BRIDGE_LOST,
+                        SimulationErrorCode.WORLD_RESET,
+                    )
+                ):
+                    self._own_code = SimulationErrorCode.OK
+                    self._own_message = "Сцена согласована."
+            self._status_pub.publish(self._build_status_locked())
+
+    def _on_bridge_pose_info(self, _msg) -> None:
         """Отмечает живость потока поз, проходящего через ros_gz_bridge."""
         # Высокочастотный callback не должен блокировать потоки исполнителя
-        # на основной блокировке узла: иначе клиентский ответ может не успеть
-        # обработаться, пока обслуживание держит блокировку.
+        # на основной блокировке узла.
         self._last_bridge_pose_time = time.monotonic()
+        self._bridge_seen = True
+
+    def _on_clock(self, msg) -> None:
+        """Обновляет симуляционное время и замечает внешний возврат часов."""
+        try:
+            value = float(msg.clock.sec) + float(msg.clock.nanosec) * 1e-9
+        except Exception:
+            return
+        with self._snapshot_cond:
+            if (
+                not self._ignore_clock_reset
+                and self._clock_stamp is not None
+                and value < self._clock_stamp - 0.05
+            ):
+                self._external_reset_detected = True
+            self._clock_stamp = value
+            self._sim_time = value
 
     def _on_gz_pose_info(self, msg) -> None:
         """Сохраняет полный снимок поз Gazebo с именами и entity ID."""
@@ -557,12 +571,19 @@ class IiwaSimulationNode(Node):
                 ],
             }
         stamp = None
+        stamp_sec = 0
+        stamp_nanosec = 0
         try:
-            stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nsec) * 1e-9
+            stamp_sec = int(msg.header.stamp.sec)
+            stamp_nanosec = int(
+                getattr(msg.header.stamp, "nanosec", getattr(msg.header.stamp, "nsec", 0))
+            )
+            stamp = float(stamp_sec) + float(stamp_nanosec) * 1e-9
         except Exception:
             stamp = None
         with self._snapshot_cond:
             if stamp is not None:
+                self._gz_stamp_msg = (stamp_sec, stamp_nanosec)
                 if (
                     not self._ignore_clock_reset
                     and self._gz_stamp is not None
@@ -570,11 +591,32 @@ class IiwaSimulationNode(Node):
                 ):
                     self._external_reset_detected = True
                 self._gz_stamp = stamp
-                self._sim_time = stamp
+                if self._clock_stamp is None:
+                    self._sim_time = stamp
             self._gz_latest = snapshot
             self._pose_seq += 1
             self._pose_mono = time.monotonic()
+            if self._ignore_clock_reset and self._pose_seq >= self._reset_ignore_clear_seq:
+                self._ignore_clock_reset = False
             self._snapshot_cond.notify_all()
+
+    def _hold_clock_reset_ignore(self) -> None:
+        """Удерживает подавление обнаружения сброса до подтверждения команды."""
+        with self._snapshot_cond:
+            self._ignore_clock_reset = True
+            self._reset_ignore_clear_seq = 1 << 60
+
+    def _arm_clock_reset_ignore(self, snapshots: int = 2) -> None:
+        """Временно игнорирует возврат часов от собственного сброса мира."""
+        with self._snapshot_cond:
+            self._ignore_clock_reset = True
+            self._reset_ignore_clear_seq = self._pose_seq + max(1, int(snapshots))
+
+    def _disarm_clock_reset_ignore(self) -> None:
+        """Снимает подавление обнаружения сброса часов."""
+        with self._snapshot_cond:
+            self._ignore_clock_reset = False
+            self._reset_ignore_clear_seq = 0
 
     def _snapshot_seq(self) -> int:
         """Возвращает номер последнего полученного снимка Gazebo."""
@@ -586,16 +628,13 @@ class IiwaSimulationNode(Node):
         with self._snapshot_lock:
             return dict(self._gz_latest), self._pose_seq
 
-    def _wait_snapshot_after(self, after_seq: int, timeout: float = 2.0) -> tuple[bool, dict[str, dict]]:
-        """Ждёт снимок Gazebo новее указанного номера."""
-        deadline = time.monotonic() + timeout
-        with self._snapshot_cond:
-            while self._pose_seq <= after_seq:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return False, dict(self._gz_latest)
-                self._snapshot_cond.wait(min(0.05, remaining))
-            return True, dict(self._gz_latest)
+    def _entity_snapshot_entry(self, gazebo_name: str) -> dict | None:
+        """Возвращает копию записи сущности из последнего снимка Gazebo."""
+        with self._snapshot_lock:
+            item = self._gz_latest.get(gazebo_name)
+            if item is None:
+                return None
+            return {"id": int(item["id"]), "pose": list(item["pose"])}
 
     def _wait_entity_pose(
         self,
@@ -670,235 +709,100 @@ class IiwaSimulationNode(Node):
         except Exception as exc:
             return None, "SERVICE_ERROR", f"Ошибка сервиса '{client.srv_name}': {exc}"
 
-    def _planning_scene_get(self, timeout: float | None = None):
-        """Читает актуальную Planning Scene из MoveIt."""
-        request = GetPlanningScene.Request()
-        # Компоненты сцены: имена и геометрия мировых объектов (8 и 16),
-        # а также прикреплённые объекты состояния робота (4).
-        request.components.components = 4 | 8 | 16
-        response, err, detail = self._call_client(
-            "get_scene", request, timeout or self._planning_timeout
-        )
-        if err:
-            return None, err, detail
-        return response.scene, None, ""
-
-    def _planning_scene_apply(self, diff: PlanningScene, timeout: float | None = None) -> tuple[bool, str, str]:
-        """Применяет diff к Planning Scene и проверяет ответ сервиса."""
-        if diff.robot_state.attached_collision_objects:
-            diff.robot_state.is_diff = True
-        request = ApplyPlanningScene.Request()
-        request.scene = diff
-        response, err, detail = self._call_client(
-            "apply_scene", request, timeout or self._planning_timeout
-        )
-        if err:
-            return False, SimulationErrorCode.PLANNING_SCENE_FAILED, detail
-        if response is None or not bool(response.success):
-            return (
-                False,
-                SimulationErrorCode.PLANNING_SCENE_FAILED,
-                "MoveIt отклонил применение diff Planning Scene",
-            )
-        # В графе есть два узла MoveIt (move_group и MoveItPy сервера движения),
-        # каждый со своим Planning Scene Monitor. Публикация diff в /planning_scene
-        # обновляет оба монитора, а сервис /apply_planning_scene подтверждает
-        # применение в move_group. Даём подписчикам темы обработать diff.
-        if self._planning_scene_diff_pub is not None:
-            self._planning_scene_diff_pub.publish(diff)
-            time.sleep(0.12)
-        return True, "OK", ""
-
-    # ------------------------------------------------------------------
-    # Построение сообщений Planning Scene
-    # ------------------------------------------------------------------
-
-    def _make_world_collision_object(
+    def _call_scene_event(
         self,
-        object_id: str,
-        *,
-        operation: int,
-        shape: str | None = None,
-        dimensions: list[float] | None = None,
-        pose: list[float] | None = None,
-        primitives: list[dict] | None = None,
-    ) -> CollisionObject:
-        """Создаёт CollisionObject для диффа Planning Scene."""
-        obj = CollisionObject()
-        obj.header.stamp = self.get_clock().now().to_msg()
-        obj.header.frame_id = self._planning_frame
-        obj.id = object_id
-        obj.operation = operation
-        obj.pose = _pose_list_to_msg(pose or _identity_pose_list())
-        if shape is not None and dimensions is not None:
-            obj.primitives.append(_make_primitive(shape, dimensions))
-            obj.primitive_poses.append(_pose_list_to_msg(_identity_pose_list()))
-        if primitives:
-            for primitive in primitives:
-                obj.primitives.append(
-                    _make_primitive(primitive["shape"], primitive["dimensions"])
-                )
-                obj.primitive_poses.append(
-                    _pose_list_to_msg(primitive["pose"])
-                )
-        return obj
+        kind: str,
+        message: str,
+        timeout: float = 0.6,
+        target_epoch: int = 0,
+        request_id: str = "",
+    ):
+        """Коротко вызывает событие сцены без удержания основной блокировки.
 
-    def _make_attached_object(
-        self,
-        object_id: str,
-        link_name: str,
-        relative_pose: list[float],
-        *,
-        operation: int,
-        shape: str | None = None,
-        dimensions: list[float] | None = None,
-        remove_only: bool = False,
-    ) -> AttachedCollisionObject:
-        """Создаёт AttachedCollisionObject для attach/detach."""
-        attached = AttachedCollisionObject()
-        attached.link_name = link_name
-        attached.object.id = object_id
-        attached.object.header.stamp = self.get_clock().now().to_msg()
-        attached.object.header.frame_id = link_name
-        attached.object.operation = operation
-        attached.object.pose = _pose_list_to_msg(relative_pose)
-        if not remove_only and shape is not None and dimensions is not None:
-            attached.object.primitives.append(_make_primitive(shape, dimensions))
-            attached.object.primitive_poses.append(
-                _pose_list_to_msg(_identity_pose_list())
-            )
-            touch = [link_name]
-            for candidate in ("link7", "link_ee", "patron"):
-                if candidate not in touch:
-                    touch.append(candidate)
-            attached.touch_links = touch
-        return attached
-
-    def _apply_object_to_scene_diff(
-        self,
-        diff: PlanningScene,
-        entry: dict,
-        *,
-        scene_world_ids: set[str],
-        scene_attached: dict[str, str],
-    ) -> None:
-        """Добавляет в diff операции для согласования одного объекта."""
-        object_id = entry["id"]
-        if entry["attached"]:
-            diff.robot_state.attached_collision_objects.append(
-                self._make_attached_object(
-                    object_id,
-                    entry["link_name"],
-                    entry["relative_pose"],
-                    operation=CollisionObject.ADD,
-                    shape=entry["shape"],
-                    dimensions=entry["dimensions"],
-                )
-            )
-        else:
-            if object_id in scene_attached:
-                diff.robot_state.attached_collision_objects.append(
-                    self._make_attached_object(
-                        object_id,
-                        scene_attached[object_id],
-                        _identity_pose_list(),
-                        operation=CollisionObject.REMOVE,
-                        remove_only=True,
-                    )
-                )
-            diff.world.collision_objects.append(
-                self._make_world_collision_object(
-                    object_id,
-                    operation=CollisionObject.ADD,
-                    shape=entry["shape"],
-                    dimensions=entry["dimensions"],
-                    pose=entry["pose"],
-                )
-            )
-
-    @staticmethod
-    def _world_ids(scene: PlanningScene) -> list[str]:
-        """Возвращает список id мировых CollisionObject."""
-        return [obj.id for obj in scene.world.collision_objects]
-
-    @staticmethod
-    def _attached_index(scene: PlanningScene) -> dict[str, list[AttachedCollisionObject]]:
-        """Группирует прикреплённые объекты по id."""
-        result: dict[str, list[AttachedCollisionObject]] = {}
-        for item in scene.robot_state.attached_collision_objects:
-            result.setdefault(item.object.id, []).append(item)
-        return result
-
-    def _confirm_planning_object(
-        self,
-        scene: PlanningScene,
-        entry: dict,
-        *,
-        attached: bool,
-    ) -> tuple[bool, str]:
-        """Проверяет, что объект присутствует в сцене ровно один раз."""
-        object_id = entry["id"]
-        world_items = [
-            obj for obj in scene.world.collision_objects if obj.id == object_id
-        ]
-        attached_items = self._attached_index(scene).get(object_id, [])
-        if attached:
-            if len(attached_items) != 1:
-                return False, f"Ожидался один AttachedCollisionObject '{object_id}', получено {len(attached_items)}"
-            if attached_items[0].link_name != entry["link_name"]:
-                return (
-                    False,
-                    f"Объект '{object_id}' прикреплён к '{attached_items[0].link_name}', "
-                    f"ожидалась ссылка '{entry['link_name']}'",
-                )
-            if world_items:
-                return (
-                    False,
-                    f"После attach найден дублирующий world CollisionObject '{object_id}'",
-                )
-            return True, ""
-        if len(world_items) != 1:
-            return False, f"Ожидался один world CollisionObject '{object_id}', получено {len(world_items)}"
-        if attached_items:
-            return (
-                False,
-                f"После detach/обновления найден дублирующий AttachedCollisionObject '{object_id}'",
-            )
-        actual_pose = [
-            world_items[0].pose.position.x,
-            world_items[0].pose.position.y,
-            world_items[0].pose.position.z,
-            world_items[0].pose.orientation.x,
-            world_items[0].pose.orientation.y,
-            world_items[0].pose.orientation.z,
-            world_items[0].pose.orientation.w,
-        ]
-        if not _pose_close(actual_pose, entry["pose"]):
-            return (
-                False,
-                f"Поза объекта '{object_id}' в Planning Scene не совпадает с подтверждённой",
-            )
-        return True, ""
-
-    def _wait_planning_confirmation(self, check_fn, timeout: float = 3.0) -> tuple[bool, str]:
-        """Повторно читает Planning Scene до подтверждения изменения."""
+        Для идемпотентного reset передаётся целевая эпоха мира; повторные
+        доставки с той же эпохой сцена игнорирует без нового сброса.
+        """
+        client = self._scene_event_client
+        if client is None:
+            return None
+        try:
+            if not client.service_is_ready():
+                if not client.wait_for_service(timeout_sec=min(0.1, timeout)):
+                    return None
+        except Exception:
+            return None
+        request = SceneAdapterEvent.Request()
+        request.kind = str(kind)
+        request.message = str(message)
+        if hasattr(request, "target_epoch"):
+            request.target_epoch = int(target_epoch or 0)
+        if hasattr(request, "request_id") and request_id:
+            request.request_id = str(request_id)
+        try:
+            future = client.call_async(request)
+        except Exception as exc:
+            self.get_logger().warning(f"Не удалось отправить событие '{kind}' сцене: {exc}")
+            return None
         deadline = time.monotonic() + timeout
-        last_detail = "Planning Scene не подтвердила изменение"
-        while True:
-            remaining = deadline - time.monotonic()
-            scene, err, detail = self._planning_scene_get(
-                timeout=max(0.3, min(1.5, remaining if remaining > 0 else 0.3))
-            )
-            if err or scene is None:
-                last_detail = detail or "Planning Scene недоступна"
-            else:
-                ok, detail = check_fn(scene)
-                if ok:
-                    return True, ""
-                last_detail = detail
-            if time.monotonic() >= deadline:
-                return False, last_detail
-            time.sleep(0.05)
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not future.done():
+            try:
+                future.cancel()
+            except Exception:
+                pass
+            return None
+        try:
+            return future.result()
+        except Exception as exc:
+            self.get_logger().warning(f"Ошибка ответа на событие '{kind}' сцены: {exc}")
+            return None
+
+    def _call_scene_admission(
+        self,
+        operation: str,
+        *,
+        request_id: str = "",
+        expected_revision: int = 0,
+        expected_epoch: int = 0,
+        message: str = "",
+        timeout: float = 2.0,
+    ):
+        """Вызывает внутренний шлюз согласованности сцены без удержания блокировки."""
+        client = self._scene_admission_client
+        if client is None:
+            return None
+        try:
+            if not client.service_is_ready():
+                if not client.wait_for_service(timeout_sec=min(0.2, timeout)):
+                    return None
+        except Exception:
+            return None
+        request = SceneAdmission.Request()
+        request.operation = str(operation)
+        request.request_id = str(request_id or "")
+        request.expected_revision = int(expected_revision or 0)
+        request.expected_epoch = int(expected_epoch or 0)
+        request.message = str(message or "")
+        request.controllers_ready = False
+        request.lease_timeout = 1.0
+        try:
+            future = client.call_async(request)
+        except Exception:
+            return None
+        deadline = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not future.done():
+            try:
+                future.cancel()
+            except Exception:
+                pass
+            return None
+        try:
+            return future.result()
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     # Статус и публикации
@@ -911,24 +815,218 @@ class IiwaSimulationNode(Node):
         status.header.frame_id = self._planning_frame
         status.mode = self._mode
         status.in_simulation = bool(self._simulation)
-        status.consistent = bool(self._consistent)
-        status.stale = bool(self._stale)
         status.bridge_state = self._bridge_state
-        status.revision = int(self._revision)
-        status.epoch = int(self._epoch)
+        status.revision = int(self._scene_revision)
+        status.epoch = int(self._scene_epoch)
         status.paused = bool(self._paused)
         status.stepping = bool(self._stepping)
         status.speed_factor = float(self._speed_factor)
         status.sim_time = float(self._sim_time)
         status.world_name = self._world_name
         status.planning_frame = self._planning_frame
-        status.code = self._code
-        status.message = self._message
-        status.object_count = len(self._objects)
+        status.object_count = int(
+            self._scene_object_count
+            if self._scene_snapshot_received
+            else len(self._objects)
+        )
+
+        if self._bridge_state == "lost":
+            status.consistent = False
+            status.stale = True
+            status.code = SimulationErrorCode.BRIDGE_LOST
+            status.message = (
+                self._own_message
+                if self._own_code == SimulationErrorCode.BRIDGE_LOST
+                else "Мост Gazebo↔ROS потерян: сцена устарела до полного снимка."
+            )
+            return status
+
+        if self._scene_available:
+            status.consistent = bool(self._scene_consistent)
+            status.stale = bool(self._scene_stale)
+        else:
+            status.consistent = False
+            status.stale = True
+
+        scene_ok = (
+            self._scene_available
+            and self._scene_consistent
+            and not self._scene_stale
+            and self._scene_code == SimulationErrorCode.OK
+            and self._own_code in ("", SimulationErrorCode.OK)
+        )
+        if scene_ok:
+            status.code = self._own_code or SimulationErrorCode.OK
+            status.message = self._own_message or "Сцена согласована."
+        elif self._scene_available and (self._scene_code or self._scene_message):
+            status.code = self._scene_code or self._own_code
+            status.message = self._scene_message or self._own_message
+        else:
+            status.code = self._own_code
+            status.message = self._own_message
         return status
 
-    @staticmethod
-    def _object_to_msg(entry: dict) -> SceneObject:
+    def _publish_status_locked(self) -> None:
+        """Публикует статус под удерживаемой блокировкой."""
+        self._status_pub.publish(self._build_status_locked())
+
+    def _publish_status(self) -> None:
+        """Публикует статус с блокировкой."""
+        with self._lock:
+            self._publish_status_locked()
+
+    def _publish_status_timer(self) -> None:
+        """Периодически публикует актуальный статус."""
+        self._publish_status()
+
+    def _apply_scene_event_response_locked(self, response) -> None:
+        """Обновляет зеркало сцены из ответа операций сцены."""
+        if response is None or not bool(getattr(response, "success", False)):
+            return
+        self._scene_available = True
+        self._scene_revision = int(response.revision)
+        self._scene_epoch = int(response.epoch)
+        self._scene_consistent = bool(response.consistent)
+        self._scene_stale = bool(response.stale)
+        state_code = str(getattr(response, "state_code", "") or "")
+        state_message = str(getattr(response, "state_message", "") or "")
+        if state_code:
+            self._scene_code = state_code
+        if state_message:
+            self._scene_message = state_message
+        if (
+            self._simulation
+            and self._scene_consistent
+            and not self._scene_stale
+            and (not self._scene_code or self._scene_code == SimulationErrorCode.OK)
+            and self._bridge_state != "lost"
+            and self._own_code
+            in (
+                SimulationErrorCode.SYNCING,
+                SimulationErrorCode.BRIDGE_LOST,
+                SimulationErrorCode.WORLD_RESET,
+            )
+        ):
+            self._own_code = SimulationErrorCode.OK
+            self._own_message = "Сцена согласована."
+
+    # ------------------------------------------------------------------
+    # Готовность адаптера и объекта
+    # ------------------------------------------------------------------
+
+    def _pose_stream_fresh_locked(self) -> bool:
+        """Проверяет свежесть потока поз моста Gazebo↔ROS."""
+        if self._last_bridge_pose_time <= 0.0:
+            return False
+        return (time.monotonic() - self._last_bridge_pose_time) <= self._bridge_timeout
+
+    def _gazebo_clients_ready_locked(self) -> bool:
+        """Проверяет готовность сервисов создания, удаления, позы и мира."""
+        for key in ("create", "delete", "set_pose", "control"):
+            client = self._service_clients.get(key)
+            if client is None or not client.service_is_ready():
+                return False
+        return True
+
+    def _adapter_available_locked(self) -> bool:
+        """Проверяет полную готовность адаптера к операциям с миром."""
+        if not self._simulation or not self._transport_ready:
+            return False
+        if self._bridge_state == "lost":
+            return False
+        if self._pose_seq <= 0:
+            return False
+        if not self._pose_stream_fresh_locked():
+            return False
+        if not self._gazebo_clients_ready_locked():
+            return False
+        return True
+
+    def _adapter_unavailable_reason_locked(self) -> tuple[str, str]:
+        """Возвращает код и русскую причину недоступности адаптера."""
+        if not self._simulation:
+            return (
+                SimulationErrorCode.SIMULATION_DISABLED,
+                "Адаптер Gazebo недоступен в физическом режиме (mode=real).",
+            )
+        if not self._transport_ready:
+            return (
+                SimulationErrorCode.GAZEBO_UNAVAILABLE,
+                "Транспорт Gazebo не инициализирован: ожидается подключение к потоку поз.",
+            )
+        if self._bridge_state == "lost":
+            return (
+                SimulationErrorCode.BRIDGE_LOST,
+                "Мост Gazebo↔ROS потерян: операции адаптера недоступны до восстановления.",
+            )
+        if self._pose_seq <= 0:
+            return (
+                SimulationErrorCode.SYNCING,
+                "Поток поз Gazebo ещё не получен: адаптер ожидает первый снимок.",
+            )
+        if self._last_bridge_pose_time <= 0.0:
+            return (
+                SimulationErrorCode.SYNCING,
+                "Мост Gazebo↔ROS ещё не прислал поток поз: адаптер ожидает подтверждение связи.",
+            )
+        if not self._pose_stream_fresh_locked():
+            return (
+                SimulationErrorCode.BRIDGE_LOST,
+                "Поток поз Gazebo устарел: адаптер не подтверждает сущности до восстановления моста.",
+            )
+        if not self._gazebo_clients_ready_locked():
+            return (
+                SimulationErrorCode.GAZEBO_UNAVAILABLE,
+                "Сервисы Gazebo ещё не готовы: адаптер временно недоступен.",
+            )
+        return SimulationErrorCode.OK, ""
+
+    def _scene_control_ready_locked(self) -> tuple[bool, str, str]:
+        """Проверяет готовность сцены к управлению временем симуляции."""
+        if not self._scene_snapshot_received:
+            return (
+                False,
+                SimulationErrorCode.SYNCING,
+                "Снимок сцены ещё не получен: операция управления отклонена.",
+            )
+        if self._bridge_state == "lost":
+            return (
+                False,
+                SimulationErrorCode.SCENE_INCONSISTENT,
+                "Мост Gazebo↔ROS потерян: сцена не согласована, операция управления отклонена.",
+            )
+        if self._bridge_state == "recovering":
+            return (
+                False,
+                SimulationErrorCode.SYNCING,
+                "Мост Gazebo↔ROS восстанавливается: ожидается сверка сцены.",
+            )
+        if not self._scene_consistent or self._scene_stale:
+            return (
+                False,
+                SimulationErrorCode.SCENE_INCONSISTENT,
+                "Сцена не согласована: операция управления временем отклонена до полного снимка.",
+            )
+        if self._bridge_state != "connected":
+            return (
+                False,
+                SimulationErrorCode.SCENE_INCONSISTENT,
+                "Связь адаптера с Gazebo не подтверждена: операция управления отклонена.",
+            )
+        return True, SimulationErrorCode.OK, ""
+
+    def _reserved_ids_locked(self) -> list[str]:
+        """Возвращает зарезервированные идентификаторы встроенной геометрии."""
+        ids = set(self._static_objects.keys())
+        ids.add("collaborative_robot_table")
+        ids.add("ground_plane")
+        return sorted(ids)
+
+    # ------------------------------------------------------------------
+    # Преобразование объектов и проверка запросов
+    # ------------------------------------------------------------------
+
+    def _object_to_msg(self, entry: dict) -> SceneObject:
         """Преобразует внутреннее описание объекта в сообщение SceneObject."""
         msg = SceneObject()
         msg.id = entry["id"]
@@ -939,466 +1037,634 @@ class IiwaSimulationNode(Node):
         msg.dimensions.x = float(entry["dimensions"][0])
         msg.dimensions.y = float(entry["dimensions"][1])
         msg.dimensions.z = float(entry["dimensions"][2])
-        msg.is_static = bool(entry.get("static", True))
-        msg.attached = bool(entry.get("attached", False))
-        msg.link_name = entry.get("link_name", "") or ""
-        msg.relative_pose = _pose_list_to_msg(
-            entry.get("relative_pose", _identity_pose_list())
-        )
+        msg.is_static = bool(entry.get("is_static", True))
+        msg.attached = False
+        msg.link_name = ""
+        msg.relative_pose = _pose_list_to_msg(sg.identity_pose())
+        msg.frame_id = self._planning_frame
+        stamp_sec, stamp_nanosec = self._gz_stamp_msg
+        if stamp_sec or stamp_nanosec:
+            msg.stamp.sec = int(stamp_sec)
+            msg.stamp.nanosec = int(stamp_nanosec)
+        else:
+            msg.stamp = self.get_clock().now().to_msg()
+        msg.collision_enabled = bool(entry.get("collision_enabled", True))
         return msg
 
-    def _build_snapshot_locked(self) -> SceneSnapshot:
-        """Собирает полный снимок управляемых объектов сцены."""
-        snapshot = SceneSnapshot()
-        snapshot.header.stamp = self.get_clock().now().to_msg()
-        snapshot.header.frame_id = self._planning_frame
-        snapshot.revision = int(self._revision)
-        snapshot.epoch = int(self._epoch)
-        snapshot.consistent = bool(self._consistent)
-        snapshot.stale = bool(self._stale)
-        snapshot.code = self._code
-        snapshot.message = self._message
-        snapshot.objects = [
-            self._object_to_msg(self._objects[object_id])
-            for object_id in sorted(self._objects)
-        ]
-        return snapshot
+    def _static_scene_objects_locked(self) -> list[SceneObject]:
+        """Собирает встроенные статические примитивы мира для узла сцены."""
+        snapshot, _seq = self._get_snapshot()
+        result: list[SceneObject] = []
+        for static_id in sorted(self._static_objects):
+            primitives = self._static_objects[static_id]
+            item = snapshot.get(static_id)
+            for primitive in primitives:
+                msg = SceneObject()
+                msg.id = static_id
+                msg.gazebo_name = static_id
+                msg.gazebo_entity_id = int(item["id"]) if item is not None else 0
+                msg.shape = primitive["shape"]
+                msg.pose = _pose_list_to_msg(primitive["pose"])
+                dimensions = primitive["dimensions"]
+                msg.dimensions.x = float(dimensions[0])
+                msg.dimensions.y = float(dimensions[1])
+                msg.dimensions.z = float(dimensions[2])
+                msg.is_static = True
+                msg.attached = False
+                msg.link_name = ""
+                msg.relative_pose = _pose_list_to_msg(sg.identity_pose())
+                msg.frame_id = primitive.get("frame_id", self._planning_frame)
+                msg.stamp = self.get_clock().now().to_msg()
+                msg.collision_enabled = True
+                result.append(msg)
+        return result
 
-    def _publish_outputs_locked(self) -> None:
-        """Публикует статус и снимок сцены под удерживаемой блокировкой."""
-        status = self._build_status_locked()
-        snapshot = self._build_snapshot_locked()
-        self._status_pub.publish(status)
-        self._snapshot_pub.publish(snapshot)
-        self._objects_pub.publish(snapshot)
-
-    def _publish_outputs(self) -> None:
-        """Публикует статус и снимок сцены с блокировкой."""
-        with self._lock:
-            self._publish_outputs_locked()
-
-    def _publish_status_timer(self) -> None:
-        """Периодически публикует актуальный статус."""
-        self._publish_outputs()
-
-    def _mark_inconsistent_locked(
-        self,
-        code: str,
-        message: str,
-        bridge_state: str | None = None,
-    ) -> None:
-        """Помечает сцену неактуальной и блокирует исполнение до сверки."""
-        self._consistent = False
-        self._stale = True
-        if bridge_state is not None:
-            self._bridge_state = bridge_state
-        self._code = code
-        self._message = message
-        self._resync_needed = True
-        if not self._resync_reason:
-            self._resync_reason = "bridge"
-
-    # ------------------------------------------------------------------
-    # Согласование полного снимка и Planning Scene
-    # ------------------------------------------------------------------
-
-    def _full_reconcile(self, reason: str) -> bool:
-        """Согласует управляемые объекты, Gazebo и Planning Scene полным снимком."""
-        with self._lock:
-            if not self._planning_clients_ready():
-                if reason == "initial":
-                    return False
-                self._code = SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE
-                self._message = "Planning Scene недоступна: ожидается восстановление сервиса MoveIt."
-                self._publish_outputs_locked()
-                return False
-            snapshot, seq = self._get_snapshot()
-            if seq == 0:
-                return False
-            for key, expected_comment in (("get_scene", "получение"), ("apply_scene", "применение")):
-                if not self._client_ready(key, 0.0):
-                    if reason == "initial":
-                        return False
-                    self._code = SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE
-                    self._message = f"Сервис Planning Scene недоступен ({expected_comment})."
-                    self._publish_outputs_locked()
-                    return False
-            scene, err, detail = self._planning_scene_get()
-            if err or scene is None:
-                self._code = SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE
-                self._message = f"Не удалось прочитать Planning Scene: {detail}"
-                self._publish_outputs_locked()
-                return False
-
-            diff = PlanningScene()
-            diff.is_diff = True
-            scene_world_ids = set(self._world_ids(scene))
-            scene_attached = {
-                object_id: items[0].link_name
-                for object_id, items in self._attached_index(scene).items()
-                if items
-            }
-
-            # Объекты, управляемые узлом: сохраняем только подтверждённые Gazebo.
-            for object_id, entry in list(self._objects.items()):
-                gazebo_entry = snapshot.get(entry["gazebo_name"])
-                if gazebo_entry is None:
-                    if object_id in scene_world_ids:
-                        diff.world.collision_objects.append(
-                            self._make_world_collision_object(
-                                object_id, operation=CollisionObject.REMOVE
-                            )
-                        )
-                    if object_id in scene_attached:
-                        diff.robot_state.attached_collision_objects.append(
-                            self._make_attached_object(
-                                object_id,
-                                scene_attached[object_id],
-                                _identity_pose_list(),
-                                operation=CollisionObject.REMOVE,
-                                remove_only=True,
-                            )
-                        )
-                    del self._objects[object_id]
-                    continue
-                entry["entity_id"] = int(gazebo_entry["id"])
-                if not entry.get("attached", False):
-                    entry["pose"] = geo.pose_compose(
-                        self._inverse_base_pose, gazebo_entry["pose"]
-                    )
-
-            # Статические объекты мира (включая стол) всегда в Planning Scene.
-            for static_id, primitives in self._static_objects.items():
-                if static_id in scene_attached:
-                    diff.robot_state.attached_collision_objects.append(
-                        self._make_attached_object(
-                            static_id,
-                            scene_attached[static_id],
-                            _identity_pose_list(),
-                            operation=CollisionObject.REMOVE,
-                            remove_only=True,
-                        )
-                    )
-                diff.world.collision_objects.append(
-                    self._make_world_collision_object(
-                        static_id,
-                        operation=CollisionObject.ADD,
-                        primitives=primitives,
-                    )
-                )
-
-            for entry in self._objects.values():
-                self._apply_object_to_scene_diff(
-                    diff,
-                    entry,
-                    scene_world_ids=scene_world_ids,
-                    scene_attached=scene_attached,
-                )
-
-            ok, code, detail = self._planning_scene_apply(diff)
-            if not ok:
-                self._code = code
-                self._message = f"Не удалось согласовать Planning Scene: {detail}"
-                self._publish_outputs_locked()
-                return False
-
-            def check_scene(scene: PlanningScene) -> tuple[bool, str]:
-                world_ids = self._world_ids(scene)
-                attached_index = self._attached_index(scene)
-                for static_id in self._static_objects:
-                    if world_ids.count(static_id) != 1:
-                        return False, (
-                            f"Planning Scene не подтвердила статический объект '{static_id}' "
-                            "ровно один раз."
-                        )
-                    if static_id in attached_index:
-                        return False, (
-                            f"Статический объект '{static_id}' ошибочно оказался прикреплён."
-                        )
-                for entry in self._objects.values():
-                    confirmed, detail = self._confirm_planning_object(
-                        scene,
-                        entry,
-                        attached=bool(entry.get("attached", False)),
-                    )
-                    if not confirmed:
-                        return False, detail
-                return True, ""
-
-            confirmed, detail = self._wait_planning_confirmation(check_scene, timeout=3.0)
-            if not confirmed:
-                self._code = SimulationErrorCode.PLANNING_SCENE_CONFIRMATION_FAILED
-                self._message = f"Planning Scene не подтвердила сцену: {detail}"
-                self.get_logger().warning(self._message)
-                self._publish_outputs_locked()
-                return False
-
-            self._revision += 1
-            self._consistent = True
-            self._stale = False
-            self._bridge_state = "connected"
-            self._code = SimulationErrorCode.OK
-            if reason == "reset":
-                self._message = "Сцена согласована после сброса мира."
-                self._speed_factor = 1.0
-                self._stepping = False
-                self._ignore_clock_reset = False
-                self._resync_reason = ""
-            elif reason == "bridge":
-                self._message = "Сцена согласована после восстановления моста."
-                self._resync_reason = ""
-            else:
-                self._message = "Сцена согласована при запуске."
-                self._resync_reason = ""
-            self._publish_outputs_locked()
-            return True
-
-    def _planning_clients_ready(self) -> bool:
-        """Проверяет готовность сервисов Planning Scene."""
-        return (
-            self._client_ready("get_scene", 0.0)
-            and self._client_ready("apply_scene", 0.0)
-        )
-
-    # ------------------------------------------------------------------
-    # Синхронизация прикреплённых объектов с инструментом
-    # ------------------------------------------------------------------
-
-    def _lookup_link_pose(self, link_name: str, timeout: float = 2.0) -> list[float] | None:
-        """Находит позу ссылки в кадре планирования через TF."""
-        if self._tf_buffer is None:
-            return None
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                transform = self._tf_buffer.lookup_transform(
-                    self._planning_frame,
-                    link_name,
-                    rclpy.time.Time(),
-                )
-                return _transform_to_pose(transform)
-            except Exception:
-                if time.monotonic() >= deadline:
-                    return None
-                time.sleep(0.02)
-
-    def _sync_attached_objects_locked(self, now: float) -> None:
-        """Подводит физические модели прикреплённых объектов к инструменту."""
-        if not self._initialized or not self._consistent:
-            return
-        if now - self._last_bridge_pose_time > self._bridge_timeout:
-            return
-        for entry in self._objects.values():
-            if not entry.get("attached", False):
-                continue
-            link_pose = self._lookup_link_pose(entry["link_name"], timeout=0.0)
-            if link_pose is None:
-                continue
-            world_pose = geo.pose_compose(link_pose, entry["relative_pose"])
-            gz_pose = geo.pose_compose(self._robot_base_pose, world_pose)
-            last_gz = entry.get("synced_gz_pose")
-            if last_gz is not None and _pose_close(last_gz, gz_pose, pos_tol=1e-3, ang_tol=1e-2):
-                continue
-            after_seq = self._snapshot_seq()
-            request = SetEntityPose.Request()
-            request.entity.name = entry["gazebo_name"]
-            request.entity.type = Entity.MODEL
-            request.pose = _pose_list_to_msg(gz_pose)
-            response, err, detail = self._call_client(
-                "set_pose", request, min(1.0, self._service_timeout)
+    def _validate_object_msg(self, object_msg: SceneObject) -> tuple[dict | None, str, str]:
+        """Проверяет полное описание объекта и готовит запись адаптера."""
+        object_id = str(object_msg.id or "").strip()
+        if not object_id:
+            return (
+                None,
+                SimulationErrorCode.INVALID_OBJECT_ID,
+                "Идентификатор объекта не может быть пустым.",
             )
-            if err or response is None or not bool(response.success):
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.BRIDGE_LOST if err else SimulationErrorCode.GAZEBO_COMMAND_FAILED,
-                    f"Не удалось синхронизировать прикреплённый объект '{entry['id']}' с инструментом: {detail}",
-                    bridge_state="lost" if err in ("SERVICE_UNAVAILABLE", "SERVICE_TIMEOUT") else None,
-                )
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return
-            confirmed, _item, detail = self._wait_entity_pose(
-                entry["gazebo_name"],
-                gz_pose,
-                present=True,
-                after_seq=after_seq,
-                timeout=1.0,
+        if object_id in self._reserved_ids_locked():
+            return (
+                None,
+                SimulationErrorCode.RESERVED_OBJECT_ID,
+                f"Идентификатор '{object_id}' зарезервирован за статическим объектом мира.",
             )
-            if not confirmed:
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
-                    f"Gazebo не подтвердил позу прикреплённого объекта '{entry['id']}': {detail}",
-                )
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return
-            entry["synced_gz_pose"] = list(gz_pose)
-            entry["pose"] = list(world_pose)
-
-    # ------------------------------------------------------------------
-    # Периодическое обслуживание
-    # ------------------------------------------------------------------
-
-    def _maintenance(self) -> None:
-        """Проверяет мост, выполняет отложенное согласование и синхронизацию."""
-        if not self._simulation or self._maintenance_busy:
-            return
-        self._maintenance_busy = True
+        frame_id = str(object_msg.frame_id or "").strip()
+        if frame_id and frame_id not in ("world", self._planning_frame):
+            return (
+                None,
+                SimulationErrorCode.INVALID_OBJECT,
+                f"Поза объекта '{object_id}' должна быть в кадре '{self._planning_frame}', "
+                f"получено: '{frame_id}'.",
+            )
+        shape = str(object_msg.shape or "").strip().lower()
+        if shape not in sg.SHAPES:
+            return (
+                None,
+                SimulationErrorCode.INVALID_SHAPE,
+                f"Неизвестная форма объекта '{object_msg.shape}'; доступно: box, cylinder, sphere.",
+            )
         try:
-            with self._lock:
-                now = time.monotonic()
-                bridge_age = (
-                    now - self._last_bridge_pose_time
-                    if self._last_bridge_pose_time > 0.0
-                    else float("inf")
-                )
-                if not self._initialized:
-                    if (
-                        self._pose_seq > 0
-                        and bridge_age <= self._bridge_timeout
-                        and self._planning_clients_ready()
-                        and self._client_ready("control", 0.0)
-                        and self.count_subscribers("/planning_scene") >= 2
-                    ):
-                        if self._full_reconcile("initial"):
-                            self._initialized = True
-                        else:
-                            self._publish_outputs_locked()
-                    return
+            dimensions = sg.normalize_dimensions(
+                shape,
+                [
+                    float(object_msg.dimensions.x),
+                    float(object_msg.dimensions.y),
+                    float(object_msg.dimensions.z),
+                ],
+            )
+        except ValueError as exc:
+            return None, SimulationErrorCode.INVALID_DIMENSIONS, str(exc)
+        try:
+            pose = _pose_msg_to_list(object_msg.pose)
+        except ValueError as exc:
+            return (
+                None,
+                SimulationErrorCode.INVALID_POSE,
+                f"Некорректная поза объекта '{object_id}': {exc}",
+            )
+        return {
+            "id": object_id,
+            "gazebo_name": geo.sanitize_gazebo_name(object_id),
+            "entity_id": 0,
+            "shape": shape,
+            "dimensions": dimensions,
+            "pose": pose,
+            "is_static": bool(object_msg.is_static),
+            "collision_enabled": bool(object_msg.collision_enabled),
+        }, SimulationErrorCode.OK, ""
 
-                # Внешний сброс мира по возврату /clock назад.
-                if self._external_reset_detected:
-                    self._external_reset_detected = False
-                    self._epoch += 1
-                    self._ignore_clock_reset = True
-                    self._reset_target_snapshot_seq = self._snapshot_seq() + 2
-                    self._resync_needed = True
-                    self._resync_reason = "reset"
-                    self._resync_not_before = now + self._reset_settle_period
-                    self._mark_inconsistent_locked(
-                        SimulationErrorCode.WORLD_RESET,
-                        "Мир сброшен: ожидается полный снимок сцены.",
-                        bridge_state="recovering",
-                    )
-                    self._resync_reason = "reset"
-                    self._publish_outputs_locked()
+    @staticmethod
+    def _validate_id_pose(object_msg: SceneObject) -> tuple[dict | None, str, str]:
+        """Проверяет идентификатор и позу для операции set_pose."""
+        object_id = str(object_msg.id or "").strip()
+        if not object_id:
+            return (
+                None,
+                SimulationErrorCode.INVALID_OBJECT_ID,
+                "Идентификатор объекта не может быть пустым.",
+            )
+        try:
+            pose = _pose_msg_to_list(object_msg.pose)
+        except ValueError as exc:
+            return (
+                None,
+                SimulationErrorCode.INVALID_POSE,
+                f"Некорректная поза объекта '{object_id}': {exc}",
+            )
+        return {"id": object_id, "pose": pose}, SimulationErrorCode.OK, ""
 
-                if bridge_age > self._bridge_timeout:
-                    if self._bridge_state != "lost" or self._consistent or not self._stale:
-                        self._mark_inconsistent_locked(
-                            SimulationErrorCode.BRIDGE_LOST,
-                            "Мост Gazebo↔ROS потерян: сцена устарела до полного снимка.",
-                            bridge_state="lost",
-                        )
-                        self._resync_reason = "bridge"
-                        self._publish_outputs_locked()
-                else:
-                    if self._bridge_state == "lost" or (
-                        self._stale and self._resync_reason not in ("reset", "initial") and not self._consistent
-                    ):
-                        if self._bridge_state == "lost":
-                            self._bridge_state = "recovering"
-                            self._code = SimulationErrorCode.SYNCING
-                            self._message = (
-                                "Мост Gazebo↔ROS восстановлен: ожидается полный снимок сцены."
-                            )
-                            self._resync_needed = True
-                            self._resync_reason = "bridge"
-                            self._resync_not_before = max(now + 0.1, self._resync_not_before)
-                            self._publish_outputs_locked()
-
-                if (
-                    self._stale
-                    and self._resync_needed
-                    and now >= self._resync_not_before
-                    and bridge_age <= self._bridge_timeout
-                ):
-                    if (
-                        self._resync_reason == "reset"
-                        and self._snapshot_seq() < self._reset_target_snapshot_seq
-                    ):
-                        pass
-                    else:
-                        reason = self._resync_reason or "bridge"
-                        if self._full_reconcile(reason):
-                            self._resync_needed = False
-                            self._resync_reason = ""
-                            self._initialized = True
-                self._refresh_monitored_scene_locked()
-                self._sync_attached_objects_locked(time.monotonic())
-        finally:
-            self._maintenance_busy = False
-
-    def _refresh_monitored_scene_locked(self) -> None:
-        """Публикует полный мир для поздно подключившихся подписчиков RViz.
-
-        Штатный MoveIt-поток /monitored_planning_scene (VOLATILE) отдаёт полный
-        PlanningScene только один раз при старте, а затем шлёт diff-сообщения.
-        Поэтому RViz, подключившийся после применения статики, видит только
-        пустые state-diff. При появлении/изменении числа подписчиков
-        /monitored_planning_scene передаём полный мир в /planning_scene_world:
-        оба Planning Scene Monitor публикуют полный снимок со столом, шкафом
-        и d455_top в /monitored_planning_scene.
-        """
-        if not self._initialized or self._planning_scene_world_pub is None:
-            return
-        subscribers = int(self.count_subscribers("/monitored_planning_scene"))
-        if subscribers != self._monitored_scene_subscribers:
-            self._monitored_scene_subscribers = subscribers
-            if subscribers > 0:
-                self._monitored_scene_publish_pending = True
-        if not self._monitored_scene_publish_pending or subscribers <= 0:
-            return
-        scene, err, _detail = self._planning_scene_get(
-            timeout=max(0.3, min(1.5, self._service_timeout))
+    @staticmethod
+    def _object_changed_geometry(old: dict, new: dict) -> bool:
+        """Проверяет смену формы, размеров, статичности и признака коллизий."""
+        return (
+            old["shape"] != new["shape"]
+            or len(old["dimensions"]) != len(new["dimensions"])
+            or any(abs(a - b) > 1e-9 for a, b in zip(old["dimensions"], new["dimensions"]))
+            or bool(old.get("is_static", True)) != bool(new.get("is_static", True))
+            or bool(old.get("collision_enabled", True))
+            != bool(new.get("collision_enabled", True))
         )
-        if err or scene is None:
-            return
-        self._planning_scene_world_pub.publish(scene.world)
-        self._monitored_scene_publish_pending = False
 
     # ------------------------------------------------------------------
-    # Обработчики сервисов: статус и управление
+    # Низкоуровневые операции Gazebo (вызываются под self._lock)
     # ------------------------------------------------------------------
 
-    def _fail_response(self, response, code: str, message: str):
-        """Заполняет общий отрицательный ответ сервиса."""
+    def _service_failure_locked(
+        self,
+        err: str | None,
+        detail: str,
+        action: str,
+        object_id: str,
+    ) -> tuple[bool, str, str]:
+        """Преобразует сбой сервиса Gazebo в код и русскую причину."""
+        if err in ("SERVICE_UNAVAILABLE", "SERVICE_TIMEOUT", "CLIENT_MISSING"):
+            self._bridge_state = "lost"
+            self._own_code = SimulationErrorCode.BRIDGE_LOST
+            self._own_message = (
+                "Мост Gazebo↔ROS недоступен: сцена устарела до полного снимка."
+            )
+            return (
+                False,
+                SimulationErrorCode.BRIDGE_LOST,
+                f"Мост Gazebo↔ROS недоступен: не удалось {action} объект '{object_id}'.",
+            )
+        return (
+            False,
+            SimulationErrorCode.GAZEBO_COMMAND_FAILED,
+            f"Gazebo не выполнил действие «{action}» для объекта '{object_id}': "
+            f"{detail or 'команда отклонена'}",
+        )
+
+    def _gazebo_spawn_entry(
+        self,
+        entry: dict,
+        gz_pose: list[float],
+        *,
+        timeout: float | None = None,
+    ) -> tuple[bool, str, str]:
+        """Создаёт SDF-сущность в Gazebo и подтверждает её снимок."""
+        types = _load_gazebo_types()
+        after_seq = self._snapshot_seq()
+        request = types["SpawnEntity"].Request()
+        request.entity_factory.name = entry["gazebo_name"]
+        request.entity_factory.sdf = geo.generate_sdf_model(
+            entry["gazebo_name"],
+            entry["shape"],
+            entry["dimensions"],
+            entry["is_static"],
+            collision_enabled=entry["collision_enabled"],
+        )
+        request.entity_factory.pose = _pose_list_to_msg(gz_pose)
+        request.entity_factory.relative_to = "world"
+        request.entity_factory.allow_renaming = False
+        call_timeout = timeout or max(3.0, self._service_timeout + 1.0)
+        response, err, detail = self._call_client("create", request, call_timeout)
+        if err or response is None or not bool(response.success):
+            if err:
+                return self._service_failure_locked(err, detail, "создать", entry["id"])
+            return (
+                False,
+                SimulationErrorCode.GAZEBO_COMMAND_FAILED,
+                f"Gazebo не создал объект '{entry['id']}': {detail or 'команда отклонена'}",
+            )
+        confirm_timeout = timeout or 3.0
+        # Динамическая модель с включёнными коллизиями сразу начинает
+        # движение под действием гравитации; подтверждаем её появление и
+        # фиксируем логическую позу команды, а не уже изменившуюся позу снимка.
+        dynamic_free = (
+            not bool(entry.get("is_static", True))
+            and bool(entry.get("collision_enabled", True))
+        )
+        confirmed, item, detail = self._wait_entity_pose(
+            entry["gazebo_name"],
+            None if dynamic_free else gz_pose,
+            present=True,
+            after_seq=after_seq,
+            timeout=confirm_timeout,
+        )
+        if not confirmed or item is None:
+            # Неуверенный результат: убираем возможный осиротевший дубль.
+            self._best_effort_delete_locked(entry["gazebo_name"], 0)
+            return (
+                False,
+                SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
+                f"Gazebo не подтвердил создание объекта '{entry['id']}' "
+                f"с ожидаемой позой: {detail}",
+            )
+        entry["entity_id"] = int(item["id"])
+        if not dynamic_free:
+            entry["pose"] = geo.pose_compose(self._inverse_base_pose, item["pose"])
+        return True, SimulationErrorCode.OK, ""
+
+    def _best_effort_delete_locked(self, gazebo_name: str, entity_id: int = 0) -> bool:
+        """Пытается удалить возможный дубль сущности без изменения состояния моста."""
+        types = _load_gazebo_types()
+        after_seq = self._snapshot_seq()
+        request = types["DeleteEntity"].Request()
+        request.entity.name = gazebo_name
+        request.entity.type = types["Entity"].MODEL
+        if entity_id:
+            request.entity.id = int(entity_id)
+        response, err, _detail = self._call_client(
+            "delete", request, min(2.0, self._service_timeout + 1.0)
+        )
+        if err or response is None or not bool(response.success):
+            return False
+        confirmed, _item, _detail = self._wait_entity_pose(
+            gazebo_name,
+            None,
+            present=False,
+            after_seq=after_seq,
+            timeout=1.0,
+        )
+        return confirmed
+
+    def _gazebo_delete_entry(
+        self,
+        entry: dict,
+        *,
+        timeout: float | None = None,
+    ) -> tuple[bool, str, str]:
+        """Удаляет сущность Gazebo и подтверждает её отсутствие снимком."""
+        types = _load_gazebo_types()
+        after_seq = self._snapshot_seq()
+        request = types["DeleteEntity"].Request()
+        request.entity.name = entry["gazebo_name"]
+        request.entity.type = types["Entity"].MODEL
+        if entry.get("entity_id", 0):
+            request.entity.id = int(entry["entity_id"])
+        response, err, detail = self._call_client(
+            "delete", request, timeout or max(3.0, self._service_timeout + 1.0)
+        )
+        if err or response is None or not bool(response.success):
+            if err:
+                return self._service_failure_locked(err, detail, "удалить", entry["id"])
+            return (
+                False,
+                SimulationErrorCode.GAZEBO_COMMAND_FAILED,
+                f"Gazebo не удалил объект '{entry['id']}': {detail or 'команда отклонена'}",
+            )
+        confirmed, _item, detail = self._wait_entity_pose(
+            entry["gazebo_name"],
+            None,
+            present=False,
+            after_seq=after_seq,
+            timeout=timeout or 3.0,
+        )
+        if not confirmed:
+            return (
+                False,
+                SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
+                f"Gazebo не подтвердил удаление объекта '{entry['id']}': {detail}",
+            )
+        return True, SimulationErrorCode.OK, ""
+
+    def _gazebo_set_pose_entry(
+        self,
+        entry: dict,
+        gz_pose: list[float],
+        *,
+        timeout: float | None = None,
+    ) -> tuple[bool, str, str, dict | None]:
+        """Перемещает сущность Gazebo и подтверждает позу снимком."""
+        types = _load_gazebo_types()
+        after_seq = self._snapshot_seq()
+        request = types["SetEntityPose"].Request()
+        request.entity.name = entry["gazebo_name"]
+        request.entity.type = types["Entity"].MODEL
+        if entry.get("entity_id", 0):
+            request.entity.id = int(entry["entity_id"])
+        request.pose = _pose_list_to_msg(gz_pose)
+        response, err, detail = self._call_client(
+            "set_pose", request, timeout or max(3.0, self._service_timeout + 1.0)
+        )
+        if err or response is None or not bool(response.success):
+            if err:
+                ok, code, message = self._service_failure_locked(
+                    err, detail, "переместить", entry["id"]
+                )
+                return ok, code, message, None
+            return (
+                False,
+                SimulationErrorCode.GAZEBO_COMMAND_FAILED,
+                f"Gazebo не переместил объект '{entry['id']}': "
+                f"{detail or 'команда отклонена'}",
+                None,
+            )
+        # Свободная динамическая модель после SetEntityPose может сразу
+        # изменить позу под действием гравитации; подтверждаем применение
+        # команды появлением и свежим снимком, не требуя неподвижности позы.
+        dynamic_free = (
+            not bool(entry.get("is_static", True))
+            and bool(entry.get("collision_enabled", True))
+        )
+        confirmed, item, detail = self._wait_entity_pose(
+            entry["gazebo_name"],
+            None if dynamic_free else gz_pose,
+            present=True,
+            after_seq=after_seq,
+            timeout=timeout or 3.0,
+        )
+        if not confirmed or item is None:
+            return (
+                False,
+                SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
+                f"Gazebo не подтвердил позу объекта '{entry['id']}': {detail}",
+                None,
+            )
+        return True, SimulationErrorCode.OK, "", item
+
+    def _restore_entry_locked(
+        self,
+        entry: dict,
+        gz_pose: list[float],
+        *,
+        timeout: float = 2.0,
+    ) -> bool:
+        """Восстанавливает прежнюю сущность Gazebo при подтверждённом откате."""
+        self._best_effort_delete_locked(entry["gazebo_name"], 0)
+        restored = dict(entry)
+        restored["entity_id"] = 0
+        ok, _code, _message = self._gazebo_spawn_entry(restored, gz_pose, timeout=timeout)
+        if not ok:
+            return False
+        self._objects[restored["id"]] = restored
+        return True
+
+    # ------------------------------------------------------------------
+    # Операции адаптера
+    # ------------------------------------------------------------------
+
+    def _adapter_fail(self, response, code: str, message: str):
+        """Заполняет отрицательный ответ адаптера."""
         response.success = False
         response.code = code
         response.message = message
-        if hasattr(response, "revision"):
-            response.revision = int(self._revision)
-        if hasattr(response, "epoch"):
-            response.epoch = int(self._epoch)
-        if hasattr(response, "status"):
-            response.status = self._build_status_locked()
         return response
 
-    def _succeed_response(self, response, code: str, message: str):
-        """Заполняет общий положительный ответ сервиса."""
+    def _adapter_succeed(self, response, code: str, message: str):
+        """Заполняет положительный ответ адаптера."""
         response.success = True
         response.code = code
         response.message = message
-        if hasattr(response, "revision"):
-            response.revision = int(self._revision)
-        if hasattr(response, "epoch"):
-            response.epoch = int(self._epoch)
-        if hasattr(response, "status"):
-            response.status = self._build_status_locked()
         return response
 
-    def _reject_not_simulation(self, response, operation: str = ""):
-        """Отклоняет операцию вне симуляции с русской причиной."""
-        detail = (
-            f"Операция '{operation}' отклонена: управление симуляцией доступно "
-            "только в режиме simulation (текущий режим: real)."
-            if operation
-            else "Операция недоступна: узел запущен в физическом режиме (mode=real); "
-            "управление сценой и симуляцией разрешено только в mode=simulation."
+    def _op_spawn_locked(self, request, response):
+        """Создаёт объект в Gazebo по команде узла сцены."""
+        entry, code, message = self._validate_object_msg(request.object)
+        if entry is None:
+            return self._adapter_fail(response, code, message)
+        object_id = entry["id"]
+        if object_id in self._objects:
+            return self._adapter_fail(
+                response,
+                SimulationErrorCode.OBJECT_ALREADY_EXISTS,
+                f"Объект '{object_id}' уже создан в Gazebo.",
+            )
+        gz_pose = geo.pose_compose(self._robot_base_pose, entry["pose"])
+        ok, code, message = self._gazebo_spawn_entry(entry, gz_pose)
+        if not ok:
+            return self._adapter_fail(response, code, message)
+        self._objects[object_id] = entry
+        response.object = self._object_to_msg(entry)
+        return self._adapter_succeed(
+            response,
+            SimulationErrorCode.OK,
+            f"Объект '{object_id}' создан в Gazebo и подтверждён.",
         )
-        return self._fail_response(response, SimulationErrorCode.SIMULATION_DISABLED, detail)
+
+    def _op_set_pose_locked(self, request, response):
+        """Перемещает существующий объект без пересоздания сущности."""
+        parsed, code, message = self._validate_id_pose(request.object)
+        if parsed is None:
+            return self._adapter_fail(response, code, message)
+        object_id = parsed["id"]
+        old_entry = self._objects.get(object_id)
+        if old_entry is None:
+            return self._adapter_fail(
+                response,
+                SimulationErrorCode.OBJECT_NOT_FOUND,
+                f"Объект '{object_id}' не найден в адаптере Gazebo.",
+            )
+        snapshot_item = self._entity_snapshot_entry(old_entry["gazebo_name"])
+        old_gz_pose = (
+            list(snapshot_item["pose"])
+            if snapshot_item is not None
+            else geo.pose_compose(self._robot_base_pose, old_entry["pose"])
+        )
+        new_entry = dict(old_entry)
+        new_entry["pose"] = list(parsed["pose"])
+        gz_pose = geo.pose_compose(self._robot_base_pose, new_entry["pose"])
+
+        ok, code, message, item = self._gazebo_set_pose_entry(old_entry, gz_pose)
+        if not ok or item is None:
+            if code == SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED:
+                # Возвращаем подтверждённую позу, чтобы не оставить объект
+                # в неопределённом положении.
+                restore_ok, _r_code, _r_msg, restored_item = self._gazebo_set_pose_entry(
+                    old_entry, old_gz_pose, timeout=2.0
+                )
+                if restore_ok and restored_item is not None:
+                    old_entry["entity_id"] = int(restored_item["id"])
+                    old_entry["pose"] = geo.pose_compose(
+                        self._inverse_base_pose, restored_item["pose"]
+                    )
+                    self._objects[object_id] = old_entry
+            return self._adapter_fail(response, code, message)
+
+        new_entry["entity_id"] = int(item["id"])
+        new_entry["pose"] = geo.pose_compose(self._inverse_base_pose, item["pose"])
+        self._objects[object_id] = new_entry
+        response.object = self._object_to_msg(new_entry)
+        return self._adapter_succeed(
+            response,
+            SimulationErrorCode.OK,
+            f"Поза объекта '{object_id}' обновлена и подтверждена.",
+        )
+
+    def _op_update_locked(self, request, response):
+        """Обновляет объект: позу через SetEntityPose, геометрию пересозданием."""
+        new_entry, code, message = self._validate_object_msg(request.object)
+        if new_entry is None:
+            return self._adapter_fail(response, code, message)
+        object_id = new_entry["id"]
+        old_entry = self._objects.get(object_id)
+        if old_entry is None:
+            return self._adapter_fail(
+                response,
+                SimulationErrorCode.OBJECT_NOT_FOUND,
+                f"Объект '{object_id}' не найден в адаптере Gazebo.",
+            )
+        new_entry["gazebo_name"] = old_entry["gazebo_name"]
+        new_entry["entity_id"] = int(old_entry.get("entity_id", 0))
+
+        snapshot_item = self._entity_snapshot_entry(old_entry["gazebo_name"])
+        old_gz_actual = (
+            list(snapshot_item["pose"])
+            if snapshot_item is not None
+            else geo.pose_compose(self._robot_base_pose, old_entry["pose"])
+        )
+        old_world_actual = (
+            geo.pose_compose(self._inverse_base_pose, old_gz_actual)
+            if snapshot_item is not None
+            else list(old_entry["pose"])
+        )
+
+        # При отключении коллизий у подвижной модели без явной команды позы
+        # фиксируем текущую подтверждённую позу из снимка Gazebo, чтобы она
+        # не провалилась и не уехала. Явно заданная новая поза сохраняется.
+        if (
+            bool(old_entry.get("collision_enabled", True))
+            and not bool(new_entry.get("collision_enabled", True))
+            and not bool(old_entry.get("is_static", True))
+            and snapshot_item is not None
+            and _pose_close(
+                new_entry["pose"], old_entry["pose"], pos_tol=1e-9, ang_tol=1e-6
+            )
+        ):
+            new_entry["pose"] = list(old_world_actual)
+
+        geometry_changed = self._object_changed_geometry(old_entry, new_entry)
+        pose_changed = not _pose_close(
+            new_entry["pose"], old_entry["pose"], pos_tol=1e-9, ang_tol=1e-6
+        )
+        gz_pose = geo.pose_compose(self._robot_base_pose, new_entry["pose"])
+
+        if geometry_changed:
+            ok, code, message = self._gazebo_delete_entry(old_entry)
+            if not ok:
+                return self._adapter_fail(response, code, message)
+            ok, code, message = self._gazebo_spawn_entry(new_entry, gz_pose)
+            if not ok:
+                rollback_ok = self._restore_entry_locked(old_entry, old_gz_actual)
+                if rollback_ok:
+                    return self._adapter_fail(
+                        response,
+                        code,
+                        f"{message} Откат восстановил прежнюю модель объекта '{object_id}'.",
+                    )
+                self._objects.pop(object_id, None)
+                return self._adapter_fail(
+                    response,
+                    code,
+                    f"{message} Откат не подтверждён: объект '{object_id}' требует полной сверки.",
+                )
+            self._objects[object_id] = new_entry
+            response.object = self._object_to_msg(new_entry)
+            return self._adapter_succeed(
+                response,
+                SimulationErrorCode.OK,
+                f"Объект '{object_id}' пересоздан в Gazebo с обновлёнными свойствами.",
+            )
+
+        if pose_changed:
+            ok, code, message, item = self._gazebo_set_pose_entry(old_entry, gz_pose)
+            if not ok or item is None:
+                if code == SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED:
+                    restore_ok, _r_code, _r_msg, restored_item = self._gazebo_set_pose_entry(
+                        old_entry, old_gz_actual, timeout=2.0
+                    )
+                    if restore_ok and restored_item is not None:
+                        old_entry["entity_id"] = int(restored_item["id"])
+                        old_entry["pose"] = geo.pose_compose(
+                            self._inverse_base_pose, restored_item["pose"]
+                        )
+                        self._objects[object_id] = old_entry
+                return self._adapter_fail(response, code, message)
+            new_entry["entity_id"] = int(item["id"])
+            new_entry["pose"] = geo.pose_compose(self._inverse_base_pose, item["pose"])
+            self._objects[object_id] = new_entry
+            response.object = self._object_to_msg(new_entry)
+            return self._adapter_succeed(
+                response,
+                SimulationErrorCode.OK,
+                f"Поза объекта '{object_id}' обновлена и подтверждена.",
+            )
+
+        # Свойства и поза не изменились: подтверждаем текущее состояние снимком.
+        if snapshot_item is None:
+            return self._adapter_fail(
+                response,
+                SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
+                f"Объект '{object_id}' отсутствует в последнем снимке Gazebo.",
+            )
+        old_entry["entity_id"] = int(snapshot_item["id"])
+        old_entry["pose"] = geo.pose_compose(
+            self._inverse_base_pose, snapshot_item["pose"]
+        )
+        self._objects[object_id] = old_entry
+        response.object = self._object_to_msg(old_entry)
+        return self._adapter_succeed(
+            response,
+            SimulationErrorCode.OK,
+            f"Состояние объекта '{object_id}' подтверждено без изменений.",
+        )
+
+    def _op_delete_locked(self, request, response):
+        """Удаляет объект из Gazebo по логическому id."""
+        object_id = str(request.object.id or "").strip()
+        if not object_id:
+            return self._adapter_fail(
+                response,
+                SimulationErrorCode.INVALID_OBJECT_ID,
+                "Идентификатор объекта не может быть пустым.",
+            )
+        old_entry = self._objects.get(object_id)
+        if old_entry is None:
+            return self._adapter_fail(
+                response,
+                SimulationErrorCode.OBJECT_NOT_FOUND,
+                f"Объект '{object_id}' не найден в адаптере Gazebo.",
+            )
+        ok, code, message = self._gazebo_delete_entry(old_entry)
+        if not ok:
+            return self._adapter_fail(response, code, message)
+        self._objects.pop(object_id, None)
+        response.object = self._object_to_msg(old_entry)
+        return self._adapter_succeed(
+            response,
+            SimulationErrorCode.OK,
+            f"Объект '{object_id}' удалён из Gazebo и его отсутствие подтверждено.",
+        )
+
+    def _op_get_objects_locked(self, response):
+        """Возвращает объекты адаптера с позами из свежего снимка Gazebo."""
+        snapshot, _seq = self._get_snapshot()
+        objects: list[SceneObject] = []
+        missing: list[str] = []
+        for object_id in sorted(self._objects):
+            entry = self._objects[object_id]
+            item = snapshot.get(entry["gazebo_name"])
+            if item is None:
+                # Чтение состояния не удаляет запись о логическом объекте:
+                # временное отсутствие наблюдения должно блокировать сцену,
+                # а не подменять его скрытым пересозданием сущности.
+                missing.append(object_id)
+                continue
+            entry["entity_id"] = int(item["id"])
+            entry["pose"] = geo.pose_compose(
+                self._inverse_base_pose, item["pose"]
+            )
+            objects.append(self._object_to_msg(entry))
+        response.objects = objects
+        return self._adapter_succeed(
+            response,
+            SimulationErrorCode.OK,
+            f"Получено подтверждённых объектов сцены: {len(objects)}.",
+        )
+
+    # ------------------------------------------------------------------
+    # Обработчики сервисов: статус, управление и адаптер
+    # ------------------------------------------------------------------
 
     def _handle_get_status(self, _request, response):
-        """Возвращает текущее состояние симуляции и сцены."""
+        """Возвращает текущее состояние симуляции и зеркала сцены."""
         with self._lock:
             status = self._build_status_locked()
             response.success = True
@@ -1407,9 +1673,33 @@ class IiwaSimulationNode(Node):
             response.status = status
             return response
 
+    def _control_fail(self, response, code: str, message: str):
+        """Заполняет отрицательный ответ управления симуляцией."""
+        with self._lock:
+            status = self._build_status_locked()
+            response.success = False
+            response.code = code
+            response.message = message
+            response.status = status
+            return response
+
+    def _control_succeed(self, response, code: str, message: str):
+        """Заполняет положительный ответ управления симуляцией."""
+        with self._lock:
+            status = self._build_status_locked()
+            response.success = True
+            response.code = code
+            response.message = message
+            response.status = status
+            return response
+
     def _handle_control(self, request, response):
         """Выполняет операцию управления временем и коэффициентом симуляции."""
-        operation = (request.operation or "").strip().lower()
+        operation = str(request.operation or "").strip().lower()
+        # Сброс выполняет синхронный вызов события сцены, поэтому он не должен
+        # удерживать основную блокировку узла.
+        if self._simulation and operation == "reset":
+            return self._handle_reset_command(response)
         with self._lock:
             if not self._simulation:
                 if operation == "status":
@@ -1421,13 +1711,11 @@ class IiwaSimulationNode(Node):
                     )
                     response.status = status
                     return response
-                return self._reject_not_simulation(response, operation or "control")
-
-            if not self._initialized and operation != "status":
-                return self._fail_response(
+                return self._control_fail(
                     response,
-                    SimulationErrorCode.SCENE_INCONSISTENT,
-                    "Сцена ещё не согласована: операция управления временем отклонена.",
+                    SimulationErrorCode.SIMULATION_DISABLED,
+                    f"Операция '{operation or 'control'}' отклонена: управление симуляцией "
+                    "доступно только в режиме simulation (текущий режим: real).",
                 )
 
             if operation == "status":
@@ -1438,98 +1726,266 @@ class IiwaSimulationNode(Node):
                 response.status = status
                 return response
 
+            ready, code, message = self._scene_control_ready_locked()
+            if not ready:
+                return self._control_fail(response, code, message)
+
             if operation in ("pause", "resume"):
                 pause = operation == "pause"
-                ok, code, detail = self._gazebo_control(pause=pause)
+                ok, code, detail = self._gazebo_control_locked(pause=pause)
                 if not ok:
-                    self._publish_outputs_locked()
-                    return self._fail_response(response, code, detail)
+                    self._publish_status_locked()
+                    return self._control_fail(response, code, detail)
                 self._paused = pause
                 self._stepping = False
-                self._code = SimulationErrorCode.OK
-                self._message = (
+                self._own_code = SimulationErrorCode.OK
+                self._own_message = (
                     "Симуляция поставлена на паузу."
                     if pause
                     else "Симуляция продолжена."
                 )
-                self._publish_outputs_locked()
-                return self._succeed_response(response, SimulationErrorCode.OK, self._message)
+                self._publish_status_locked()
+                return self._control_succeed(
+                    response, SimulationErrorCode.OK, self._own_message
+                )
 
             if operation == "step":
                 if request.steps not in (0, 1):
-                    return self._fail_response(
+                    return self._control_fail(
                         response,
                         SimulationErrorCode.INVALID_STEP_COUNT,
                         "За один вызов разрешён ровно один физический такт (steps=0 или 1).",
                     )
                 if not self._paused:
-                    return self._fail_response(
+                    return self._control_fail(
                         response,
                         SimulationErrorCode.NOT_PAUSED,
                         "Одиночный шаг доступен только на паузе симуляции.",
                     )
-                ok, code, detail = self._gazebo_control(pause=True, step=True)
+                ok, code, detail = self._gazebo_control_locked(pause=True, step=True)
                 if not ok:
-                    self._publish_outputs_locked()
-                    return self._fail_response(response, code, detail)
+                    self._publish_status_locked()
+                    return self._control_fail(response, code, detail)
                 self._stepping = False
-                self._code = SimulationErrorCode.OK
-                self._message = "Выполнен один физический такт симуляции."
-                self._publish_outputs_locked()
-                return self._succeed_response(response, SimulationErrorCode.OK, self._message)
-
-            if operation == "reset":
-                self._ignore_clock_reset = True
-                ok, code, detail = self._gazebo_reset()
-                if not ok:
-                    self._ignore_clock_reset = False
-                    self._publish_outputs_locked()
-                    return self._fail_response(response, code, detail)
-                self._epoch += 1
-                self._speed_factor = 1.0
-                self._stepping = False
-                self._reset_target_snapshot_seq = self._snapshot_seq() + 2
-                self._resync_needed = True
-                self._resync_reason = "reset"
-                self._resync_not_before = time.monotonic() + self._reset_settle_period
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.WORLD_RESET,
-                    "Мир сброшен: ожидается полный снимок сцены.",
-                    bridge_state="recovering",
+                self._own_code = SimulationErrorCode.OK
+                self._own_message = "Выполнен один физический такт симуляции."
+                self._publish_status_locked()
+                return self._control_succeed(
+                    response, SimulationErrorCode.OK, self._own_message
                 )
-                self._resync_reason = "reset"
-                self._publish_outputs_locked()
-                response.success = True
-                response.code = SimulationErrorCode.WORLD_RESET
-                response.message = "Мир сброшен: ожидается полный снимок сцены."
-                response.status = self._build_status_locked()
-                return response
 
             if operation == "set_speed_factor":
                 factor = float(request.speed_factor)
                 if not math.isfinite(factor) or factor <= 0.0:
-                    return self._fail_response(
+                    return self._control_fail(
                         response,
                         SimulationErrorCode.INVALID_SPEED_FACTOR,
-                        f"Коэффициент скорости должен быть положительным конечным числом, получено: {factor}",
+                        "Коэффициент скорости должен быть положительным конечным числом, "
+                        f"получено: {factor}",
                     )
-                ok, code, detail = self._set_gazebo_speed_factor(factor)
+                ok, code, detail = self._set_gazebo_speed_factor_locked(factor)
                 if not ok:
-                    return self._fail_response(response, code, detail)
+                    return self._control_fail(response, code, detail)
                 self._speed_factor = factor
-                self._code = SimulationErrorCode.OK
-                self._message = f"Коэффициент скорости симуляции установлен: {factor:g}."
-                self._publish_outputs_locked()
-                return self._succeed_response(response, SimulationErrorCode.OK, self._message)
+                self._own_code = SimulationErrorCode.OK
+                self._own_message = (
+                    f"Коэффициент скорости симуляции установлен: {factor:g}."
+                )
+                self._publish_status_locked()
+                return self._control_succeed(
+                    response, SimulationErrorCode.OK, self._own_message
+                )
 
-            return self._fail_response(
+            return self._control_fail(
                 response,
                 SimulationErrorCode.INVALID_OPERATION,
                 f"Неизвестная операция управления симуляцией: '{operation}'. "
                 "Доступно: status, pause, resume, step, reset, set_speed_factor.",
             )
 
-    def _gazebo_control(
+    def _handle_reset_command(self, response):
+        """Сбрасывает мир Gazebo только после допуска сцены и подтверждённого покоя.
+
+        До ControlWorld запрашивается взаимное исключение и резервирование
+        эпохи у владельца сцены. После фактического сброса доставляется
+        идемпотентное событие reset с тем же request_id; прочие команды
+        остаются заблокированными до завершения восстановления.
+        """
+        request_id = f"reset-{uuid.uuid4().hex[:16]}"
+        reset_message = "Мир сброшен: ожидается полный снимок сцены."
+        with self._lock:
+            if self._resetting:
+                status = self._build_status_locked()
+                response.success = False
+                response.code = SimulationErrorCode.RESET_IN_PROGRESS
+                response.message = (
+                    "Сброс мира уже выполняется: дождитесь завершения восстановления."
+                )
+                response.status = status
+                return response
+            if self._reset_uncertain_request_id:
+                status = self._build_status_locked()
+                response.success = False
+                response.code = SimulationErrorCode.RESET_IN_PROGRESS
+                response.message = (
+                    "Предыдущий сброс мира имеет неопределённый исход: "
+                    "повторная физическая команда запрещена до сверки состояния."
+                )
+                response.status = status
+                return response
+            self._resetting = True
+
+        admission = self._call_scene_admission(
+            "reset_begin",
+            request_id=request_id,
+            message="Управляемый сброс мира: требуется подтверждённый покой и резервирование эпохи.",
+            timeout=3.0,
+        )
+        if admission is None or not bool(getattr(admission, "success", False)):
+            code = (
+                str(getattr(admission, "code", "") or "")
+                if admission is not None
+                else ""
+            ) or "SCENE_STATE_UNAVAILABLE"
+            message = (
+                str(getattr(admission, "message", "") or "")
+                if admission is not None
+                else ""
+            ) or (
+                "Узел сцены не подтвердил допуск управляемого сброса: "
+                "шлюз /scene/admission недоступен."
+            )
+            with self._lock:
+                self._resetting = False
+                status = self._build_status_locked()
+            response.success = False
+            response.code = code
+            response.message = message
+            response.status = status
+            return response
+
+        reserved_epoch = int(getattr(admission, "epoch", 0) or 0)
+        with self._lock:
+            self._hold_clock_reset_ignore()
+            ok, code, detail = self._gazebo_control_locked(reset_all=True)
+            failure_unknown = bool(self._last_control_failure_unknown)
+            if not ok:
+                self._resetting = False
+                if failure_unknown:
+                    self._reset_uncertain_request_id = request_id
+                    self._pending_reset_request_id = request_id
+                    self._pending_reset_message = (
+                        "Исход сброса мира неизвестен: повторная физическая команда "
+                        "запрещена до сверки состояния."
+                    )
+                    self._pending_reset_epoch = int(reserved_epoch or 0)
+                    self._scene_available = True
+                    self._scene_consistent = False
+                    self._scene_stale = True
+                    self._scene_code = SimulationErrorCode.WORLD_RESET
+                    self._scene_message = self._pending_reset_message
+                self._publish_status_locked()
+            else:
+                self._arm_clock_reset_ignore(2)
+                self._last_bridge_pose_time = time.monotonic()
+                self._bridge_seen = True
+                self._objects.clear()
+                self._bridge_state = "recovering"
+                self._speed_factor = 1.0
+                self._stepping = False
+                self._external_reset_detected = False
+                self._scene_available = True
+                self._scene_consistent = False
+                self._scene_stale = True
+                self._scene_code = SimulationErrorCode.WORLD_RESET
+                self._scene_message = reset_message
+                self._own_code = SimulationErrorCode.WORLD_RESET
+                self._own_message = reset_message
+                self._pending_reset_epoch = int(reserved_epoch or 0)
+                self._pending_reset_message = reset_message
+                self._pending_reset_request_id = request_id
+
+        if not ok:
+            if failure_unknown:
+                self._call_scene_admission(
+                    "reset_unknown",
+                    request_id=request_id,
+                    message=self._pending_reset_message,
+                    timeout=1.0,
+                )
+            else:
+                self._call_scene_admission(
+                    "reset_abort",
+                    request_id=request_id,
+                    message="Gazebo явно отклонил сброс мира без изменения состояния.",
+                    timeout=1.0,
+                )
+                with self._lock:
+                    self._pending_reset_epoch = 0
+                    self._pending_reset_message = ""
+                    self._pending_reset_request_id = ""
+                    self._disarm_clock_reset_ignore()
+                    self._publish_status_locked()
+            with self._lock:
+                status = self._build_status_locked()
+            response.success = False
+            response.code = code
+            response.message = detail
+            response.status = status
+            return response
+
+        event_response = self._call_scene_event(
+            "reset",
+            "Мир Gazebo сброшен командой: требуется полный снимок сцены.",
+            timeout=1.5,
+            target_epoch=reserved_epoch,
+            request_id=request_id,
+        )
+        delivered = False
+        delivered_epoch = 0
+        if event_response is not None and bool(getattr(event_response, "success", False)):
+            delivered_epoch = int(getattr(event_response, "epoch", 0) or 0)
+            if reserved_epoch == 0 or delivered_epoch >= reserved_epoch:
+                delivered = True
+
+        with self._lock:
+            if delivered:
+                self._apply_scene_event_response_locked(event_response)
+                self._scene_epoch = max(int(self._scene_epoch), int(delivered_epoch))
+                self._pending_reset_epoch = 0
+                self._pending_reset_message = ""
+                self._pending_reset_request_id = ""
+            self._resetting = False
+            self._last_bridge_pose_time = time.monotonic()
+            self._bridge_seen = True
+            status = self._build_status_locked()
+            if not delivered:
+                status.epoch = int(reserved_epoch or self._scene_epoch)
+                status.revision = int(self._scene_revision)
+                status.consistent = False
+                status.stale = True
+                status.bridge_state = "recovering"
+                status.code = SimulationErrorCode.WORLD_RESET
+                status.message = (
+                    "Мир сброшен: подтверждение узла сцены ожидается, событие будет повторено."
+                )
+            else:
+                status.epoch = int(self._scene_epoch)
+                status.consistent = False
+                status.stale = True
+                status.bridge_state = "recovering"
+                status.code = SimulationErrorCode.WORLD_RESET
+                status.message = str(
+                    getattr(event_response, "message", "") or reset_message
+                )
+            self._status_pub.publish(status)
+            response.success = True
+            response.code = SimulationErrorCode.WORLD_RESET
+            response.message = status.message
+            response.status = status
+            return response
+
+    def _gazebo_control_locked(
         self,
         *,
         pause: bool | None = None,
@@ -1537,40 +1993,40 @@ class IiwaSimulationNode(Node):
         reset_all: bool = False,
     ) -> tuple[bool, str, str]:
         """Вызывает ControlWorld через ros_gz_bridge и обрабатывает сбой моста."""
-        request = ControlWorld.Request()
+        types = _load_gazebo_types()
+        request = types["ControlWorld"].Request()
         if pause is not None:
             request.world_control.pause = bool(pause)
         request.world_control.step = bool(step)
         if reset_all:
             request.world_control.reset.all = True
+        self._last_control_failure_unknown = False
         response, err, detail = self._call_client(
             "control", request, self._service_timeout
         )
         if err or response is None or not bool(response.success):
-            if err in ("SERVICE_UNAVAILABLE", "SERVICE_TIMEOUT"):
-                self._mark_inconsistent_locked(
+            if err in ("SERVICE_UNAVAILABLE", "SERVICE_TIMEOUT", "CLIENT_MISSING", "SERVICE_ERROR"):
+                self._last_control_failure_unknown = True
+                self._bridge_state = "lost"
+                self._own_code = SimulationErrorCode.BRIDGE_LOST
+                self._own_message = (
+                    "Мост Gazebo↔ROS недоступен: сцена устарела до полного снимка."
+                )
+                return (
+                    False,
                     SimulationErrorCode.BRIDGE_LOST,
-                    "Мост Gazebo↔ROS недоступен: сцена устарела до полного снимка.",
-                    bridge_state="lost",
+                    "Мост Gazebo↔ROS недоступен: управление симуляцией невозможно.",
                 )
-                self._resync_reason = "bridge"
-                return False, SimulationErrorCode.BRIDGE_LOST, (
-                    "Мост Gazebo↔ROS недоступен: управление симуляцией невозможно."
-                )
-            self._mark_inconsistent_locked(
+            self._own_code = SimulationErrorCode.GAZEBO_COMMAND_FAILED
+            self._own_message = f"Gazebo отклонил команду управления: {detail}"
+            return (
+                False,
                 SimulationErrorCode.GAZEBO_COMMAND_FAILED,
-                f"Gazebo отклонил команду управления: {detail}",
-            )
-            return False, SimulationErrorCode.GAZEBO_COMMAND_FAILED, (
-                f"Gazebo отклонил команду управления: {detail}"
+                self._own_message,
             )
         return True, SimulationErrorCode.OK, ""
 
-    def _gazebo_reset(self) -> tuple[bool, str, str]:
-        """Сбрасывает мир Gazebo через ControlWorld(reset.all=true)."""
-        return self._gazebo_control(reset_all=True)
-
-    def _set_gazebo_speed_factor(self, factor: float) -> tuple[bool, str, str]:
+    def _set_gazebo_speed_factor_locked(self, factor: float) -> tuple[bool, str, str]:
         """Устанавливает real_time_factor мира через сервис Gazebo set_physics."""
         gz_binary = shutil.which("gz")
         if not gz_binary:
@@ -1612,857 +2068,248 @@ class IiwaSimulationNode(Node):
             combined = (result.stdout + "\n" + result.stderr).lower()
             if result.returncode == 0 and "data: true" in combined:
                 return True, SimulationErrorCode.OK, ""
-            last_detail = (result.stdout + " " + result.stderr).strip() or f"код {result.returncode}"
+            last_detail = (
+                (result.stdout + " " + result.stderr).strip()
+                or f"код {result.returncode}"
+            )
         return False, SimulationErrorCode.GAZEBO_COMMAND_FAILED, (
             f"Gazebo не подтвердил коэффициент скорости {factor:g}: {last_detail}"
         )
 
-    # ------------------------------------------------------------------
-    # Валидация объектов
-    # ------------------------------------------------------------------
-
-    def _validate_object_request(
-        self,
-        object_msg: SceneObject,
-    ) -> tuple[dict | None, str, str]:
-        """Проверяет сообщение объекта и готовит внутреннее описание."""
-        object_id = (object_msg.id or "").strip()
-        if not object_id:
-            return None, SimulationErrorCode.INVALID_OBJECT_ID, "Идентификатор объекта не может быть пустым."
-        if object_id == "collaborative_robot_table" or object_id in self._static_objects:
-            return None, SimulationErrorCode.RESERVED_OBJECT_ID, (
-                f"Идентификатор '{object_id}' зарезервирован за статическим объектом мира."
-            )
-        shape = (object_msg.shape or "").strip().lower()
-        if shape not in geo.SHAPES:
-            return None, SimulationErrorCode.INVALID_SHAPE, (
-                f"Неизвестная форма объекта '{object_msg.shape}'; доступно: box, cylinder, sphere."
-            )
-        try:
-            dimensions = geo.normalize_dimensions(
-                shape,
-                [
-                    float(object_msg.dimensions.x),
-                    float(object_msg.dimensions.y),
-                    float(object_msg.dimensions.z),
-                ],
-            )
-        except ValueError as exc:
-            return None, SimulationErrorCode.INVALID_DIMENSIONS, str(exc)
-        try:
-            pose = _pose_msg_to_list(object_msg.pose)
-        except ValueError as exc:
-            return None, SimulationErrorCode.INVALID_POSE, f"Некорректная поза объекта: {exc}"
-        return {
-            "id": object_id,
-            "gazebo_name": geo.sanitize_gazebo_name(object_id),
-            "entity_id": 0,
-            "shape": shape,
-            "dimensions": dimensions,
-            "pose": pose,
-            "static": bool(object_msg.is_static),
-            "attached": False,
-            "link_name": "",
-            "relative_pose": _identity_pose_list(),
-            "synced_gz_pose": None,
-        }, "OK", ""
-
-    @staticmethod
-    def _object_changed_geometry(old: dict, new: dict) -> bool:
-        """Проверяет смену формы, размеров или статичности объекта."""
-        return (
-            old["shape"] != new["shape"]
-            or len(old["dimensions"]) != len(new["dimensions"])
-            or any(abs(a - b) > 1e-9 for a, b in zip(old["dimensions"], new["dimensions"]))
-            or bool(old.get("static", True)) != bool(new.get("static", True))
-        )
-
-    # ------------------------------------------------------------------
-    # Обработчики объектов сцены
-    # ------------------------------------------------------------------
-
-    def _gazebo_spawn_entity(self, entry: dict, pose: list[float]) -> tuple[bool, str, str]:
-        """Создаёт SDF-сущность в Gazebo и подтверждает её снимок."""
-        after_seq = self._snapshot_seq()
-        request = SpawnEntity.Request()
-        request.entity_factory.name = entry["gazebo_name"]
-        request.entity_factory.sdf = geo.generate_sdf_model(
-            entry["gazebo_name"],
-            entry["shape"],
-            entry["dimensions"],
-            entry["static"],
-        )
-        request.entity_factory.pose = _pose_list_to_msg(pose)
-        request.entity_factory.relative_to = "world"
-        request.entity_factory.allow_renaming = False
-        response, err, detail = self._call_client(
-            "create", request, max(3.0, self._service_timeout + 1.0)
-        )
-        if err or response is None or not bool(response.success):
-            if err in ("SERVICE_UNAVAILABLE", "SERVICE_TIMEOUT"):
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.BRIDGE_LOST,
-                    "Мост Gazebo↔ROS недоступен при создании объекта: сцена устарела.",
-                    bridge_state="lost",
-                )
-                self._resync_reason = "bridge"
-                return False, SimulationErrorCode.BRIDGE_LOST, (
-                    "Мост Gazebo↔ROS недоступен: объект не создан."
-                )
-            return False, SimulationErrorCode.GAZEBO_COMMAND_FAILED, (
-                f"Gazebo не создал объект '{entry['id']}': {detail}"
-            )
-        confirmed, item, detail = self._wait_entity_pose(
-            entry["gazebo_name"],
-            pose,
-            present=True,
-            after_seq=after_seq,
-            timeout=3.0,
-        )
-        if not confirmed or item is None:
-            self._mark_inconsistent_locked(
-                SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
-                detail,
-            )
-            self._resync_reason = "bridge"
-            return False, SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED, detail
-        return True, SimulationErrorCode.OK, ""
-
-    def _gazebo_delete_entity(self, entry: dict) -> tuple[bool, str, str]:
-        """Удаляет сущность Gazebo и подтверждает её отсутствие снимком."""
-        after_seq = self._snapshot_seq()
-        request = DeleteEntity.Request()
-        request.entity.name = entry["gazebo_name"]
-        request.entity.type = Entity.MODEL
-        if entry.get("entity_id", 0):
-            request.entity.id = int(entry["entity_id"])
-        response, err, detail = self._call_client(
-            "delete", request, max(3.0, self._service_timeout + 1.0)
-        )
-        if err or response is None or not bool(response.success):
-            if err in ("SERVICE_UNAVAILABLE", "SERVICE_TIMEOUT"):
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.BRIDGE_LOST,
-                    "Мост Gazebo↔ROS недоступен при удалении объекта: сцена устарела.",
-                    bridge_state="lost",
-                )
-                self._resync_reason = "bridge"
-                return False, SimulationErrorCode.BRIDGE_LOST, (
-                    "Мост Gazebo↔ROS недоступен: объект не удалён."
-                )
-            return False, SimulationErrorCode.GAZEBO_COMMAND_FAILED, (
-                f"Gazebo не удалил объект '{entry['id']}': {detail}"
-            )
-        confirmed, _item, detail = self._wait_entity_pose(
-            entry["gazebo_name"],
-            None,
-            present=False,
-            after_seq=after_seq,
-            timeout=3.0,
-        )
-        if not confirmed:
-            self._mark_inconsistent_locked(
-                SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
-                detail,
-            )
-            self._resync_reason = "bridge"
-            return False, SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED, detail
-        return True, SimulationErrorCode.OK, ""
-
-    def _gazebo_set_pose(
-        self,
-        entry: dict,
-        gz_pose: list[float],
-    ) -> tuple[bool, str, str]:
-        """Перемещает сущность Gazebo и подтверждает позу снимком."""
-        after_seq = self._snapshot_seq()
-        request = SetEntityPose.Request()
-        request.entity.name = entry["gazebo_name"]
-        request.entity.type = Entity.MODEL
-        if entry.get("entity_id", 0):
-            request.entity.id = int(entry["entity_id"])
-        request.pose = _pose_list_to_msg(gz_pose)
-        response, err, detail = self._call_client(
-            "set_pose", request, max(3.0, self._service_timeout + 1.0)
-        )
-        if err or response is None or not bool(response.success):
-            if err in ("SERVICE_UNAVAILABLE", "SERVICE_TIMEOUT"):
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.BRIDGE_LOST,
-                    "Мост Gazebo↔ROS недоступен при перемещении объекта: сцена устарела.",
-                    bridge_state="lost",
-                )
-                self._resync_reason = "bridge"
-                return False, SimulationErrorCode.BRIDGE_LOST, (
-                    "Мост Gazebo↔ROS недоступен: объект не перемещён."
-                )
-            return False, SimulationErrorCode.GAZEBO_COMMAND_FAILED, (
-                f"Gazebo не переместил объект '{entry['id']}': {detail}"
-            )
-        confirmed, _item, detail = self._wait_entity_pose(
-            entry["gazebo_name"],
-            gz_pose,
-            present=True,
-            after_seq=after_seq,
-            timeout=3.0,
-        )
-        if not confirmed:
-            self._mark_inconsistent_locked(
-                SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED,
-                detail,
-            )
-            self._resync_reason = "bridge"
-            return False, SimulationErrorCode.GAZEBO_CONFIRMATION_FAILED, detail
-        return True, SimulationErrorCode.OK, ""
-
-    def _check_scene_ready(self, response) -> bool:
-        """Проверяет, что сцена согласована перед изменением."""
-        if not self._initialized or not self._consistent or self._stale:
-            self._fail_response(
-                response,
-                SimulationErrorCode.SCENE_INCONSISTENT,
-                "Сцена не согласована: операция отклонена до полного снимка.",
-            )
-            return False
-        return True
-
-    def _handle_create_object(self, request, response):
-        """Создаёт объект в Gazebo и синхронизирует его с Planning Scene."""
+    def _handle_get_world(self, _request, response):
+        """Возвращает встроенную геометрию мира и готовность адаптера."""
         with self._lock:
-            if not self._simulation:
-                return self._reject_not_simulation(response, "create_object")
-            if not self._check_scene_ready(response):
-                return response
-            entry, code, message = self._validate_object_request(request.object)
-            if entry is None:
-                return self._fail_response(response, code, message)
-            existing = self._objects.get(entry["id"])
-            if existing is not None and not bool(request.replace):
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_ALREADY_EXISTS,
-                    f"Объект '{entry['id']}' уже существует; передайте replace=true для замены.",
-                )
-            if existing is not None:
-                if existing.get("attached", False):
-                    return self._fail_response(
-                        response,
-                        SimulationErrorCode.OBJECT_ATTACHED,
-                        f"Нельзя заменить прикреплённый объект '{entry['id']}' без detach.",
-                    )
-                ok, code, message = self._gazebo_delete_entity(existing)
-                if not ok:
-                    self._publish_outputs_locked()
-                    return self._fail_response(response, code, message)
-                self._objects.pop(entry["id"], None)
-
-            gz_pose = geo.pose_compose(self._robot_base_pose, entry["pose"])
-            ok, code, message = self._gazebo_spawn_entity(entry, gz_pose)
-            if not ok:
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, message)
-            snapshot, _seq = self._get_snapshot()
-            item = snapshot.get(entry["gazebo_name"])
-            if item is not None:
-                entry["entity_id"] = int(item["id"])
-            self._objects[entry["id"]] = entry
-
-            scene, err, detail = self._planning_scene_get()
-            if err or scene is None:
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна после создания объекта: {detail}",
-                )
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна: {detail}",
-                )
-            diff = PlanningScene()
-            diff.is_diff = True
-            diff.world.collision_objects.append(
-                self._make_world_collision_object(
-                    entry["id"],
-                    operation=CollisionObject.ADD,
-                    shape=entry["shape"],
-                    dimensions=entry["dimensions"],
-                    pose=entry["pose"],
-                )
-            )
-            ok, code, detail = self._planning_scene_apply(diff)
-            if ok:
-                def check_entry(scene: PlanningScene) -> tuple[bool, str]:
-                    return self._confirm_planning_object(scene, entry, attached=False)
-                ok, detail = self._wait_planning_confirmation(check_entry, timeout=3.0)
-                if not ok:
-                    code = SimulationErrorCode.PLANNING_SCENE_CONFIRMATION_FAILED
-            if not ok:
-                self.get_logger().warning(f"Отказ Planning Scene: {detail}")
-                self._mark_inconsistent_locked(code, detail)
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, detail)
-
-            self._revision += 1
-            self._code = SimulationErrorCode.OK
-            self._message = f"Объект '{entry['id']}' создан и согласован с Gazebo и Planning Scene."
-            self._publish_outputs_locked()
-            self._succeed_response(response, SimulationErrorCode.OK, self._message)
-            response.object = self._object_to_msg(entry)
-            return response
-
-    def _handle_update_object(self, request, response):
-        """Обновляет позу или геометрию объекта и синхронизирует сцену."""
-        with self._lock:
-            if not self._simulation:
-                return self._reject_not_simulation(response, "update_object")
-            if not self._check_scene_ready(response):
-                return response
-            new_entry, code, message = self._validate_object_request(request.object)
-            if new_entry is None:
-                return self._fail_response(response, code, message)
-            old_entry = self._objects.get(new_entry["id"])
-            if old_entry is None:
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_NOT_FOUND,
-                    f"Объект '{new_entry['id']}' не найден в сцене.",
-                )
-            if old_entry.get("attached", False):
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_ATTACHED,
-                    f"Объект '{new_entry['id']}' прикреплён к инструменту; сначала выполните detach.",
-                )
-            new_entry["gazebo_name"] = old_entry["gazebo_name"]
-            new_entry["entity_id"] = int(old_entry.get("entity_id", 0))
-            gz_pose = geo.pose_compose(self._robot_base_pose, new_entry["pose"])
-
-            geometry_changed = self._object_changed_geometry(old_entry, new_entry)
-            ok = True
-            if geometry_changed:
-                ok, code, message = self._gazebo_delete_entity(old_entry)
-                if ok:
-                    ok, code, message = self._gazebo_spawn_entity(new_entry, gz_pose)
-            else:
-                ok, code, message = self._gazebo_set_pose(old_entry, gz_pose)
-            if not ok:
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, message)
-            snapshot, _seq = self._get_snapshot()
-            item = snapshot.get(new_entry["gazebo_name"])
-            if item is not None:
-                new_entry["entity_id"] = int(item["id"])
-            self._objects[new_entry["id"]] = new_entry
-
-            scene, err, detail = self._planning_scene_get()
-            if err or scene is None:
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна после обновления объекта: {detail}",
-                )
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна: {detail}",
-                )
-            diff = PlanningScene()
-            diff.is_diff = True
-            scene_ids = set(self._world_ids(scene))
-            scene_attached = {
-                oid: items[0].link_name
-                for oid, items in self._attached_index(scene).items()
-                if items
-            }
-            self._apply_object_to_scene_diff(
-                diff,
-                new_entry,
-                scene_world_ids=scene_ids,
-                scene_attached=scene_attached,
-            )
-            ok, code, detail = self._planning_scene_apply(diff)
-            if ok:
-                def check_entry(scene: PlanningScene) -> tuple[bool, str]:
-                    return self._confirm_planning_object(scene, new_entry, attached=False)
-                ok, detail = self._wait_planning_confirmation(check_entry, timeout=3.0)
-                if not ok:
-                    code = SimulationErrorCode.PLANNING_SCENE_CONFIRMATION_FAILED
-            if not ok:
-                self.get_logger().warning(f"Отказ Planning Scene: {detail}")
-                self._mark_inconsistent_locked(code, detail)
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, detail)
-
-            self._revision += 1
-            self._code = SimulationErrorCode.OK
-            self._message = f"Объект '{new_entry['id']}' обновлён и согласован с Gazebo и Planning Scene."
-            self._publish_outputs_locked()
-            self._succeed_response(response, SimulationErrorCode.OK, self._message)
-            response.object = self._object_to_msg(new_entry)
-            return response
-
-    def _handle_delete_object(self, request, response):
-        """Удаляет объект из Gazebo и Planning Scene."""
-        with self._lock:
-            if not self._simulation:
-                return self._reject_not_simulation(response, "delete_object")
-            if not self._check_scene_ready(response):
-                return response
-            object_id = (request.id or "").strip()
-            entry = self._objects.get(object_id)
-            if entry is None:
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_NOT_FOUND,
-                    f"Объект '{object_id}' не найден в сцене.",
-                )
-            ok, code, message = self._gazebo_delete_entity(entry)
-            if not ok:
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, message)
-            scene, err, detail = self._planning_scene_get()
-            if err or scene is None:
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна после удаления объекта: {detail}",
-                )
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна: {detail}",
-                )
-            diff = PlanningScene()
-            diff.is_diff = True
-            if object_id in set(self._world_ids(scene)):
-                diff.world.collision_objects.append(
-                    self._make_world_collision_object(
-                        object_id, operation=CollisionObject.REMOVE
-                    )
-                )
-            attached_items = self._attached_index(scene).get(object_id, [])
-            for item in attached_items:
-                diff.robot_state.attached_collision_objects.append(
-                    self._make_attached_object(
-                        object_id,
-                        item.link_name,
-                        _identity_pose_list(),
-                        operation=CollisionObject.REMOVE,
-                        remove_only=True,
-                    )
-                )
-            ok, code, detail = self._planning_scene_apply(diff)
-            if ok:
-                def check_deleted(scene: PlanningScene) -> tuple[bool, str]:
-                    world_count = self._world_ids(scene).count(object_id)
-                    attached_count = len(self._attached_index(scene).get(object_id, []))
-                    if world_count != 0 or attached_count != 0:
-                        return False, (
-                            f"Planning Scene не подтвердила удаление '{object_id}': "
-                            f"world={world_count}, attached={attached_count}"
-                        )
-                    return True, ""
-                ok, detail = self._wait_planning_confirmation(check_deleted, timeout=3.0)
-                if not ok:
-                    code = SimulationErrorCode.PLANNING_SCENE_CONFIRMATION_FAILED
-            if not ok:
-                self.get_logger().warning(f"Отказ Planning Scene: {detail}")
-                self._mark_inconsistent_locked(code, detail)
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, detail)
-
-            self._objects.pop(object_id, None)
-            self._revision += 1
-            self._code = SimulationErrorCode.OK
-            self._message = f"Объект '{object_id}' удалён из Gazebo и Planning Scene."
-            self._publish_outputs_locked()
-            return self._succeed_response(response, SimulationErrorCode.OK, self._message)
-
-    # ------------------------------------------------------------------
-    # Захват и освобождение
-    # ------------------------------------------------------------------
-
-    def _handle_attach_object(self, request, response):
-        """Прикрепляет объект к ссылке инструмента без дублирования в мире."""
-        with self._lock:
-            if not self._simulation:
-                return self._reject_not_simulation(response, "attach_object")
-            if not self._check_scene_ready(response):
-                return response
-            object_id = (request.id or "").strip()
-            entry = self._objects.get(object_id)
-            if entry is None:
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_NOT_FOUND,
-                    f"Объект '{object_id}' не найден в сцене.",
-                )
-            if entry.get("attached", False):
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_ALREADY_ATTACHED,
-                    f"Объект '{object_id}' уже прикреплён к ссылке '{entry['link_name']}'.",
-                )
-            link_name = (request.link_name or "").strip() or self._tool_link
-            try:
-                if request.use_relative_pose:
-                    relative_pose = _pose_msg_to_list(request.relative_pose)
-                else:
-                    link_pose = self._lookup_link_pose(link_name, timeout=2.0)
-                    if link_pose is None:
-                        return self._fail_response(
-                            response,
-                            SimulationErrorCode.TF_UNAVAILABLE,
-                            f"Не удалось получить позу ссылки '{link_name}' из TF для расчёта захвата.",
-                        )
-                    relative_pose = geo.pose_compose(
-                        geo.pose_inverse(link_pose), entry["pose"]
-                    )
-            except ValueError as exc:
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.INVALID_POSE,
-                    f"Некорректная относительная поза захвата: {exc}",
-                )
-            link_pose = self._lookup_link_pose(link_name, timeout=2.0)
-            if link_pose is None:
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.TF_UNAVAILABLE,
-                    f"Не удалось получить позу ссылки '{link_name}' из TF для синхронизации Gazebo.",
-                )
-            world_pose = geo.pose_compose(link_pose, relative_pose)
-            gz_pose = geo.pose_compose(self._robot_base_pose, world_pose)
-            current = dict(entry)
-            current["attached"] = True
-            current["link_name"] = link_name
-            current["relative_pose"] = relative_pose
-            current["pose"] = world_pose
-            ok, code, message = self._gazebo_set_pose(current, gz_pose)
-            if not ok:
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, message)
-            current["synced_gz_pose"] = list(gz_pose)
-            self._objects[object_id] = current
-
-            scene, err, detail = self._planning_scene_get()
-            if err or scene is None:
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна при захвате: {detail}",
-                )
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна: {detail}",
-                )
-            diff = PlanningScene()
-            diff.is_diff = True
-            diff.robot_state.attached_collision_objects.append(
-                self._make_attached_object(
-                    object_id,
-                    link_name,
-                    relative_pose,
-                    operation=CollisionObject.ADD,
-                    shape=current["shape"],
-                    dimensions=current["dimensions"],
-                )
-            )
-            ok, code, detail = self._planning_scene_apply(diff)
-            if ok:
-                def check_attached(scene: PlanningScene) -> tuple[bool, str]:
-                    return self._confirm_planning_object(scene, current, attached=True)
-                ok, detail = self._wait_planning_confirmation(check_attached, timeout=3.0)
-                if not ok:
-                    code = SimulationErrorCode.PLANNING_SCENE_CONFIRMATION_FAILED
-            if not ok:
-                self.get_logger().warning(f"Отказ Planning Scene: {detail}")
-                self._mark_inconsistent_locked(code, detail)
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, detail)
-
-            self._revision += 1
-            self._code = SimulationErrorCode.OK
-            self._message = (
-                f"Объект '{object_id}' прикреплён к ссылке '{link_name}' "
-                "и согласован с Gazebo и Planning Scene."
-            )
-            self._publish_outputs_locked()
-            self._succeed_response(response, SimulationErrorCode.OK, self._message)
-            response.object = self._object_to_msg(current)
-            return response
-
-    def _handle_detach_object(self, request, response):
-        """Отсоединяет объект от инструмента и возвращает его в мир без дублей."""
-        with self._lock:
-            if not self._simulation:
-                return self._reject_not_simulation(response, "detach_object")
-            if not self._check_scene_ready(response):
-                return response
-            object_id = (request.id or "").strip()
-            entry = self._objects.get(object_id)
-            if entry is None:
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_NOT_FOUND,
-                    f"Объект '{object_id}' не найден в сцене.",
-                )
-            if not entry.get("attached", False):
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.OBJECT_NOT_ATTACHED,
-                    f"Объект '{object_id}' не прикреплён к инструменту.",
-                )
-            link_name = entry["link_name"]
-            link_pose = self._lookup_link_pose(link_name, timeout=2.0)
-            if link_pose is None:
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.TF_UNAVAILABLE,
-                    f"Не удалось получить позу ссылки '{link_name}' из TF для освобождения объекта.",
-                )
-            world_pose = geo.pose_compose(link_pose, entry["relative_pose"])
-            gz_pose = geo.pose_compose(self._robot_base_pose, world_pose)
-            current = dict(entry)
-            current["attached"] = False
-            current["link_name"] = ""
-            current["relative_pose"] = _identity_pose_list()
-            current["pose"] = world_pose
-            ok, code, message = self._gazebo_set_pose(current, gz_pose)
-            if not ok:
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, message)
-            current["synced_gz_pose"] = None
-            self._objects[object_id] = current
-
-            scene, err, detail = self._planning_scene_get()
-            if err or scene is None:
-                self._mark_inconsistent_locked(
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна при освобождении: {detail}",
-                )
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(
-                    response,
-                    SimulationErrorCode.PLANNING_SCENE_UNAVAILABLE,
-                    f"Planning Scene недоступна: {detail}",
-                )
-            diff = PlanningScene()
-            diff.is_diff = True
-            attached_items = self._attached_index(scene).get(object_id, [])
-            if attached_items:
-                for item in attached_items:
-                    diff.robot_state.attached_collision_objects.append(
-                        self._make_attached_object(
-                            object_id,
-                            item.link_name,
-                            _identity_pose_list(),
-                            operation=CollisionObject.REMOVE,
-                            remove_only=True,
-                        )
-                    )
-            else:
-                diff.robot_state.attached_collision_objects.append(
-                    self._make_attached_object(
-                        object_id,
-                        link_name,
-                        _identity_pose_list(),
-                        operation=CollisionObject.REMOVE,
-                        remove_only=True,
-                    )
-                )
-            diff.world.collision_objects.append(
-                self._make_world_collision_object(
-                    object_id,
-                    operation=CollisionObject.ADD,
-                    shape=current["shape"],
-                    dimensions=current["dimensions"],
-                    pose=world_pose,
-                )
-            )
-            ok, code, detail = self._planning_scene_apply(diff)
-            if ok:
-                def check_detached(scene: PlanningScene) -> tuple[bool, str]:
-                    return self._confirm_planning_object(scene, current, attached=False)
-                ok, detail = self._wait_planning_confirmation(check_detached, timeout=3.0)
-                if not ok:
-                    code = SimulationErrorCode.PLANNING_SCENE_CONFIRMATION_FAILED
-            if not ok:
-                self.get_logger().warning(f"Отказ Planning Scene: {detail}")
-                self._mark_inconsistent_locked(code, detail)
-                self._resync_reason = "bridge"
-                self._publish_outputs_locked()
-                return self._fail_response(response, code, detail)
-
-            self._revision += 1
-            self._code = SimulationErrorCode.OK
-            self._message = (
-                f"Объект '{object_id}' освобождён в мире и согласован с Gazebo и Planning Scene."
-            )
-            self._publish_outputs_locked()
-            self._succeed_response(response, SimulationErrorCode.OK, self._message)
-            response.object = self._object_to_msg(current)
-            return response
-
-    # ------------------------------------------------------------------
-    # Проверка коллизий, планов и чтение сцены
-    # ------------------------------------------------------------------
-
-    def _token_error_locked(self, revision: int, epoch: int) -> tuple[str, str] | None:
-        """Проверяет ревизию/эпоху сцены и возвращает код и причину ошибки."""
-        if epoch and int(epoch) != self._epoch:
-            return (
-                SimulationErrorCode.STALE_SCENE_EPOCH,
-                f"Эпоха мира устарела: ожидалась {int(epoch)}, текущая {self._epoch}. "
-                "После сброса мира старые планы и токены недействительны.",
-            )
-        if revision and int(revision) != self._revision:
-            return (
-                SimulationErrorCode.STALE_SCENE_REVISION,
-                f"Ревизия сцены устарела: ожидалась {int(revision)}, текущая {self._revision}. "
-                "Сцена изменилась после построения плана.",
-            )
-        if not self._initialized or not self._consistent or self._stale:
-            return (
-                SimulationErrorCode.SCENE_INCONSISTENT,
-                "Сцена не согласована: проверка заблокирована до полного снимка.",
-            )
-        return None
-
-    def _build_colliders_locked(self) -> list[dict]:
-        """Собирает все препятствия сцены для проверки коллизий пути."""
-        colliders: list[dict] = []
-        for static_id, primitives in self._static_objects.items():
-            for primitive in primitives:
-                colliders.append({
-                    "id": static_id,
-                    "shape": primitive["shape"],
-                    "dimensions": primitive["dimensions"],
-                    "pose": primitive["pose"],
-                })
-        for entry in self._objects.values():
-            pose = entry["pose"]
-            if entry.get("attached", False):
-                link_pose = self._lookup_link_pose(entry["link_name"], timeout=0.0)
-                if link_pose is not None:
-                    pose = geo.pose_compose(link_pose, entry["relative_pose"])
-            colliders.append({
-                "id": entry["id"],
-                "shape": entry["shape"],
-                "dimensions": entry["dimensions"],
-                "pose": pose,
-            })
-        return colliders
-
-    def _handle_check_collision(self, request, response):
-        """Проверяет путь TCP на пересечение с текущей согласованной сценой."""
-        with self._lock:
-            response.revision = int(self._revision)
-            response.epoch = int(self._epoch)
-            response.collided = False
-            response.collision_object_id = ""
-            if not self._simulation:
-                response.valid = False
-                response.code = SimulationErrorCode.SIMULATION_DISABLED
-                response.message = (
-                    "Проверка коллизий пути доступна только в режиме simulation "
-                    "(текущий режим: real)."
-                )
-                return response
-            token_error = self._token_error_locked(
-                request.expected_revision, request.expected_epoch
-            )
-            if token_error is not None:
-                response.valid = False
-                response.code, response.message = token_error
-                return response
-            radius = float(request.radius)
-            if not math.isfinite(radius) or radius < 0.0:
-                response.valid = False
-                response.code = SimulationErrorCode.INVALID_RADIUS
-                response.message = (
-                    f"Радиус коллизии должен быть неотрицательным конечным числом, получено: {radius}"
-                )
-                return response
-            if not request.poses:
-                response.valid = False
-                response.code = SimulationErrorCode.INVALID_PATH
-                response.message = "Путь TCP пуст: передайте хотя бы одну позу."
-                return response
-            poses: list[list[float]] = []
-            for index, pose_msg in enumerate(request.poses):
+            response.world_name = self._world_name
+            response.planning_frame = self._planning_frame
+            response.bridge_state = self._bridge_state
+            response.reserved_ids = self._reserved_ids_locked()
+            response.static_objects = self._static_scene_objects_locked()
+            observed: list[SceneObject] = []
+            snapshot, pose_seq = self._get_snapshot()
+            for object_id in sorted(self._objects):
+                entry = self._objects[object_id]
+                item = snapshot.get(entry["gazebo_name"])
+                if item is None:
+                    continue
                 try:
-                    poses.append(_pose_msg_to_list(pose_msg))
-                except ValueError as exc:
-                    response.valid = False
-                    response.code = SimulationErrorCode.INVALID_PATH
-                    response.message = f"Некорректная поза пути[{index}]: {exc}"
-                    return response
-            collision = geo.check_path_collision(
-                poses, radius, self._build_colliders_locked()
-            )
-            if collision is not None:
-                response.valid = False
-                response.collided = True
-                response.collision_object_id = collision
-                response.code = SimulationErrorCode.PATH_COLLISION
-                response.message = (
-                    f"Путь TCP пересекает объект '{collision}' в текущей сцене "
-                    f"(ревизия {self._revision})."
-                )
-                return response
-            response.valid = True
-            response.code = SimulationErrorCode.OK
-            response.message = (
-                f"Путь TCP свободен в текущей сцене (ревизия {self._revision})."
-            )
+                    msg = self._object_to_msg(entry)
+                    item_id = int(item.get("id", 0))
+                    if item_id <= 0:
+                        continue
+                    msg.gazebo_entity_id = item_id
+                    msg.pose = _pose_list_to_msg(
+                        geo.pose_compose(self._inverse_base_pose, item["pose"])
+                    )
+                    observed.append(msg)
+                except Exception:
+                    continue
+            response.observed_objects = observed
+            response.observation_seq = int(pose_seq)
+            available = self._adapter_available_locked()
+            response.available = bool(available)
+            if available:
+                response.success = True
+                response.code = SimulationErrorCode.OK
+                response.message = "Геометрия мира и готовность адаптера получены."
+            else:
+                code, message = self._adapter_unavailable_reason_locked()
+                response.success = False
+                response.code = code
+                response.message = message
             return response
 
-    def _handle_validate_plan(self, request, response):
-        """Проверяет актуальность плана по ревизии и эпохе сцены."""
+    def _handle_adapter_command(self, request, response):
+        """Выполняет команду узла сцены над сущностями Gazebo."""
+        operation = str(request.operation or "").strip().lower()
         with self._lock:
-            response.revision = int(self._revision)
-            response.epoch = int(self._epoch)
+            if operation not in (
+                "spawn",
+                "update",
+                "delete",
+                "set_pose",
+                "get_objects",
+            ):
+                return self._adapter_fail(
+                    response,
+                    SimulationErrorCode.INVALID_OPERATION,
+                    f"Неизвестная операция адаптера: '{operation}'. "
+                    "Доступно: spawn, update, delete, set_pose, get_objects.",
+                )
             if not self._simulation:
-                response.valid = False
-                response.code = SimulationErrorCode.SIMULATION_DISABLED
-                response.message = (
-                    "Проверка плана по сцене доступна только в режиме simulation "
-                    "(текущий режим: real)."
+                return self._adapter_fail(
+                    response,
+                    SimulationErrorCode.SIMULATION_DISABLED,
+                    "Адаптер Gazebo недоступен в физическом режиме (mode=real).",
                 )
-                return response
-            token_error = self._token_error_locked(request.revision, request.epoch)
-            if token_error is not None:
-                response.valid = False
-                response.code, response.message = token_error
-                return response
-            response.valid = True
-            response.code = SimulationErrorCode.OK
-            response.message = (
-                f"План действителен для текущей сцены (ревизия {self._revision}, "
-                f"эпоха {self._epoch})."
-            )
-            return response
+            if not self._adapter_available_locked():
+                code, message = self._adapter_unavailable_reason_locked()
+                return self._adapter_fail(response, code, message)
+            if operation == "spawn":
+                return self._op_spawn_locked(request, response)
+            if operation == "update":
+                return self._op_update_locked(request, response)
+            if operation == "delete":
+                return self._op_delete_locked(request, response)
+            if operation == "set_pose":
+                return self._op_set_pose_locked(request, response)
+            return self._op_get_objects_locked(response)
 
-    def _handle_get_scene(self, _request, response):
-        """Возвращает полный снимок управляемых объектов сцены."""
-        with self._lock:
-            response.success = True
-            response.code = self._code
-            response.message = self._message
-            response.snapshot = self._build_snapshot_locked()
-            return response
+    # ------------------------------------------------------------------
+    # Периодическое обслуживание: мост, внешний сброс, события сцены
+    # ------------------------------------------------------------------
+
+    def _maintenance(self) -> None:
+        """Отслеживает поток поз, внешний сброс мира и уведомляет сцену."""
+        if not self._simulation or self._maintenance_busy:
+            return
+        self._maintenance_busy = True
+        actions: list[tuple[str, str, int, str]] = []
+        try:
+            with self._lock:
+                now = time.monotonic()
+                bridge_age = (
+                    now - self._last_bridge_pose_time
+                    if self._last_bridge_pose_time > 0.0
+                    else float("inf")
+                )
+                publish = False
+                if self._external_reset_detected:
+                    self._external_reset_detected = False
+                    self._arm_clock_reset_ignore(10)
+                    self._objects.clear()
+                    self._bridge_state = "recovering"
+                    self._speed_factor = 1.0
+                    self._stepping = False
+                    self._scene_available = True
+                    self._scene_consistent = False
+                    self._scene_stale = True
+                    message = (
+                        "Мир сброшен внешним воздействием: ожидается полный снимок сцены."
+                    )
+                    self._scene_code = SimulationErrorCode.WORLD_RESET
+                    self._scene_message = message
+                    self._own_code = SimulationErrorCode.WORLD_RESET
+                    self._own_message = message
+                    request_id = (
+                        str(self._pending_reset_request_id or "").strip()
+                        or str(self._reset_uncertain_request_id or "").strip()
+                    )
+                    if not request_id:
+                        request_id = f"external-{uuid.uuid4().hex[:16]}"
+                    target_epoch = int(self._pending_reset_epoch or 0)
+                    self._pending_reset_request_id = request_id
+                    self._pending_reset_message = message
+                    self._pending_reset_epoch = target_epoch
+                    actions.append((
+                        "reset",
+                        "Мир Gazebo сброшен внешним воздействием: требуется полный снимок сцены.",
+                        target_epoch,
+                        request_id,
+                    ))
+                    publish = True
+
+                if not self._resetting and self._bridge_seen and bridge_age > self._bridge_timeout:
+                    if self._bridge_state != "lost":
+                        self._bridge_state = "lost"
+                        self._own_code = SimulationErrorCode.BRIDGE_LOST
+                        self._own_message = (
+                            "Мост Gazebo↔ROS потерян: сцена устарела до полного снимка."
+                        )
+                        self._pending_bridge_event = (
+                            "bridge_lost",
+                            "Потерян поток поз Gazebo: сцена считается устаревшей до сверки.",
+                        )
+                        actions.append((
+                            "bridge_lost",
+                            "Потерян поток поз Gazebo: сцена считается устаревшей до сверки.",
+                            0,
+                            "",
+                        ))
+                        publish = True
+                elif (
+                    not self._resetting
+                    and self._bridge_state == "lost"
+                    and self._pose_stream_fresh_locked()
+                ):
+                    self._bridge_state = "recovering"
+                    self._own_code = SimulationErrorCode.SYNCING
+                    self._own_message = (
+                        "Мост Gazebo↔ROS восстановлен: ожидается сверка сцены."
+                    )
+                    self._pending_bridge_event = (
+                        "bridge_restored",
+                        "Мост Gazebo↔ROS восстановлен: требуется сверка сцены.",
+                    )
+                    actions.append((
+                        "bridge_restored",
+                        "Мост Gazebo↔ROS восстановлен: требуется сверка сцены.",
+                        0,
+                        "",
+                    ))
+                    publish = True
+
+                # Повторяем недоставленные события до подтверждения сценой.
+                if self._pending_reset_request_id and not any(
+                    item[0] == "reset" for item in actions
+                ):
+                    actions.append((
+                        "reset",
+                        self._pending_reset_message
+                        or "Мир сброшен: требуется полный снимок сцены.",
+                        int(self._pending_reset_epoch or 0),
+                        str(self._pending_reset_request_id),
+                    ))
+                if self._pending_bridge_event is not None and not any(
+                    item[0] == self._pending_bridge_event[0] for item in actions
+                ):
+                    actions.append((
+                        self._pending_bridge_event[0],
+                        self._pending_bridge_event[1],
+                        0,
+                        "",
+                    ))
+
+                if publish:
+                    self._publish_status_locked()
+
+            for kind, message, target_epoch, request_id in actions:
+                event_response = self._call_scene_event(
+                    kind,
+                    message,
+                    timeout=0.5,
+                    target_epoch=target_epoch,
+                    request_id=request_id,
+                )
+                with self._lock:
+                    if event_response is not None and bool(
+                        getattr(event_response, "success", False)
+                    ):
+                        if kind == "reset":
+                            response_epoch = int(
+                                getattr(event_response, "epoch", 0) or 0
+                            )
+                            if target_epoch == 0 or response_epoch >= int(target_epoch):
+                                self._apply_scene_event_response_locked(event_response)
+                                self._scene_epoch = max(
+                                    int(self._scene_epoch), response_epoch
+                                )
+                                if (
+                                    not request_id
+                                    or int(self._pending_reset_epoch or 0) == int(target_epoch)
+                                    and str(self._pending_reset_request_id) == request_id
+                                ):
+                                    self._pending_reset_epoch = 0
+                                    self._pending_reset_message = ""
+                                    self._pending_reset_request_id = ""
+                                if self._reset_uncertain_request_id == request_id:
+                                    self._reset_uncertain_request_id = ""
+                        else:
+                            self._apply_scene_event_response_locked(event_response)
+                            if self._pending_bridge_event == (kind, message):
+                                self._pending_bridge_event = None
+                    self._publish_status_locked()
+        finally:
+            self._maintenance_busy = False
 
     # ------------------------------------------------------------------
     # Завершение
@@ -2497,6 +2344,7 @@ def main(argv: list[str] | None = None) -> None:
         pass
     except Exception:
         import traceback
+
         traceback.print_exc()
     finally:
         try:

@@ -20,7 +20,7 @@ string source
 # Ожидаемая ревизия сцены; 0 — не проверять
 uint32 expected_revision
 # Ожидаемая эпоха мира; 0 — не проверять
-uint32 expected_epoch
+uint64 expected_epoch
 # Использовать переданный снимок стартового состояния
 bool has_start_state
 # Снимок стартового состояния

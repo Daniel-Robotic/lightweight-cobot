@@ -103,6 +103,7 @@ from iiwa_msgs.srv import (
     RetimeTrajectory,
     RunPlannerBenchmark,
     SmoothTrajectory,
+    SceneAdmission,
     StartServo,
     SubmitBenchmarkTask,
     SubmitMotion,
@@ -1861,7 +1862,12 @@ class DriveGatewayNode(Node):
         except Exception:
             pass
 
-    def execute_trajectory(self, trajectory: RobotTrajectory, cancel_event: threading.Event):
+    def execute_trajectory(
+        self,
+        trajectory: RobotTrajectory,
+        cancel_event: threading.Event,
+        before_send=None,
+    ):
         """Исполняет траекторию в домене привода через FollowJointTrajectory."""
         jt = trajectory.joint_trajectory
         goal = FollowJointTrajectory.Goal()
@@ -1885,12 +1891,49 @@ class DriveGatewayNode(Node):
             )
         if cancel_event.is_set():
             return False, MotionCode.STOPPED, "Исполнение отменено до отправки цели контроллеру"
+        if before_send is not None:
+            admitted, admit_code, admit_message = before_send()
+            if not admitted:
+                return (
+                    False,
+                    str(admit_code or MotionCode.SCENE_STALE),
+                    str(admit_message or "Окончательный допуск на отправку цели не получен"),
+                )
+        if cancel_event.is_set():
+            return False, MotionCode.STOPPED, "Исполнение отменено до отправки цели контроллеру"
         send_future = self._follow_client.send_goal_async(goal)
-        if not self._wait_future(send_future, 3.0):
+        # Если отмена запрошена во время ожидания ответа сервера, дожидаемся
+        # исхода уже отправленной цели, чтобы отменить её и не повторять отправку.
+        deadline = time.monotonic() + 12.0
+        late_wait_deadline = None
+        while not send_future.done():
+            if cancel_event.is_set() and late_wait_deadline is None:
+                late_wait_deadline = time.monotonic() + 20.0
+            limit = late_wait_deadline if late_wait_deadline is not None else deadline
+            if time.monotonic() >= limit:
+                break
+            time.sleep(0.01)
+        if not send_future.done():
             return False, MotionCode.EXECUTION_FAILED, "Таймаут отправки цели контроллеру"
         goal_handle = send_future.result()
         if goal_handle is None or not goal_handle.accepted:
+            if cancel_event.is_set():
+                return False, MotionCode.STOPPED, "Позднее принятие отменённой цели отклонено сервером"
             return False, MotionCode.EXECUTION_FAILED, "Контроллер отклонил цель FollowJointTrajectory"
+        if cancel_event.is_set():
+            with self._lock:
+                self._deferred_goal_handle = goal_handle
+                self._active_goal_handle = None
+            try:
+                cancel_future = goal_handle.cancel_goal_async()
+                self._wait_future(cancel_future, 1.0)
+            except Exception:
+                pass
+            return (
+                False,
+                MotionCode.STOPPED,
+                "Позднее принятие отменённой цели: цель отслеживается и отменяется контроллером",
+            )
         points = _trajectory_points_from_joint_trajectory(goal.trajectory)
         with self._lock:
             self._active_goal_handle = goal_handle
@@ -2142,6 +2185,9 @@ class MotionManager(Node):
         )
         self._scene_client = self.create_client(
             GetSceneSnapshot, "/planning/scene_snapshot", callback_group=self._cb_group
+        )
+        self._admission_client = self.create_client(
+            SceneAdmission, "/scene/admission", callback_group=self._cb_group
         )
         self._braking_client = self.create_client(
             PlanBraking, "/planning/plan_braking", callback_group=self._cb_group
@@ -2422,6 +2468,7 @@ class MotionManager(Node):
 
     def _on_simulation_status(self, msg) -> None:
         """Запоминает ревизию, эпоху и согласованность сцены."""
+        stop_after_reset = False
         with self._lock:
             previous_available = self._sim_available
             previous_revision = self._sim_revision
@@ -2437,10 +2484,37 @@ class MotionManager(Node):
                 self._sim_revision != previous_revision
                 or self._sim_epoch != previous_epoch
             )
+            epoch_reset = previous_available and previous_epoch > 0 and (
+                int(msg.epoch) != previous_epoch
+            )
+            if epoch_reset:
+                self._execution_cancel.set()
+                self._servo_lockout_all = True
+                self._active_servo_stream = ""
+                self._servo_deadline = 0.0
+                if self._state in (
+                    MotionState.PLANNING,
+                    MotionState.EXECUTING,
+                    MotionState.SERVO,
+                    MotionState.STOPPING,
+                ):
+                    stop_after_reset = True
             if scene_changed:
                 self._revoke_all_trajectory_authorizations_locked(
                     "Сцена изменилась: прежние разрешения на исполнение траекторий отменены"
                 )
+        if stop_after_reset:
+            # Внешний сброс не возобновляет прежнее исполнение; штатная защитная
+            # реакция переводит активное движение в останов/FAULT без автосброса.
+            threading.Thread(
+                target=self._request_stop,
+                args=(
+                    "stop",
+                    "Сброс мира во время активного движения: контролируемый останов",
+                    MotionCode.CANCELED,
+                ),
+                daemon=True,
+            ).start()
 
     def _on_parameters_changed(self, parameters) -> SetParametersResult:
         """Отменяет разрешения траекторий при смене параметров отпечатка робота."""
@@ -2671,17 +2745,148 @@ class MotionManager(Node):
         except Exception as exc:
             return None, f"Ошибка вызова {service_name}: {exc}"
 
-    def _get_scene_snapshot(self, timeout: float = 5.0):
-        """Запрашивает у планировщика снимок сцены и её ревизию/эпоху."""
+    def _call_scene_admission_sync(
+        self,
+        operation: str,
+        *,
+        request_id: str = "",
+        expected_revision: int = 0,
+        expected_epoch: int = 0,
+        message: str = "",
+        lease_timeout: float = 0.0,
+        timeout: float = 2.0,
+    ):
+        """Синхронно обращается к внутреннему шлюзу согласованности сцены."""
+        request = SceneAdmission.Request()
+        request.operation = str(operation)
+        request.request_id = str(request_id or "")
+        request.expected_revision = int(expected_revision or 0)
+        request.expected_epoch = int(expected_epoch or 0)
+        request.message = str(message or "")
+        request.controllers_ready = False
+        request.lease_timeout = float(lease_timeout or 0.0)
+        return self._call_service_sync(
+            self._admission_client, request, timeout, "/scene/admission"
+        )
+
+    def _map_scene_refusal(self, response, action: str) -> tuple[bool, str, str]:
+        """Переводит отказ шлюза сцены в код Motion Manager и русскую причину."""
+        if response is None:
+            return (
+                False,
+                MotionCode.SCENE_STATE_UNAVAILABLE,
+                f"{action} отклонено: шлюз согласованности сцены недоступен.",
+            )
+        if bool(response.success):
+            return True, MotionCode.OK, ""
+        raw = str(response.code or "")
+        mapping = {
+            "STALE_SCENE_EPOCH": MotionCode.STALE_PLAN_EPOCH,
+            "STALE_SCENE_REVISION": MotionCode.STALE_PLAN_SCENE,
+            "SCENE_STALE": MotionCode.SCENE_STALE,
+            "SCENE_INCONSISTENT": MotionCode.SCENE_STALE,
+            "SCENE_SYNCING": MotionCode.SCENE_STALE,
+            "RESET_IN_PROGRESS": MotionCode.SCENE_STALE,
+            "RESET_MOTION_ACTIVE": MotionCode.MOTION_BUSY,
+            "RESET_NOT_READY": MotionCode.SCENE_STATE_UNAVAILABLE,
+        }
+        code = mapping.get(raw, raw or MotionCode.SCENE_STATE_UNAVAILABLE)
+        detail = str(response.message or raw or "сцена не согласована")
+        return False, code, f"{action} отклонено: {detail}"
+
+    def _admit_motion(
+        self,
+        request_id: str,
+        *,
+        revision: int = 0,
+        epoch: int = 0,
+        message: str = "",
+        lease_timeout: float = 2.0,
+    ) -> tuple[bool, str, str, str]:
+        """Получает краткий допуск на передачу цели/команды до границы привода."""
+        response, error = self._call_scene_admission_sync(
+            "motion_admit",
+            request_id=request_id,
+            expected_revision=revision,
+            expected_epoch=epoch,
+            message=message,
+            lease_timeout=lease_timeout,
+            timeout=2.0,
+        )
+        if error or response is None:
+            return (
+                False,
+                MotionCode.SCENE_STATE_UNAVAILABLE,
+                "Допуск движения отклонён: шлюз согласованности сцены недоступен: "
+                + (error or "нет ответа"),
+                "",
+            )
+        ok, code, detail = self._map_scene_refusal(response, "Допуск движения")
+        if not ok:
+            return False, code, detail, ""
+        token = str(response.token or request_id)
+        return True, MotionCode.OK, "", token
+
+    def _release_motion_admission(self, token: str) -> None:
+        """Освобождает краткий допуск после передачи команды приводу."""
+        if not token:
+            return
+        try:
+            self._call_scene_admission_sync(
+                "motion_release", request_id=str(token), timeout=0.8
+            )
+        except Exception:
+            pass
+
+    def _admit_plan_execution(
+        self, plan: PlanRecord, task_id: str
+    ) -> tuple[bool, str, str, str]:
+        """Проверяет версию снимка и шлюз сцены непосредственно перед исполнением."""
+        request_id = f"{task_id}:{plan.plan_id}"
+        return self._admit_motion(
+            request_id,
+            revision=int(plan.revision),
+            epoch=int(plan.epoch),
+            message=f"Исполнение плана {plan.plan_id}",
+            lease_timeout=2.0,
+        )
+
+    def _check_scene_feedback_for_motion(self) -> tuple[bool, str, str]:
+        """Проверяет последнее зеркало сцены перед началом/продолжением движения."""
+        with self._lock:
+            available = bool(self._sim_available)
+            stale = bool(self._sim_stale)
+            consistent = bool(self._sim_consistent)
+            code = str(self._sim_code or "")
+            message = str(self._sim_message or "")
+        if available and (stale or not consistent or code == "WORLD_RESET"):
+            return (
+                False,
+                MotionCode.SCENE_STALE,
+                "Движение отклонено: сцена устарела или не согласована "
+                f"({code or 'SCENE_STALE'}: {message or 'требуется сверка'}).",
+            )
+        return True, MotionCode.OK, ""
+
+    def _get_scene_snapshot_result(self, timeout: float = 5.0):
+        """Запрашивает согласованный снимок сцены и сохраняет код ошибки сервиса."""
         request = GetSceneSnapshot.Request()
         response, error = self._call_service_sync(
             self._scene_client, request, timeout, "/planning/scene_snapshot"
         )
         if error or response is None:
-            return None, error or "нет ответа от сервиса снимка сцены"
+            return (
+                None,
+                MotionCode.SCENE_STATE_UNAVAILABLE,
+                error or "нет ответа от сервиса снимка сцены",
+            )
         if not response.success:
-            return None, response.message or "снимок сцены недоступен"
-        return response, None
+            code = str(response.code or MotionCode.SCENE_STATE_UNAVAILABLE)
+            if code not in (MotionCode.SCENE_STALE, MotionCode.SCENE_STATE_UNAVAILABLE):
+                code = MotionCode.SCENE_STATE_UNAVAILABLE
+            message = str(response.message or "снимок сцены недоступен")
+            return None, code, message
+        return response, MotionCode.OK, ""
 
     def _compute_tool_fingerprint(self) -> dict:
         """Вычисляет отпечаток активного инструмента и его конфигурации."""
@@ -4000,15 +4205,6 @@ class MotionManager(Node):
             reason or default_message,
         )
 
-    def _state_is_idle_or_ready(self) -> bool:
-        """Проверяет отсутствие активного движения или останова."""
-        with self._lock:
-            return self._state in (
-                MotionState.IDLE,
-                MotionState.READY,
-                MotionState.LOCKED,
-            )
-
     # ------------------------------------------------------------------
     # Обработчики сервисов статуса и управления
     # ------------------------------------------------------------------
@@ -4586,17 +4782,8 @@ class MotionManager(Node):
         timeout_value = float(request.timeout or 0.0)
         if timeout_value <= 0.0:
             timeout_value = 15.0
-        response, error = self._call_service_sync(
-            self._parallel_client,
-            request,
-            timeout=max(20.0, timeout_value + 20.0),
-            service_name="/planning/plan_parallel",
-        )
-        if error or response is None:
-            code = MotionCode.PLANNING_FAILED
-            message = "Сервис параллельного планирования недоступен: " + (
-                error or "нет ответа"
-            )
+
+        def fail_parallel(code: str, message: str) -> None:
             with self._lock:
                 self._record_task_result_locked(
                     task_id,
@@ -4610,17 +4797,88 @@ class MotionManager(Node):
                         "message": message,
                     },
                 )
+
+        # Фиксируем исходный снимок до запуска: все кандидаты должны
+        # относиться именно к нему, даже если сцена изменится после ответа.
+        snapshot, snapshot_code, snapshot_error = self._get_scene_snapshot_result(
+            timeout=5.0
+        )
+        if snapshot is None:
+            fail_parallel(
+                snapshot_code or MotionCode.SCENE_STATE_UNAVAILABLE,
+                "Не удалось получить согласованный снимок сцены перед параллельным "
+                "планированием: " + (snapshot_error or "снимок сцены недоступен"),
+            )
             return
-        snapshot, _snapshot_error = self._get_scene_snapshot(timeout=3.0)
+        snapshot_revision = int(getattr(snapshot, "revision", 0) or 0)
+        snapshot_epoch = int(getattr(snapshot, "epoch", 0) or 0)
+        if request.expected_revision and int(request.expected_revision) != snapshot_revision:
+            fail_parallel(
+                MotionCode.STALE_PLAN_SCENE,
+                f"Ожидалась ревизия сцены {int(request.expected_revision)}, текущая "
+                f"{snapshot_revision}; сравнение отменено, выполните запрос заново",
+            )
+            return
+        if request.expected_epoch and int(request.expected_epoch) != snapshot_epoch:
+            fail_parallel(
+                MotionCode.STALE_PLAN_EPOCH,
+                f"Ожидалась эпоха мира {int(request.expected_epoch)}, текущая "
+                f"{snapshot_epoch}; сравнение отменено, выполните запрос заново",
+            )
+            return
+        request.expected_revision = snapshot_revision
+        request.expected_epoch = snapshot_epoch
+
+        response, error = self._call_service_sync(
+            self._parallel_client,
+            request,
+            timeout=max(20.0, timeout_value + 20.0),
+            service_name="/planning/plan_parallel",
+        )
+        if error or response is None:
+            code = MotionCode.PLANNING_FAILED
+            message = "Сервис параллельного планирования недоступен: " + (
+                error or "нет ответа"
+            )
+            fail_parallel(code, message)
+            return
+        response_revision = int(getattr(response, "revision", 0) or 0)
+        response_epoch = int(getattr(response, "epoch", 0) or 0)
+        if not bool(response.success):
+            code = str(response.code or MotionCode.PLANNING_FAILED)
+            message = str(
+                response.message or "Параллельное планирование не выполнено"
+            )
+            fail_parallel(code, message)
+            return
+        if (
+            response_revision != snapshot_revision
+            or response_epoch != snapshot_epoch
+        ):
+            fail_parallel(
+                MotionCode.SCENE_STALE,
+                "Снимок сцены изменился во время параллельного планирования: "
+                f"запрошены ревизия/эпоха {snapshot_revision}/{snapshot_epoch}, "
+                f"получены {response_revision}/{response_epoch}; сравнение отменено",
+            )
+            return
         candidates = []
         for candidate in response.candidates:
+            candidate_revision = (
+                int(getattr(candidate, "revision", 0) or 0) or response_revision
+            )
+            candidate_epoch = (
+                int(getattr(candidate, "epoch", 0) or 0) or response_epoch
+            )
             trajectory_id = ""
-            if bool(candidate.success) and snapshot is not None:
+            if bool(candidate.success):
                 temporary_plan = PlanRecord()
                 temporary_plan.plan_id = ""
                 temporary_plan.start_joints = (
                     self.current_joints() or [0.0] * 7
                 )
+                # Сохраняем траекторию вместе с исходным снимком сцены:
+                # последующее изменение сцены не смешивает версии.
                 trajectory_id = self._store_planning_trajectory(
                     temporary_plan,
                     candidate.trajectory,
@@ -4642,27 +4900,25 @@ class MotionManager(Node):
                     len(candidate.trajectory.joint_trajectory.points)
                 ),
                 "trajectory_id": trajectory_id,
+                "revision": candidate_revision,
+                "epoch": candidate_epoch,
             })
-        success = bool(response.success)
-        code = str(response.code or (MotionCode.OK if success else MotionCode.PLANNING_FAILED))
+        success = True
+        code = str(response.code or MotionCode.OK)
         message = str(response.message or "Параллельное планирование завершено")
         with self._lock:
             task = self._tasks.get(task_id)
             canceled = bool(task is not None and task.cancel_requested)
-            state_value = (
-                "CANCELED" if canceled else ("DONE" if success else "FAILED")
-            )
-            public_state = (
-                "canceled" if canceled else ("succeeded" if success else "failed")
-            )
+            state_value = "CANCELED" if canceled else "DONE"
+            public_state = "canceled" if canceled else "succeeded"
             result_payload = {
                 "task_id": task_id,
                 "state": public_state,
                 "code": code if not canceled else MotionCode.CANCELED,
                 "message": message,
                 "candidates": candidates,
-                "revision": int(response.revision),
-                "epoch": int(response.epoch),
+                "revision": response_revision,
+                "epoch": response_epoch,
             }
             if candidates:
                 for item in candidates:
@@ -4737,6 +4993,8 @@ class MotionManager(Node):
         code = str(response.code or ("OK" if success else "BENCHMARK_FAILED"))
         message = str(response.message or "Серия сравнения планировщиков завершена")
         series_id = str(response.series_id or request.series_id)
+        series_revision = int(getattr(response.series, "revision", 0) or 0)
+        series_epoch = int(getattr(response.series, "epoch", 0) or 0)
         with self._lock:
             task = self._tasks.get(task_id)
             canceled = bool(task is not None and task.cancel_requested)
@@ -4757,6 +5015,8 @@ class MotionManager(Node):
                     "code": MotionCode.CANCELED if canceled else code,
                     "message": message,
                     "series_id": series_id,
+                    "revision": series_revision,
+                    "epoch": series_epoch,
                     "total_runs": int(response.series.total_runs),
                     "success_count": int(response.series.success_count),
                     "failure_count": int(response.series.failure_count),
@@ -5452,11 +5712,13 @@ class MotionManager(Node):
                     None,
                 )
             trajectory = candidate.trajectory
-        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        snapshot, snapshot_code, snapshot_error = self._get_scene_snapshot_result(
+            timeout=5.0
+        )
         if snapshot is None:
             return (
                 None,
-                MotionCode.SCENE_STATE_UNAVAILABLE,
+                snapshot_code or MotionCode.SCENE_STATE_UNAVAILABLE,
                 "Не удалось получить снимок сцены для плана: "
                 + (snapshot_error or "нет ответа"),
                 candidate,
@@ -5468,17 +5730,6 @@ class MotionManager(Node):
         epoch = int(snapshot.epoch)
         expected_revision = int(getattr(request, "expected_revision", 0) or 0)
         expected_epoch = int(getattr(request, "expected_epoch", 0) or 0)
-        if expected_revision and expected_revision != revision:
-            return (
-                None,
-                MotionCode.STALE_PLAN_SCENE,
-                f"Ожидаемая ревизия сцены {expected_revision} не совпадает с текущей {revision}: "
-                "сцена изменилась, план не сохранён",
-                candidate,
-                None,
-                None,
-                None,
-            )
         if expected_epoch and expected_epoch != epoch:
             return (
                 None,
@@ -5490,26 +5741,34 @@ class MotionManager(Node):
                 None,
                 None,
             )
-        if int(getattr(candidate, "revision", 0) or 0) not in (0, revision):
+        if expected_revision and expected_revision != revision:
             return (
                 None,
                 MotionCode.STALE_PLAN_SCENE,
-                "Ревизия сцены изменилась во время планирования: план не сохранён",
+                f"Ожидаемая ревизия сцены {expected_revision} не совпадает с текущей {revision}: "
+                "сцена изменилась, план не сохранён",
                 candidate,
                 None,
                 None,
                 None,
             )
-        if int(getattr(candidate, "epoch", 0) or 0) not in (0, epoch):
-            return (
-                None,
-                MotionCode.STALE_PLAN_EPOCH,
-                "Эпоха мира изменилась во время планирования: план не сохранён",
-                candidate,
-                None,
-                None,
-                None,
-            )
+        if goal_type != "trajectory":
+            if (
+                int(getattr(candidate, "revision", 0) or 0) != revision
+                or int(getattr(candidate, "epoch", 0) or 0) != epoch
+            ):
+                return (
+                    None,
+                    MotionCode.SCENE_STALE,
+                    "Планировщик вернул результат без подтверждённой пары версий сцены "
+                    f"(получено {int(getattr(candidate, 'revision', 0) or 0)}/"
+                    f"{int(getattr(candidate, 'epoch', 0) or 0)}, требуется "
+                    f"{revision}/{epoch}): план не сохранён",
+                    candidate,
+                    None,
+                    None,
+                    None,
+                )
         ok, code, message, rows = self._validate_trajectory(trajectory)
         if not ok:
             return None, code, message, candidate, None, None, None
@@ -5547,6 +5806,9 @@ class MotionManager(Node):
                     None,
                     None,
                 )
+            if isinstance(candidate, PlanCandidate):
+                candidate.revision = revision
+                candidate.epoch = epoch
         start_joints = rows[0] if rows else (self.current_joints() or [0.0] * 7)
         if request.has_start_state:
             try:
@@ -5807,12 +6069,56 @@ class MotionManager(Node):
                 "plan": plan,
             }
 
+        admit_ok, admit_code, admit_message, admission_token = (
+            self._admit_plan_execution(plan, task_id)
+        )
+        if not admit_ok:
+            with self._lock:
+                if self._state == MotionState.PLANNING and self._owner == task_id:
+                    self._state = (
+                        previous_state
+                        if previous_state in (MotionState.IDLE, MotionState.READY)
+                        else MotionState.IDLE
+                    )
+                    self._owner = ""
+                    self._source = ""
+                    self._code = admit_code
+                    self._message = admit_message
+                    self._record_task_result_locked(
+                        task_id,
+                        state="FAILED",
+                        code=admit_code,
+                        message=admit_message,
+                        plan_id=plan.plan_id,
+                        trajectory_id=plan_trajectory_id,
+                        result={
+                            "task_id": task_id,
+                            "state": "failed",
+                            "code": admit_code,
+                            "message": admit_message,
+                            "plan_id": plan.plan_id,
+                            "trajectory_id": plan_trajectory_id,
+                        },
+                    )
+            self._publish_status()
+            return {
+                "success": False,
+                "code": admit_code,
+                "message": admit_message,
+                "state": self._state,
+                "task_id": task_id,
+                "plan_id": plan.plan_id,
+                "trajectory_id": plan_trajectory_id,
+                "candidate": candidate,
+                "plan": plan,
+            }
         with self._lock:
             if (
                 self._state != MotionState.PLANNING
                 or self._owner != task_id
                 or int(self._motion_epoch) != transaction_epoch
             ):
+                self._release_motion_admission(admission_token)
                 return self._reject_result(
                     MotionCode.STOPPED,
                     "Планирование завершено после останова или смены эпохи движения",
@@ -5846,7 +6152,9 @@ class MotionManager(Node):
                 },
             )
         self._publish_status()
-        return self._run_plan(plan, task_id, mode, source, candidate)
+        return self._run_plan(
+            plan, task_id, mode, source, candidate, admission_token=admission_token
+        )
 
     def _plan_only_while_locked(
         self,
@@ -6028,10 +6336,10 @@ class MotionManager(Node):
                 )
             previous_state = self._state
             task_id = self._create_task_locked(
-                mode="execute", source=source, target_type="plan", state=MotionState.EXECUTING
+                mode="execute", source=source, target_type="plan", state=MotionState.PLANNING
             )
             self._task_id = task_id
-            self._state = MotionState.EXECUTING
+            self._state = MotionState.PLANNING
             self._owner = task_id
             self._source = source
             self._mode = "execute"
@@ -6047,7 +6355,7 @@ class MotionManager(Node):
         ok, code, message = self._recheck_plan(plan, request)
         if not ok:
             with self._lock:
-                if self._owner == task_id and self._state == MotionState.EXECUTING:
+                if self._owner == task_id and self._state == MotionState.PLANNING:
                     self._state = (
                         previous_state
                         if previous_state in (MotionState.IDLE, MotionState.READY)
@@ -6077,12 +6385,48 @@ class MotionManager(Node):
                 "candidate": PlanCandidate(),
                 "plan": plan,
             }
+        admit_ok, admit_code, admit_message, admission_token = (
+            self._admit_plan_execution(plan, task_id)
+        )
+        if not admit_ok:
+            with self._lock:
+                if self._owner == task_id and self._state == MotionState.PLANNING:
+                    self._state = (
+                        previous_state
+                        if previous_state in (MotionState.IDLE, MotionState.READY)
+                        else MotionState.IDLE
+                    )
+                    self._code = admit_code
+                    self._message = admit_message
+                    self._owner = ""
+                    self._source = ""
+                self._update_task_locked(
+                    task_id,
+                    state="REJECTED",
+                    plan_id=plan_id,
+                    code=admit_code,
+                    message=admit_message,
+                )
+                self._recent_rejection = {"code": admit_code, "message": admit_message}
+                state_now = self._state
+            self._publish_status()
+            return {
+                "success": False,
+                "code": admit_code,
+                "message": admit_message,
+                "state": state_now,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "candidate": PlanCandidate(),
+                "plan": plan,
+            }
         with self._lock:
             if (
-                self._state != MotionState.EXECUTING
+                self._state != MotionState.PLANNING
                 or self._owner != task_id
                 or int(self._motion_epoch) != transaction_epoch
             ):
+                self._release_motion_admission(admission_token)
                 return self._reject_result(
                     MotionCode.STOPPED,
                     "Исполнение плана отменено до старта из-за останова или смены эпохи движения",
@@ -6101,7 +6445,10 @@ class MotionManager(Node):
                 message=self._message,
             )
         self._publish_status()
-        return self._run_plan(plan, task_id, "execute", source, PlanCandidate())
+        return self._run_plan(
+            plan, task_id, "execute", source, PlanCandidate(),
+            admission_token=admission_token,
+        )
 
     def _recheck_plan(self, plan: PlanRecord, request: MotionRequest):
         """Повторная проверка плана: старт, лимиты, сцена, инструмент."""
@@ -6151,11 +6498,13 @@ class MotionManager(Node):
                     f"сохранённому стартовому состоянию "
                     f"(отклонение {start_deviation:.4f} рад)",
                 )
-        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        snapshot, snapshot_code, snapshot_error = self._get_scene_snapshot_result(
+            timeout=5.0
+        )
         if snapshot is None:
             return (
                 False,
-                MotionCode.SCENE_STATE_UNAVAILABLE,
+                snapshot_code or MotionCode.SCENE_STATE_UNAVAILABLE,
                 "Не удалось проверить сцену перед исполнением: "
                 + (snapshot_error or "снимок сцены недоступен"),
             )
@@ -6172,19 +6521,19 @@ class MotionManager(Node):
                 "Сцена устарела или не согласована перед исполнением плана: "
                 + (sim_message or sim_code or "требуется согласование сцены"),
             )
-        if int(snapshot.revision) != int(plan.revision):
-            return (
-                False,
-                MotionCode.STALE_PLAN_SCENE,
-                f"План {plan.plan_id} устарел: ревизия сцены изменилась с {plan.revision} "
-                f"на {snapshot.revision}; выполните новое планирование",
-            )
         if int(snapshot.epoch) != int(plan.epoch):
             return (
                 False,
                 MotionCode.STALE_PLAN_EPOCH,
                 f"План {plan.plan_id} устарел: эпоха мира изменилась с {plan.epoch} "
                 f"на {snapshot.epoch}; выполните новое планирование",
+            )
+        if int(snapshot.revision) != int(plan.revision):
+            return (
+                False,
+                MotionCode.STALE_PLAN_SCENE,
+                f"План {plan.plan_id} устарел: ревизия сцены изменилась с {plan.revision} "
+                f"на {snapshot.revision}; выполните новое планирование",
             )
         tool = self._compute_tool_fingerprint()
         if str(plan.tool_fingerprint) != str(tool["fingerprint"]):
@@ -6207,7 +6556,16 @@ class MotionManager(Node):
             )
         return True, MotionCode.OK, "План актуален: старт, лимиты, сцена и инструмент проверены"
 
-    def _run_plan(self, plan: PlanRecord, task_id: str, mode: str, source: str, candidate) -> dict:
+    def _run_plan(
+        self,
+        plan: PlanRecord,
+        task_id: str,
+        mode: str,
+        source: str,
+        candidate,
+        *,
+        admission_token: str = "",
+    ) -> dict:
         """Исполняет сохранённый план через внутренний шлюз и обновляет состояние."""
         if self._gateway is None:
             self._enter_fault(
@@ -6236,6 +6594,7 @@ class MotionManager(Node):
                 or self._state != MotionState.EXECUTING
                 or self._owner != task_id
             ):
+                self._release_motion_admission(admission_token)
                 return {
                     "success": False,
                     "code": MotionCode.STOPPED,
@@ -6263,10 +6622,70 @@ class MotionManager(Node):
             duration=duration,
         )
         self._trace_command_trajectory(points, source=f"execution:{source}", duration=duration)
+        current_token = {"value": str(admission_token or "")}
+
+        def before_send():
+            """Окончательно проверяет версию сцены прямо перед send_goal_async."""
+            with self._lock:
+                if self._locked or self._state == MotionState.LOCKED:
+                    return (
+                        False,
+                        MotionCode.MOTION_LOCKED,
+                        "Отправка цели отклонена: движение заблокировано Motion Manager",
+                    )
+                if self._execution_cancel.is_set():
+                    return (
+                        False,
+                        MotionCode.STOPPED,
+                        "Отправка цели отменена до передачи контроллеру",
+                    )
+                if self._state != MotionState.EXECUTING or self._owner != task_id:
+                    return (
+                        False,
+                        MotionCode.STOPPED,
+                        "Отправка цели отменена: владелец движения изменился",
+                    )
+            previous_token = current_token["value"]
+            if previous_token:
+                self._release_motion_admission(previous_token)
+                current_token["value"] = ""
+            ok, admit_code, admit_message, token = self._admit_plan_execution(
+                plan, task_id
+            )
+            if not ok:
+                return False, admit_code, admit_message
+            with self._lock:
+                if self._locked or self._state == MotionState.LOCKED:
+                    self._release_motion_admission(token)
+                    return (
+                        False,
+                        MotionCode.MOTION_LOCKED,
+                        "Отправка цели отклонена: движение заблокировано Motion Manager",
+                    )
+                if self._execution_cancel.is_set():
+                    self._release_motion_admission(token)
+                    return (
+                        False,
+                        MotionCode.STOPPED,
+                        "Отправка цели отменена до передачи контроллеру",
+                    )
+                if self._state != MotionState.EXECUTING or self._owner != task_id:
+                    self._release_motion_admission(token)
+                    return (
+                        False,
+                        MotionCode.STOPPED,
+                        "Отправка цели отменена: владелец движения изменился",
+                    )
+            current_token["value"] = token
+            return True, MotionCode.OK, ""
+
         start_time = time.monotonic()
-        success, code, message = self._gateway.execute_trajectory(
-            plan.trajectory, self._execution_cancel
-        )
+        try:
+            success, code, message = self._gateway.execute_trajectory(
+                plan.trajectory, self._execution_cancel, before_send=before_send
+            )
+        finally:
+            self._release_motion_admission(current_token["value"])
         elapsed = time.monotonic() - start_time
         with self._lock:
             stop_requested = (
@@ -6275,7 +6694,10 @@ class MotionManager(Node):
             )
         if stop_requested:
             with self._lock:
-                if self._state == MotionState.EXECUTING:
+                if (
+                    self._state == MotionState.EXECUTING
+                    and not self._execution_cancel.is_set()
+                ):
                     self._state = MotionState.IDLE
                     self._code = MotionCode.STOPPED
                     self._message = message or "Исполнение плана остановлено"
@@ -6654,6 +7076,8 @@ class MotionManager(Node):
         request.trajectory = copy.deepcopy(trajectory)
         request.planning_scene = copy.deepcopy(snapshot.scene)
         request.group_name = self._planning_group
+        request.revision = int(getattr(snapshot, "revision", 0) or 0)
+        request.epoch = int(getattr(snapshot, "epoch", 0) or 0)
         response, error = self._call_service_sync(
             self._trajectory_validate_client,
             request,
@@ -6665,6 +7089,19 @@ class MotionManager(Node):
                 False,
                 "VALIDATION_UNAVAILABLE",
                 "Сервис проверки траектории недоступен: " + (error or "нет ответа"),
+                0,
+            )
+        returned_pair = (int(response.revision), int(response.epoch))
+        expected_pair = (int(request.revision), int(request.epoch))
+        if returned_pair != expected_pair and (
+            response.success or bool(response.collision) or str(response.code) == "COLLISION"
+        ):
+            return (
+                False,
+                MotionCode.SCENE_STALE,
+                "Ответ проверки траектории относится к другой версии снимка: "
+                f"запрошена revision/epoch {expected_pair[0]}/{expected_pair[1]}, "
+                f"получена {returned_pair[0]}/{returned_pair[1]}; результат не подтверждён.",
                 0,
             )
         if not response.success:
@@ -6743,11 +7180,13 @@ class MotionManager(Node):
                     f"стартовому состоянию (отклонение {first_deviation:.4f} рад)",
                     None,
                 )
-        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        snapshot, snapshot_code, snapshot_error = self._get_scene_snapshot_result(
+            timeout=5.0
+        )
         if snapshot is None:
             return (
                 False,
-                MotionCode.SCENE_STATE_UNAVAILABLE,
+                snapshot_code or MotionCode.SCENE_STATE_UNAVAILABLE,
                 "Не удалось проверить сцену перед исполнением траектории: "
                 + (snapshot_error or "снимок сцены недоступен"),
                 None,
@@ -6766,20 +7205,20 @@ class MotionManager(Node):
                 + (sim_message or sim_code or "требуется согласование сцены"),
                 None,
             )
-        if int(snapshot.revision) != int(record.revision):
-            return (
-                False,
-                "STALE_TRAJECTORY_SCENE",
-                f"Траектория {record.id} устарела: ревизия сцены изменилась с {record.revision} "
-                f"на {snapshot.revision}; прежние разрешения отменены, выполните новый импорт",
-                snapshot,
-            )
         if int(snapshot.epoch) != int(record.epoch):
             return (
                 False,
                 "STALE_TRAJECTORY_EPOCH",
                 f"Траектория {record.id} устарела: эпоха мира изменилась с {record.epoch} "
                 f"на {snapshot.epoch}; прежние разрешения отменены, выполните новый импорт",
+                snapshot,
+            )
+        if int(snapshot.revision) != int(record.revision):
+            return (
+                False,
+                "STALE_TRAJECTORY_SCENE",
+                f"Траектория {record.id} устарела: ревизия сцены изменилась с {record.revision} "
+                f"на {snapshot.revision}; прежние разрешения отменены, выполните новый импорт",
                 snapshot,
             )
         robot = self._compute_robot_fingerprint()
@@ -6886,9 +7325,11 @@ class MotionManager(Node):
                 f"[trajectory:import] отказ {exc.code} (строка {exc.line}): {exc.message}"
             )
             return response
-        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        snapshot, snapshot_code, snapshot_error = self._get_scene_snapshot_result(
+            timeout=5.0
+        )
         if snapshot is None:
-            response.code = MotionCode.SCENE_STATE_UNAVAILABLE
+            response.code = snapshot_code or MotionCode.SCENE_STATE_UNAVAILABLE
             response.message = (
                 "Не удалось получить снимок сцены для проверки траектории: "
                 + (snapshot_error or "нет ответа")
@@ -7042,9 +7483,11 @@ class MotionManager(Node):
             response.code = exc.code
             response.message = f"Исходная траектория не прошла проверку: {exc.message}"
             return response
-        snapshot, snapshot_error = self._get_scene_snapshot(timeout=5.0)
+        snapshot, snapshot_code, snapshot_error = self._get_scene_snapshot_result(
+            timeout=5.0
+        )
         if snapshot is None:
-            response.code = MotionCode.SCENE_STATE_UNAVAILABLE
+            response.code = snapshot_code or MotionCode.SCENE_STATE_UNAVAILABLE
             response.message = (
                 "Не удалось получить снимок сцены для преобразования траектории: "
                 + (snapshot_error or "нет ответа")
@@ -7059,6 +7502,8 @@ class MotionManager(Node):
             service_request.group_name = self._planning_group
             service_request.velocity_scaling_factor = vel_scale
             service_request.acceleration_scaling_factor = acc_scale
+            service_request.revision = int(snapshot.revision)
+            service_request.epoch = int(snapshot.epoch)
             client = self._retime_client
             service_name = "/planning/retime_ruckig"
         else:
@@ -7070,6 +7515,8 @@ class MotionManager(Node):
             service_request.acceleration_scaling_factor = acc_scale
             service_request.mitigate_overshoot = True
             service_request.overshoot_threshold = 0.01
+            service_request.revision = int(snapshot.revision)
+            service_request.epoch = int(snapshot.epoch)
             client = self._smooth_client
             service_name = "/planning/smooth_ruckig"
         service_response, service_error = self._call_service_sync(
@@ -7079,6 +7526,19 @@ class MotionManager(Node):
             response.code = "PLANNING_UNAVAILABLE"
             response.message = (
                 f"Сервис {service_name} недоступен: " + (service_error or "нет ответа")
+            )
+            return response
+        expected_pair = (int(snapshot.revision), int(snapshot.epoch))
+        returned_pair = (
+            int(getattr(service_response, "revision", 0) or 0),
+            int(getattr(service_response, "epoch", 0) or 0),
+        )
+        if bool(service_response.success) and returned_pair != expected_pair:
+            response.code = MotionCode.SCENE_STALE
+            response.message = (
+                f"Ответ {service_name} относится к другой версии снимка: "
+                f"запрошена revision/epoch {expected_pair[0]}/{expected_pair[1]}, "
+                f"получена {returned_pair[0]}/{returned_pair[1]}; результат не сохранён."
             )
             return response
         if not bool(service_response.success):
@@ -7135,9 +7595,11 @@ class MotionManager(Node):
                 f"траектории (отклонение {max(first_error, last_error):.4f} рад)"
             )
             return response
-        snapshot_after, snapshot_after_error = self._get_scene_snapshot(timeout=5.0)
+        snapshot_after, snapshot_after_code, snapshot_after_error = (
+            self._get_scene_snapshot_result(timeout=5.0)
+        )
         if snapshot_after is None:
-            response.code = MotionCode.SCENE_STATE_UNAVAILABLE
+            response.code = snapshot_after_code or MotionCode.SCENE_STATE_UNAVAILABLE
             response.message = (
                 "Не удалось повторно проверить сцену после преобразования траектории: "
                 + (snapshot_after_error or "нет ответа")
@@ -7637,85 +8099,146 @@ class MotionManager(Node):
         if timeout <= 0.0:
             timeout = self._servo_timeout
         timeout = max(0.05, min(timeout, self._servo_max_ttl))
+        feedback_ok, feedback_code, feedback_message = (
+            self._check_scene_feedback_for_motion()
+        )
+        if not feedback_ok:
+            with self._lock:
+                response.success = False
+                response.code = feedback_code
+                response.message = feedback_message
+                response.status = self._build_status_locked()
+            return response
         with self._lock:
-            if self._locked or self._state == MotionState.LOCKED:
+            expected_revision = int(self._sim_revision)
+            expected_epoch = int(self._sim_epoch)
+        admitted, admit_code, admit_message, admission_token = self._admit_motion(
+            f"servo-start-{stream_id}-{uuid.uuid4().hex[:8]}",
+            revision=expected_revision,
+            epoch=expected_epoch,
+            message=f"Запуск сессии Servo '{stream_id}'",
+            lease_timeout=1.0,
+        )
+        if not admitted:
+            with self._lock:
                 response.success = False
-                response.code = MotionCode.MOTION_LOCKED
-                response.message = "Servo отклонён: движение заблокировано Motion Manager"
+                response.code = admit_code
+                response.message = admit_message
                 response.status = self._build_status_locked()
-                return response
-            if self._state == MotionState.STOPPING:
-                self._escalate_stop_latch_locked(
-                    "Попытка запуска Servo во время STOPPING: ветка останова усилена до блокировки"
+            return response
+        try:
+            with self._lock:
+                if self._locked or self._state == MotionState.LOCKED:
+                    response.success = False
+                    response.code = MotionCode.MOTION_LOCKED
+                    response.message = "Servo отклонён: движение заблокировано Motion Manager"
+                    response.status = self._build_status_locked()
+                    return response
+                if self._state == MotionState.STOPPING:
+                    self._escalate_stop_latch_locked(
+                        "Попытка запуска Servo во время STOPPING: ветка останова усилена до блокировки"
+                    )
+                    response.success = False
+                    response.code = MotionCode.MOTION_BUSY
+                    response.message = (
+                        "Запуск Servo во время STOPPING отклонён: ветка останова усилена "
+                        "до блокировки"
+                    )
+                    response.status = self._build_status_locked()
+                    return response
+                if self._state in (
+                    MotionState.PLANNING,
+                    MotionState.EXECUTING,
+                    MotionState.FAULT,
+                ):
+                    response.success = False
+                    response.code = MotionCode.OWNERSHIP_CONFLICT
+                    response.message = (
+                        "Конфликт владения движением: активна задача "
+                        f"'{self._task_id}' (состояние {self._state}); "
+                        "Servo отклонён без отложенного запуска"
+                    )
+                    response.status = self._build_status_locked()
+                    self._recent_rejection = {
+                        "code": response.code,
+                        "message": response.message,
+                    }
+                    return response
+                if self._state == MotionState.SERVO:
+                    response.success = False
+                    response.code = MotionCode.OWNERSHIP_CONFLICT
+                    response.message = f"Servo уже активно с потоком '{self._active_servo_stream}'"
+                    response.status = self._build_status_locked()
+                    return response
+                task_id = self._create_task_locked(
+                    mode="servo", source=source, target_type="servo", state=MotionState.SERVO
                 )
-                response.success = False
-                response.code = MotionCode.MOTION_BUSY
-                response.message = (
-                    "Запуск Servo во время STOPPING отклонён: ветка останова усилена "
-                    "до блокировки"
-                )
-                response.status = self._build_status_locked()
-                return response
-            if self._state in (
-                MotionState.PLANNING,
-                MotionState.EXECUTING,
-                MotionState.FAULT,
-            ):
-                response.success = False
-                response.code = MotionCode.OWNERSHIP_CONFLICT
-                response.message = (
-                    "Конфликт владения движением: активна задача "
-                    f"'{self._task_id}' (состояние {self._state}); "
-                    "Servo отклонён без отложенного запуска"
-                )
-                response.status = self._build_status_locked()
-                self._recent_rejection = {
-                    "code": response.code,
-                    "message": response.message,
-                }
-                return response
-            if self._state == MotionState.SERVO:
-                response.success = False
-                response.code = MotionCode.OWNERSHIP_CONFLICT
-                response.message = f"Servo уже активно с потоком '{self._active_servo_stream}'"
-                response.status = self._build_status_locked()
-                return response
-            task_id = self._create_task_locked(
-                mode="servo", source=source, target_type="servo", state=MotionState.SERVO
-            )
-            self._task_id = task_id
-            self._state = MotionState.SERVO
-            self._owner = "servo"
-            self._source = source
-            self._mode = "servo"
-            self._plan_id = ""
-            self._code = "SERVO_ACTIVE"
-            self._message = f"Servo захватил управление: поток '{stream_id}'"
-            self._active_servo_stream = stream_id
-            self._servo_sequence = 0
-            self._servo_deadline = time.monotonic() + timeout
-            self._servo_lockout_all = False
-            self._recent_rejection = {"code": "", "message": ""}
-            response.status = self._build_status_locked()
-        self._trace_start("servo", source=source)
-        self._trace_event("servo_start", stream_id=stream_id, source=source)
-        self._publish_status()
-        if self._gateway is not None:
-            self._gateway.servo_pause(False)
-        # Срок свежести команд отсчитывается после фактического снятия паузы
-        # Servo, чтобы задержка запуска не приводила к ложному SERVO_TIMEOUT.
-        with self._lock:
-            if (
-                self._state == MotionState.SERVO
-                and self._active_servo_stream == stream_id
-            ):
+                self._task_id = task_id
+                self._state = MotionState.SERVO
+                self._owner = "servo"
+                self._source = source
+                self._mode = "servo"
+                self._plan_id = ""
+                self._code = "SERVO_ACTIVE"
+                self._message = f"Servo захватил управление: поток '{stream_id}'"
+                self._active_servo_stream = stream_id
+                self._servo_sequence = 0
                 self._servo_deadline = time.monotonic() + timeout
-        response.success = True
-        response.code = MotionCode.OK
-        response.message = f"Сессия Servo '{stream_id}' запущена"
-        with self._lock:
-            response.status = self._build_status_locked()
-        return response
+                self._servo_lockout_all = False
+                self._recent_rejection = {"code": "", "message": ""}
+                response.status = self._build_status_locked()
+            self._trace_start("servo", source=source)
+            self._trace_event("servo_start", stream_id=stream_id, source=source)
+            self._publish_status()
+            if self._gateway is not None:
+                self._gateway.servo_pause(False)
+            # Срок свежести команд отсчитывается после фактического снятия паузы
+            # Servo, чтобы задержка запуска не приводила к ложному SERVO_TIMEOUT.
+            with self._lock:
+                if (
+                    self._state == MotionState.SERVO
+                    and self._active_servo_stream == stream_id
+                ):
+                    self._servo_deadline = time.monotonic() + timeout
+            response.success = True
+            response.code = MotionCode.OK
+            response.message = f"Сессия Servo '{stream_id}' запущена"
+            with self._lock:
+                response.status = self._build_status_locked()
+            return response
+        finally:
+            self._release_motion_admission(admission_token)
+
+    def _servo_stamp_ok(self, header) -> tuple[bool, str]:
+        """Отклоняет команду Servo прошлой эпохи или устаревшую метку времени."""
+        try:
+            sec = int(header.stamp.sec)
+            nanosec = int(header.stamp.nanosec)
+        except Exception:
+            return True, ""
+        if sec == 0 and nanosec == 0:
+            return True, ""
+        stamp = float(sec) + float(nanosec) * 1e-9
+        # Клиенты публичного графа могут штамповать команды системными
+        # часами, а не симуляционным временем: такие метки допустимы.
+        if abs(stamp - time.time()) <= 300.0:
+            return True, ""
+        now_sim = self.get_clock().now().nanoseconds * 1e-9
+        if now_sim <= 1e-6:
+            return True, ""
+        if stamp > now_sim + max(0.5, self._servo_command_ttl):
+            return (
+                False,
+                "Метка времени команды Servo относится к прошлой эпохе или будущему "
+                f"({stamp:.3f} > {now_sim:.3f} с): пакет отклонён без публикации в привод",
+            )
+        if now_sim - stamp > max(1.0, self._servo_max_ttl):
+            return (
+                False,
+                "Метка времени команды Servo устарела на "
+                f"{now_sim - stamp:.3f} с: пакет отклонён без публикации в привод",
+            )
+        return True, ""
 
     def _reject_servo_locked(self, code: str, message: str) -> None:
         """Фиксирует русскую причину отказа Servo в статусе под блокировкой."""
@@ -7725,6 +8248,12 @@ class MotionManager(Node):
 
     def _on_standard_servo(self, command_type: str, msg) -> None:
         """Принимает стандартную команду Servo из публичного графа."""
+        stamp_ok, stamp_message = self._servo_stamp_ok(getattr(msg, "header", None))
+        if not stamp_ok:
+            with self._lock:
+                self._reject_servo_locked(MotionCode.SERVO_STALE_COMMAND, stamp_message)
+            self._publish_status()
+            return
         if command_type == "joints":
             cmd = JointJog()
             cmd.header = msg.header
@@ -7751,6 +8280,12 @@ class MotionManager(Node):
 
     def _on_servo_command(self, msg: ServoCommand) -> None:
         """Принимает унифицированную команду Servo из /motion/servo_command."""
+        stamp_ok, stamp_message = self._servo_stamp_ok(msg.header)
+        if not stamp_ok:
+            with self._lock:
+                self._reject_servo_locked(MotionCode.SERVO_STALE_COMMAND, stamp_message)
+            self._publish_status()
+            return
         command_type = str(msg.type or "").strip().lower()
         if command_type not in ("joints", "twist", "pose"):
             with self._lock:
@@ -7840,137 +8375,166 @@ class MotionManager(Node):
                 self._reject_servo_locked(MotionCode.SERVO_INVALID_COMMAND, reason)
             self._publish_status()
             return
-        now = time.monotonic()
-        blocked = False
-        started_servo_trace = False
-        with self._lock:
-            if self._locked or self._state == MotionState.LOCKED:
-                self._reject_servo_locked(
-                    MotionCode.MOTION_LOCKED,
-                    "Команда Servo отклонена: движение заблокировано Motion Manager",
-                )
-                blocked = True
-            elif self._state == MotionState.STOPPING:
-                self._escalate_stop_latch_locked(
-                    "Команда Servo во время STOPPING: ветка останова усилена до блокировки"
-                )
-                self._reject_servo_locked(
-                    MotionCode.MOTION_BUSY,
-                    "Команда Servo во время STOPPING отклонена: ветка останова "
-                    "усилена до блокировки",
-                )
-                blocked = True
-            elif self._state == MotionState.SERVO:
-                if explicit and stream_id and stream_id != self._active_servo_stream:
-                    self._reject_servo_locked(
-                        MotionCode.SERVO_STREAM_MISMATCH,
-                        "Команда Servo отклонена: поток "
-                        f"'{stream_id}' не владеет движением "
-                        f"(активен '{self._active_servo_stream}')",
-                    )
-                    blocked = True
-                elif explicit and sequence <= self._servo_sequence:
-                    self._reject_servo_locked(
-                        MotionCode.SERVO_STALE_SEQUENCE,
-                        "Устаревшая или повторная команда Servo отклонена: "
-                        f"sequence {sequence} <= последней {self._servo_sequence}",
-                    )
-                    blocked = True
-                else:
-                    self._servo_sequence = max(self._servo_sequence, int(sequence))
-                    effective_ttl = ttl if ttl > 0.0 else self._servo_command_ttl
-                    effective_ttl = max(
-                        0.05, min(float(effective_ttl), self._servo_max_ttl)
-                    )
-                    self._servo_deadline = now + effective_ttl
-                    self._recent_rejection = {"code": "", "message": ""}
-                    self._code = "SERVO_ACTIVE"
-                    self._message = (
-                        f"Servo активен: поток '{self._active_servo_stream}', "
-                        f"команда '{command_type}'"
-                    )
-            else:
-                if self._servo_lockout_all:
-                    self._reject_servo_locked(
-                        MotionCode.SERVO_STALE_COMMAND,
-                        "Запоздалая команда Servo отклонена: после останова "
-                        "требуется новый запуск сессии /motion/servo/start",
-                    )
-                    blocked = True
-                elif self._state in (MotionState.IDLE, MotionState.READY):
-                    if not stream_id:
-                        stream_id = f"servo-{uuid.uuid4().hex[:8]}"
-                    task_id = self._create_task_locked(
-                        mode="servo",
-                        source="servo",
-                        target_type="servo",
-                        state=MotionState.SERVO,
-                    )
-                    self._task_id = task_id
-                    self._state = MotionState.SERVO
-                    self._owner = "servo"
-                    self._source = "servo"
-                    self._mode = "servo"
-                    self._plan_id = ""
-                    self._active_servo_stream = stream_id
-                    self._servo_sequence = max(0, int(sequence))
-                    effective_ttl = ttl if ttl > 0.0 else self._servo_command_ttl
-                    effective_ttl = max(
-                        0.05, min(float(effective_ttl), self._servo_max_ttl)
-                    )
-                    self._servo_deadline = now + effective_ttl
-                    self._code = "SERVO_ACTIVE"
-                    self._message = (
-                        f"Servo захватил управление первым пакетом потока '{stream_id}'"
-                    )
-                    self._recent_rejection = {"code": "", "message": ""}
-                    started_servo_trace = True
-                else:
-                    self._reject_servo_locked(
-                        MotionCode.OWNERSHIP_CONFLICT,
-                        "Конфликт владения движением: команда Servo отклонена, "
-                        f"активна задача '{self._task_id}' (состояние {self._state}); "
-                        "отложенный запуск не выполняется",
-                    )
-                    blocked = True
-        if blocked:
+        feedback_ok, feedback_code, feedback_message = (
+            self._check_scene_feedback_for_motion()
+        )
+        if not feedback_ok:
+            with self._lock:
+                self._reject_servo_locked(feedback_code, feedback_message)
             self._publish_status()
             return
-        if started_servo_trace:
-            self._trace_start("servo", source="servo")
-            self._trace_event("servo_start", stream_id=stream_id, source="servo")
-        # MoveIt Servo проверяет метку времени команды; диспетчер штампует
-        # разрешённую команду текущим временем своего графа.
+        with self._lock:
+            expected_revision = int(self._sim_revision)
+            expected_epoch = int(self._sim_epoch)
+        request_id = (
+            f"servo-{stream_id or 'auto'}-{int(sequence)}-{uuid.uuid4().hex[:8]}"
+        )
+        admitted, admit_code, admit_message, admission_token = self._admit_motion(
+            request_id,
+            revision=expected_revision,
+            epoch=expected_epoch,
+            message=f"Команда Servo '{command_type}'",
+            lease_timeout=1.0,
+        )
+        if not admitted:
+            with self._lock:
+                self._reject_servo_locked(admit_code, admit_message)
+            self._publish_status()
+            return
         try:
-            if hasattr(payload, "header") and payload.header is not None:
-                payload.header.stamp = self.get_clock().now().to_msg()
-        except Exception:
-            pass
-        with self._driver_lock:
-            if self._gateway is None:
-                with self._lock:
+            now = time.monotonic()
+            blocked = False
+            started_servo_trace = False
+            with self._lock:
+                if self._locked or self._state == MotionState.LOCKED:
                     self._reject_servo_locked(
-                        MotionCode.SERVO_DRIVER_UNAVAILABLE,
-                        "Внутренний шлюз привода недоступен для команды Servo",
+                        MotionCode.MOTION_LOCKED,
+                        "Команда Servo отклонена: движение заблокировано Motion Manager",
                     )
+                    blocked = True
+                elif self._state == MotionState.STOPPING:
+                    self._escalate_stop_latch_locked(
+                        "Команда Servo во время STOPPING: ветка останова усилена до блокировки"
+                    )
+                    self._reject_servo_locked(
+                        MotionCode.MOTION_BUSY,
+                        "Команда Servo во время STOPPING отклонена: ветка останова "
+                        "усилена до блокировки",
+                    )
+                    blocked = True
+                elif self._state == MotionState.SERVO:
+                    if explicit and stream_id and stream_id != self._active_servo_stream:
+                        self._reject_servo_locked(
+                            MotionCode.SERVO_STREAM_MISMATCH,
+                            "Команда Servo отклонена: поток "
+                            f"'{stream_id}' не владеет движением "
+                            f"(активен '{self._active_servo_stream}')",
+                        )
+                        blocked = True
+                    elif explicit and sequence <= self._servo_sequence:
+                        self._reject_servo_locked(
+                            MotionCode.SERVO_STALE_SEQUENCE,
+                            "Устаревшая или повторная команда Servo отклонена: "
+                            f"sequence {sequence} <= последней {self._servo_sequence}",
+                        )
+                        blocked = True
+                    else:
+                        self._servo_sequence = max(self._servo_sequence, int(sequence))
+                        effective_ttl = ttl if ttl > 0.0 else self._servo_command_ttl
+                        effective_ttl = max(
+                            0.05, min(float(effective_ttl), self._servo_max_ttl)
+                        )
+                        self._servo_deadline = now + effective_ttl
+                        self._recent_rejection = {"code": "", "message": ""}
+                        self._code = "SERVO_ACTIVE"
+                        self._message = (
+                            f"Servo активен: поток '{self._active_servo_stream}', "
+                            f"команда '{command_type}'"
+                        )
+                else:
+                    if self._servo_lockout_all:
+                        self._reject_servo_locked(
+                            MotionCode.SERVO_STALE_COMMAND,
+                            "Запоздалая команда Servo отклонена: после останова "
+                            "требуется новый запуск сессии /motion/servo/start",
+                        )
+                        blocked = True
+                    elif self._state in (MotionState.IDLE, MotionState.READY):
+                        if not stream_id:
+                            stream_id = f"servo-{uuid.uuid4().hex[:8]}"
+                        task_id = self._create_task_locked(
+                            mode="servo",
+                            source="servo",
+                            target_type="servo",
+                            state=MotionState.SERVO,
+                        )
+                        self._task_id = task_id
+                        self._state = MotionState.SERVO
+                        self._owner = "servo"
+                        self._source = "servo"
+                        self._mode = "servo"
+                        self._plan_id = ""
+                        self._active_servo_stream = stream_id
+                        self._servo_sequence = max(0, int(sequence))
+                        effective_ttl = ttl if ttl > 0.0 else self._servo_command_ttl
+                        effective_ttl = max(
+                            0.05, min(float(effective_ttl), self._servo_max_ttl)
+                        )
+                        self._servo_deadline = now + effective_ttl
+                        self._code = "SERVO_ACTIVE"
+                        self._message = (
+                            f"Servo захватил управление первым пакетом потока '{stream_id}'"
+                        )
+                        self._recent_rejection = {"code": "", "message": ""}
+                        started_servo_trace = True
+                    else:
+                        self._reject_servo_locked(
+                            MotionCode.OWNERSHIP_CONFLICT,
+                            "Конфликт владения движением: команда Servo отклонена, "
+                            f"активна задача '{self._task_id}' (состояние {self._state}); "
+                            "отложенный запуск не выполняется",
+                        )
+                        blocked = True
+            if blocked:
                 self._publish_status()
                 return
-            type_code = {"joints": 0, "twist": 1, "pose": 2}[command_type]
-            if not self._gateway.servo_switch_type(type_code):
-                with self._lock:
-                    self._reject_servo_locked(
-                        MotionCode.SERVO_DRIVER_UNAVAILABLE,
-                        "Не удалось переключить тип команды Servo в домене привода",
-                    )
-                self._publish_status()
-                return
-            if command_type == "joints":
-                self._gateway.servo_publish_joint_jog(payload)
-            elif command_type == "twist":
-                self._gateway.servo_publish_twist(payload)
-            else:
-                self._gateway.servo_publish_pose(payload)
-        self._publish_status()
+            if started_servo_trace:
+                self._trace_start("servo", source="servo")
+                self._trace_event("servo_start", stream_id=stream_id, source="servo")
+            # MoveIt Servo проверяет метку времени команды; диспетчер штампует
+            # разрешённую команду текущим временем своего графа.
+            try:
+                if hasattr(payload, "header") and payload.header is not None:
+                    payload.header.stamp = self.get_clock().now().to_msg()
+            except Exception:
+                pass
+            with self._driver_lock:
+                if self._gateway is None:
+                    with self._lock:
+                        self._reject_servo_locked(
+                            MotionCode.SERVO_DRIVER_UNAVAILABLE,
+                            "Внутренний шлюз привода недоступен для команды Servo",
+                        )
+                    self._publish_status()
+                    return
+                type_code = {"joints": 0, "twist": 1, "pose": 2}[command_type]
+                if not self._gateway.servo_switch_type(type_code):
+                    with self._lock:
+                        self._reject_servo_locked(
+                            MotionCode.SERVO_DRIVER_UNAVAILABLE,
+                            "Не удалось переключить тип команды Servo в домене привода",
+                        )
+                    self._publish_status()
+                    return
+                if command_type == "joints":
+                    self._gateway.servo_publish_joint_jog(payload)
+                elif command_type == "twist":
+                    self._gateway.servo_publish_twist(payload)
+                else:
+                    self._gateway.servo_publish_pose(payload)
+            self._publish_status()
+        finally:
+            self._release_motion_admission(admission_token)
 
     def _handle_public_servo_pause(self, request: SetBool.Request, response: SetBool.Response):
         """Публичный /servo_node/pause_servo управляется только диспетчером."""

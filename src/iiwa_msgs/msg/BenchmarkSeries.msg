@@ -50,7 +50,7 @@ string clearance_method
 # Ревизия сцены
 uint32 revision
 # Эпоха мира
-uint32 epoch
+uint64 epoch
 # Отдельные записи запусков
 iiwa_msgs/BenchmarkRun[] runs
 # Всего запусков

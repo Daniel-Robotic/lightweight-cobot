@@ -26,7 +26,7 @@ SUITES: Dict[str, List[str]] = {
         "tests/contracts/test_moveit_planning.py::test_planner_registry_and_installed_profiles",
     ],
     "cameras": ["tests/contracts/test_rgbd_cameras.py"],
-    "api": ["tests/contracts/test_robot_api.py"],
+    "api": ["tests/contracts/test_robot_api.py", "tests/contracts/test_scene_objects.py"],
     "cli": ["tests/contracts/test_cobot_cli.py"],
     "planner-ompl": [
         "tests/contracts/test_moveit_planning.py::test_planner_registry_and_installed_profiles",

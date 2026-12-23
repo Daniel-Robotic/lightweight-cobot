@@ -13,7 +13,7 @@ string bridge_state
 # Номер ревизии согласованной сцены
 uint32 revision
 # Номер эпохи мира; меняется при сбросе
-uint32 epoch
+uint64 epoch
 # Признак паузы симуляции
 bool paused
 # Признак одиночного шага

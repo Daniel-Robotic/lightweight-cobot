@@ -104,7 +104,7 @@ cobot rviz
 cobot status
 ```
 
-Для автозапуска: `cobot run --gui`, `cobot run --rviz` или оба ключа. Для Docker — `cobot run docker --simulate --gui --rviz`; клиентские контейнеры используют авторизованный X11/XWayland. Закрытие окна не останавливает сервер. `--headless` запрещает только автозапуск, `--no-api` не влияет на окна. Ключ `--web` удалён, прежние `viewer: web` и `visualization` замените на `runtime.viewer: headless` и `runtime.rviz: false`. Настройки API `web.*` сохранены. [Подробности и диагностика](tests/performance/replace-browser-viewer/README.md).
+Для автозапуска: `cobot run --gui`, `cobot run --rviz` или оба ключа. Для Docker — `cobot run docker --simulate --gui --rviz`; клиентские контейнеры используют авторизованный X11/XWayland. Закрытие окна не останавливает сервер. `--headless` запрещает только автозапуск, `--no-api` не влияет на окна. Ключ `--web` удалён, прежние `viewer: web` и `visualization` замените на `runtime.viewer: headless` и `runtime.rviz: false`. Настройки API `web.*` сохранены.
 
 ### Физический робот
 

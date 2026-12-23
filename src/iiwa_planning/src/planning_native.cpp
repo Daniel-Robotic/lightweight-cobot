@@ -12,6 +12,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,7 +39,9 @@
 
 #include <iiwa_msgs/msg/planner_info.hpp>
 #include <iiwa_msgs/msg/planner_registry.hpp>
+#include <iiwa_msgs/msg/scene_snapshot.hpp>
 #include <iiwa_msgs/srv/get_planner_registry.hpp>
+#include <iiwa_msgs/srv/get_scene.hpp>
 #include <iiwa_msgs/srv/plan_braking.hpp>
 #include <iiwa_msgs/srv/plan_sequence.hpp>
 #include <iiwa_msgs/srv/retime_trajectory.hpp>
@@ -139,6 +142,44 @@ struct LimitValidation
   std::vector<std::string> violations;
 };
 
+bool applySceneSnapshot(
+    planning_scene::PlanningScene& scene,
+    const moveit_msgs::msg::PlanningScene& scene_msg,
+    std::string& error_code,
+    std::string& error_message)
+{
+  const bool has_world = !scene_msg.world.collision_objects.empty();
+  const bool has_attached = !scene_msg.robot_state.attached_collision_objects.empty();
+  const bool has_joint_state =
+      !scene_msg.robot_state.joint_state.name.empty() ||
+      !scene_msg.robot_state.joint_state.position.empty();
+  const bool has_model_name = !scene_msg.robot_model_name.empty();
+  if (!has_world && !has_attached && !has_joint_state && !has_model_name)
+  {
+    error_code = "INVALID_SCENE";
+    error_message =
+        "Снимок Planning Scene пуст: отсутствуют мир, состояние робота и описание модели; "
+        "проверка без сцены не допускается";
+    return false;
+  }
+  try
+  {
+    if (!scene.setPlanningSceneMsg(scene_msg))
+    {
+      error_code = "INVALID_SCENE";
+      error_message = "Не удалось применить снимок Planning Scene: снимок пуст или неприменим";
+      return false;
+    }
+  }
+  catch (const std::exception& exception)
+  {
+    error_code = "INVALID_SCENE";
+    error_message = std::string("Не удалось применить снимок Planning Scene: ") + exception.what();
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 class PlanningNative : public rclcpp::Node
@@ -160,6 +201,23 @@ public:
       throw std::runtime_error("Не удалось загрузить модель робота для planning_native");
     }
     group_ = robot_model_->getJointModelGroup(group_name_);
+
+    waitForSceneReady();
+    const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
+    scene_snapshot_subscription_ = create_subscription<iiwa_msgs::msg::SceneSnapshot>(
+        "scene/snapshot",
+        latched_qos,
+        [this](const iiwa_msgs::msg::SceneSnapshot::SharedPtr msg)
+        {
+          std::lock_guard<std::mutex> lock(scene_mutex_);
+          scene_snapshot_received_ = true;
+          scene_consistent_ = msg->consistent;
+          scene_stale_ = msg->stale;
+          scene_epoch_ = msg->epoch;
+          scene_revision_ = msg->revision;
+          scene_state_code_ = msg->code;
+          scene_state_message_ = msg->message;
+        });
 
     plugin_loader_ = std::make_unique<pluginlib::ClassLoader<planning_interface::PlannerManager>>(
         "moveit_core", "planning_interface::PlannerManager");
@@ -198,6 +256,41 @@ private:
       return get_parameter(name).get_value<T>();
     }
     return declare_parameter<T>(name, default_value);
+  }
+
+  void waitForSceneReady()
+  {
+    const double timeout = declareOrGet<double>("scene_startup_timeout", 30.0);
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(std::max(0.0, timeout)));
+    auto client = create_client<iiwa_msgs::srv::GetScene>("/scene/get_scene");
+    while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline)
+    {
+      if (!client->service_is_ready())
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      auto request = std::make_shared<iiwa_msgs::srv::GetScene::Request>();
+      auto future = client->async_send_request(request);
+      const auto status = rclcpp::spin_until_future_complete(
+        shared_from_this(), future, std::chrono::milliseconds(500));
+      if (status == rclcpp::FutureReturnCode::SUCCESS)
+      {
+        const auto response = future.get();
+        if (response && response->success && response->snapshot.consistent &&
+            !response->snapshot.stale)
+        {
+          return;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    RCLCPP_WARN(
+      get_logger(),
+      "Сцена iiwa_scene не подтвердила готовность за %.1f с; запросы планирования "
+      "будут отклоняться до согласования сцены", timeout);
   }
 
   void buildRegistry()
@@ -401,9 +494,53 @@ private:
     response->registry = registry_;
   }
 
+  bool checkSceneConsistency(
+      std::string& error_code,
+      std::string& error_message,
+      uint32_t expected_revision = 0,
+      uint64_t expected_epoch = 0)
+  {
+    std::lock_guard<std::mutex> lock(scene_mutex_);
+    if (!scene_snapshot_received_)
+    {
+      error_code = "SCENE_STALE";
+      error_message =
+          "Сцена ещё не подтвердила согласованность: проверка и обработка траектории отклонены.";
+      return false;
+    }
+    if (!scene_consistent_ || scene_stale_)
+    {
+      error_code = "SCENE_STALE";
+      error_message =
+          "Сцена не согласована или устарела (ревизия " +
+          std::to_string(scene_revision_) + ", эпоха " + std::to_string(scene_epoch_) +
+          "): " + (scene_state_message_.empty() ? scene_state_code_ : scene_state_message_) +
+          ". Дождитесь полной сверки сцены и повторите запрос.";
+      return false;
+    }
+    // Пара версий из запроса относится к переданному снимку Planning Scene:
+    // сервис проверяет саму геометрию и возвращает именно эту пару, а
+    // допустимость версии для исполнения проверяет получатель допуска.
+    (void)expected_revision;
+    (void)expected_epoch;
+    return true;
+  }
+
   void handleSmooth(const std::shared_ptr<iiwa_msgs::srv::SmoothTrajectory::Request> request,
                     std::shared_ptr<iiwa_msgs::srv::SmoothTrajectory::Response> response)
   {
+    {
+      std::string scene_code;
+      std::string scene_message;
+      if (!checkSceneConsistency(
+              scene_code, scene_message, request->revision, request->epoch))
+      {
+        response->success = false;
+        response->code = scene_code;
+        response->message = scene_message;
+        return;
+      }
+    }
     response->success = false;
     response->code = "RUCKIG_FAILED";
     response->message = "Сглаживание Ruckig не выполнено";
@@ -491,18 +628,18 @@ private:
     }
 
     planning_scene::PlanningScene scene(robot_model_);
-    try
+    std::string scene_error_code;
+    std::string scene_error_message;
+    if (!applySceneSnapshot(scene, request->planning_scene, scene_error_code, scene_error_message))
     {
-      const bool applied = scene.setPlanningSceneMsg(request->planning_scene);
-      RCLCPP_INFO(get_logger(), "Снимок сцены Ruckig применён=%d, объектов=%zu",
-                  applied ? 1 : 0, request->planning_scene.world.collision_objects.size());
-    }
-    catch (const std::exception& exception)
-    {
-      response->code = "INVALID_SCENE";
-      response->message = std::string("Не удалось применить снимок Planning Scene: ") + exception.what();
+      response->code = scene_error_code;
+      response->message = scene_error_message;
       return;
     }
+    response->revision = request->revision;
+    response->epoch = request->epoch;
+    RCLCPP_INFO(get_logger(), "Снимок сцены Ruckig применён, объектов=%zu",
+                request->planning_scene.world.collision_objects.size());
     std::vector<std::size_t> invalid_indices;
     bool path_valid = true;
     try
@@ -559,14 +696,8 @@ private:
     collision = false;
     collision_index = 0;
     planning_scene::PlanningScene scene(robot_model_);
-    try
+    if (!applySceneSnapshot(scene, scene_msg, error_code, error_message))
     {
-      scene.setPlanningSceneMsg(scene_msg);
-    }
-    catch (const std::exception& exception)
-    {
-      error_code = "INVALID_SCENE";
-      error_message = std::string("Не удалось применить снимок Planning Scene: ") + exception.what();
       return false;
     }
     std::vector<std::size_t> invalid_indices;
@@ -614,6 +745,18 @@ private:
     response->max_jerk_excess = 0.0;
     response->violations.clear();
     response->waypoint_count = 0;
+    {
+      std::string scene_code;
+      std::string scene_message;
+      if (!checkSceneConsistency(
+              scene_code, scene_message, request->revision, request->epoch))
+      {
+        response->success = false;
+        response->code = scene_code;
+        response->message = scene_message;
+        return;
+      }
+    }
     if (!group_)
     {
       response->code = "INVALID_GROUP";
@@ -680,6 +823,8 @@ private:
       response->message = error_message;
       return;
     }
+    response->revision = request->revision;
+    response->epoch = request->epoch;
     if (collision)
     {
       response->collision = true;
@@ -707,6 +852,18 @@ private:
     response->max_acceleration_excess = 0.0;
     response->max_jerk_excess = 0.0;
     response->violations.clear();
+    {
+      std::string scene_code;
+      std::string scene_message;
+      if (!checkSceneConsistency(
+              scene_code, scene_message, request->revision, request->epoch))
+      {
+        response->success = false;
+        response->code = scene_code;
+        response->message = scene_message;
+        return;
+      }
+    }
     if (!group_)
     {
       response->code = "INVALID_GROUP";
@@ -1065,6 +1222,8 @@ private:
       response->message = error_message;
       return;
     }
+    response->revision = request->revision;
+    response->epoch = request->epoch;
     if (collision)
     {
       response->code = "COLLISION_AFTER_RETIME";
@@ -1172,6 +1331,17 @@ private:
     response->code = "PILZ_SEQUENCE_FAILED";
     response->message = "Планирование последовательности Pilz не выполнено";
     response->error_code = moveit_msgs::msg::MoveItErrorCodes::FAILURE;
+    {
+      std::string scene_code;
+      std::string scene_message;
+      if (!checkSceneConsistency(scene_code, scene_message))
+      {
+        response->success = false;
+        response->code = scene_code;
+        response->message = scene_message;
+        return;
+      }
+    }
     if (!group_)
     {
       response->code = "INVALID_GROUP";
@@ -1191,16 +1361,13 @@ private:
       return;
     }
     auto scene = std::make_shared<planning_scene::PlanningScene>(robot_model_);
-    if (!request->planning_scene.robot_model_name.empty())
     {
-      try
+      std::string scene_error_code;
+      std::string scene_error_message;
+      if (!applySceneSnapshot(*scene, request->planning_scene, scene_error_code, scene_error_message))
       {
-        scene->setPlanningSceneMsg(request->planning_scene);
-      }
-      catch (const std::exception& exception)
-      {
-        response->code = "INVALID_SCENE";
-        response->message = std::string("Не удалось применить снимок Planning Scene: ") + exception.what();
+        response->code = scene_error_code;
+        response->message = scene_error_message;
         return;
       }
     }
@@ -1576,6 +1743,15 @@ private:
   rclcpp::Service<iiwa_msgs::srv::PlanSequence>::SharedPtr sequence_service_;
   rclcpp::Service<iiwa_msgs::srv::PlanBraking>::SharedPtr braking_service_;
   iiwa_msgs::msg::PlannerRegistry registry_;
+  rclcpp::Subscription<iiwa_msgs::msg::SceneSnapshot>::SharedPtr scene_snapshot_subscription_;
+  std::mutex scene_mutex_;
+  bool scene_snapshot_received_{ false };
+  bool scene_consistent_{ false };
+  bool scene_stale_{ true };
+  uint64_t scene_epoch_{ 0 };
+  uint32_t scene_revision_{ 0 };
+  std::string scene_state_code_;
+  std::string scene_state_message_;
 };
 
 int main(int argc, char** argv)

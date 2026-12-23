@@ -10,14 +10,13 @@ import copy
 import math
 import os
 from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 
 from .camera_profile import CameraProfileError, load_camera_profile
-
-T = TypeVar("T")
+from . import scene_geometry
 
 
 class SettingsErrorCode:
@@ -38,6 +37,8 @@ class SettingsErrorCode:
     INVALID_MODE = "SETTINGS_INVALID_MODE"
     INVALID_PORT = "SETTINGS_INVALID_PORT"
     INVALID_INTERVAL = "SETTINGS_INVALID_INTERVAL"
+    INVALID_SCENE_OBJECT = "SETTINGS_INVALID_SCENE_OBJECT"
+    DUPLICATE_SCENE_ID = "SETTINGS_DUPLICATE_SCENE_ID"
 
 
 class SettingsError(RuntimeError):
@@ -191,6 +192,39 @@ class FoxgloveCfg:
 
 
 @dataclass(frozen=True)
+class ScenePoseCfg:
+    """Поза объекта сцены в метрах и углах KUKA ABC (ZYX) в радианах."""
+
+    x: float
+    y: float
+    z: float
+    a: float = 0.0
+    b: float = 0.0
+    c: float = 0.0
+
+
+@dataclass(frozen=True)
+class SceneObjectCfg:
+    """Описание начального объекта сцены из настроек."""
+
+    id: str
+    shape: str
+    dimensions: Tuple[float, float, float]
+    pose: ScenePoseCfg
+    frame_id: str = "base_link"
+    stamp: Tuple[int, int] = (0, 0)
+    is_static: bool = True
+    collision_enabled: bool = True
+
+
+@dataclass(frozen=True)
+class SceneCfg:
+    """Начальные объекты сцены, загружаемые до готовности планирования."""
+
+    objects: Tuple[SceneObjectCfg, ...] = ()
+
+
+@dataclass(frozen=True)
 class Settings:
     """Корневые настройки запуска робота."""
 
@@ -202,6 +236,7 @@ class Settings:
     tool: ToolCfg
     web: WebCfg
     foxglove: FoxgloveCfg
+    scene: SceneCfg = field(default_factory=SceneCfg)
 
     def to_dict(self) -> Dict[str, Any]:
         """Преобразует настройки во вложенный словарь."""
@@ -219,28 +254,6 @@ class Settings:
     def to_yaml(self) -> str:
         """Сериализует настройки в YAML с сохранением кириллицы."""
         return yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True)
-
-    def save_yaml(self, path: str) -> None:
-        """Записывает настройки в YAML-файл по указанному пути."""
-        path = os.path.abspath(path)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(self.to_yaml())
-
-    @classmethod
-    def from_yaml(
-        cls: Type[T],
-        settings_path: str,
-        check_files: bool = True,
-        overrides: Optional[Dict[str, Any]] = None,
-    ) -> T:
-        """Загружает настройки из YAML-файла."""
-        return build_settings(
-            settings_path=settings_path,
-            check_files=check_files,
-            overrides=overrides,
-        )
-
 
 class _DuplicateKeyError(Exception):
     """Внутренняя ошибка поиска повторяющегося ключа YAML."""
@@ -934,6 +947,164 @@ def _parse_foxglove(raw: Optional[Dict[str, Any]], settings_dir: str) -> Foxglov
     )
 
 
+def _parse_scene(raw: Optional[Dict[str, Any]]) -> SceneCfg:
+    """Разбирает необязательную секцию scene.objects и проверяет геометрию объектов."""
+    if raw is None:
+        return SceneCfg()
+    section = _as_mapping(raw, "scene")
+    if "objects" not in section or section.get("objects") is None:
+        return SceneCfg()
+    values = _as_list(section.get("objects"), "scene.objects")
+    objects: List[SceneObjectCfg] = []
+    seen: set[str] = set()
+    for index, item in enumerate(values):
+        key = f"scene.objects[{index}]"
+        if not isinstance(item, dict):
+            raise SettingsError(
+                SettingsErrorCode.INVALID_SCENE_OBJECT,
+                f"Объект сцены в настройке '{key}' должен быть словарём",
+            )
+        object_id = _as_str(item.get("id", ""), f"{key}.id").strip()
+        if not object_id:
+            raise SettingsError(
+                SettingsErrorCode.INVALID_SCENE_OBJECT,
+                f"Идентификатор объекта сцены в настройке '{key}.id' не может быть пустым",
+            )
+        if object_id in seen:
+            raise SettingsError(
+                SettingsErrorCode.DUPLICATE_SCENE_ID,
+                f"Повторяющийся идентификатор объекта сцены '{object_id}' в настройке '{key}'",
+            )
+        seen.add(object_id)
+        allowed_keys = {
+            "id", "shape", "dimensions", "pose", "frame_id", "stamp",
+            "is_static", "collision_enabled",
+        }
+        unknown = sorted(set(item.keys()) - allowed_keys)
+        if unknown:
+            raise SettingsError(
+                SettingsErrorCode.INVALID_SCENE_OBJECT,
+                f"Неизвестные поля объекта сцены '{object_id}' в настройке '{key}': {', '.join(unknown)}",
+            )
+        shape = _as_str(item.get("shape", ""), f"{key}.shape").strip().lower()
+        if "dimensions" not in item:
+            raise SettingsError(
+                SettingsErrorCode.MISSING_KEY,
+                f"В настройках отсутствует обязательный ключ '{key}.dimensions' для объекта '{object_id}'",
+            )
+        dims_value = item.get("dimensions")
+        if isinstance(dims_value, dict):
+            dims_raw = _as_mapping(dims_value, f"{key}.dimensions")
+            if not {"x", "y", "z"} <= set(dims_raw.keys()):
+                raise SettingsError(
+                    SettingsErrorCode.MISSING_KEY,
+                    f"Для объекта сцены '{object_id}' в '{key}.dimensions' требуются поля x, y, z",
+                )
+            dims_values = [
+                _as_float(dims_raw.get("x"), f"{key}.dimensions.x"),
+                _as_float(dims_raw.get("y"), f"{key}.dimensions.y"),
+                _as_float(dims_raw.get("z"), f"{key}.dimensions.z"),
+            ]
+        elif isinstance(dims_value, (list, tuple)) and len(dims_value) == 3:
+            # Эффективные настройки cobot run сохраняют кортеж размеров списком.
+            dims_values = [
+                _as_float(dims_value[0], f"{key}.dimensions[0]"),
+                _as_float(dims_value[1], f"{key}.dimensions[1]"),
+                _as_float(dims_value[2], f"{key}.dimensions[2]"),
+            ]
+        else:
+            raise SettingsError(
+                SettingsErrorCode.INVALID_VALUE,
+                f"Настройка '{key}.dimensions' должна быть словарём с полями x, y, z "
+                f"или списком из трёх чисел: {dims_value!r}",
+            )
+        try:
+            dimensions = scene_geometry.normalize_dimensions(shape, dims_values)
+        except ValueError as exc:
+            raise SettingsError(
+                SettingsErrorCode.INVALID_SCENE_OBJECT,
+                f"Некорректная геометрия объекта сцены '{object_id}' в настройке '{key}': {exc}",
+            ) from exc
+        if "pose" not in item:
+            raise SettingsError(
+                SettingsErrorCode.MISSING_KEY,
+                f"В настройках отсутствует обязательный ключ '{key}.pose' для объекта '{object_id}'",
+            )
+        pose_raw = _as_mapping(item.get("pose"), f"{key}.pose")
+        if not {"x", "y", "z"} <= set(pose_raw.keys()):
+            raise SettingsError(
+                SettingsErrorCode.MISSING_KEY,
+                f"Для объекта сцены '{object_id}' в '{key}.pose' требуются поля x, y, z",
+            )
+        allowed_pose = {"x", "y", "z", "a", "b", "c"}
+        unknown_pose = sorted(set(pose_raw.keys()) - allowed_pose)
+        if unknown_pose:
+            raise SettingsError(
+                SettingsErrorCode.INVALID_SCENE_OBJECT,
+                f"Неизвестные поля позы объекта '{object_id}' в '{key}.pose': {', '.join(unknown_pose)}",
+            )
+        pose = ScenePoseCfg(
+            x=_as_float(pose_raw.get("x"), f"{key}.pose.x"),
+            y=_as_float(pose_raw.get("y"), f"{key}.pose.y"),
+            z=_as_float(pose_raw.get("z"), f"{key}.pose.z"),
+            a=_as_float(pose_raw.get("a", 0.0), f"{key}.pose.a"),
+            b=_as_float(pose_raw.get("b", 0.0), f"{key}.pose.b"),
+            c=_as_float(pose_raw.get("c", 0.0), f"{key}.pose.c"),
+        )
+        for pose_value, pose_name in (
+            (pose.x, "x"), (pose.y, "y"), (pose.z, "z"),
+            (pose.a, "a"), (pose.b, "b"), (pose.c, "c"),
+        ):
+            if not math.isfinite(pose_value):
+                raise SettingsError(
+                    SettingsErrorCode.INVALID_SCENE_OBJECT,
+                    f"Некорректная поза объекта сцены '{object_id}' в настройке '{key}.pose.{pose_name}'",
+                )
+        frame_id = _as_str(item.get("frame_id", "base_link"), f"{key}.frame_id").strip() or "base_link"
+        stamp = (0, 0)
+        if "stamp" in item and item.get("stamp") is not None:
+            stamp_raw = item.get("stamp")
+            if isinstance(stamp_raw, dict):
+                sec = _as_int(stamp_raw.get("sec", 0), f"{key}.stamp.sec")
+                nanosec = _as_int(stamp_raw.get("nanosec", 0), f"{key}.stamp.nanosec")
+            elif isinstance(stamp_raw, (list, tuple)) and len(stamp_raw) == 2:
+                # Эффективные настройки сохраняют stamp как [sec, nanosec].
+                sec = _as_int(stamp_raw[0], f"{key}.stamp[0]")
+                nanosec = _as_int(stamp_raw[1], f"{key}.stamp[1]")
+            else:
+                seconds = _as_float(stamp_raw, f"{key}.stamp")
+                if not math.isfinite(seconds) or seconds < 0.0:
+                    raise SettingsError(
+                        SettingsErrorCode.INVALID_SCENE_OBJECT,
+                        f"Некорректная метка времени stamp объекта '{object_id}' в '{key}'",
+                    )
+                sec = int(math.floor(seconds))
+                nanosec = int(round((seconds - sec) * 1e9))
+            if sec < 0 or nanosec < 0 or nanosec >= 1_000_000_000:
+                raise SettingsError(
+                    SettingsErrorCode.INVALID_SCENE_OBJECT,
+                    f"Некорректная метка времени stamp объекта '{object_id}' в '{key}'",
+                )
+            stamp = (sec, nanosec)
+        is_static = _as_bool(item.get("is_static", True), f"{key}.is_static")
+        collision_enabled = _as_bool(
+            item.get("collision_enabled", True), f"{key}.collision_enabled"
+        )
+        objects.append(
+            SceneObjectCfg(
+                id=object_id,
+                shape=shape,
+                dimensions=(dimensions[0], dimensions[1], dimensions[2]),
+                pose=pose,
+                frame_id=frame_id,
+                stamp=stamp,
+                is_static=is_static,
+                collision_enabled=collision_enabled,
+            )
+        )
+    return SceneCfg(objects=tuple(objects))
+
+
 def build_settings(
     settings_path: str,
     check_files: bool = True,
@@ -1177,6 +1348,7 @@ def build_settings(
     # Секции foxglove и web
     foxglove = _parse_foxglove(raw.get("foxglove"), settings_dir)
     web = _parse_web(raw.get("web"), settings_dir)
+    scene = _parse_scene(raw.get("scene"))
 
     settings = Settings(
         robot=robot,
@@ -1187,6 +1359,7 @@ def build_settings(
         tool=tool,
         web=web,
         foxglove=foxglove,
+        scene=scene,
     )
 
     if check_files:

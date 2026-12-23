@@ -354,11 +354,6 @@ def build_sensor_element(profile: CameraProfile, sensor_name: str) -> ET.Element
     return sensor
 
 
-def sensor_xml(profile: CameraProfile, sensor_name: str) -> str:
-    """Возвращает XML-строку сенсора rgbd_camera без внешнего тега robot."""
-    return ET.tostring(build_sensor_element(profile, sensor_name), encoding="unicode")
-
-
 def inject_link_cameras_into_urdf(
     urdf_xml: str,
     cameras: Sequence[ResolvedCamera],

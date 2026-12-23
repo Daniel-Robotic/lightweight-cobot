@@ -116,22 +116,3 @@ def resolve_settings(
         overrides=combined,
     )
 
-
-def resolve_runtime_settings(
-    settings_path: str | Path,
-    *,
-    mode: Optional[str] = None,
-    backend: Optional[str] = None,
-    viewer: Optional[str] = None,
-    overrides: Optional[Mapping[str, Any]] = None,
-    check_files: bool = True,
-) -> Settings:
-    """Псевдоним resolve_settings для явного вызова из команд CLI."""
-    return resolve_settings(
-        settings_path,
-        mode=mode,
-        backend=backend,
-        viewer=viewer,
-        overrides=overrides,
-        check_files=check_files,
-    )

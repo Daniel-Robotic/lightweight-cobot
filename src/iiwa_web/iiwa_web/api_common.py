@@ -20,7 +20,6 @@ from iiwa_msgs.msg import (
     MotionGoal,
     MotionRequest,
     PilzSegment,
-    PlanningGoal,
 )
 from iiwa_msgs.srv import (
     ComputeFK,
@@ -74,7 +73,17 @@ _CONFLICT_CODES = {
     "STALE_SCENE_REVISION",
     "STALE_SCENE_EPOCH",
     "SCENE_STALE",
+    "RESET_MOTION_ACTIVE",
+    "RESET_NOT_READY",
+    "RESET_IN_PROGRESS",
+    "INVALID_SCENE_VERSION",
+    "SCENE_SYNCING",
     "SCENE_INCONSISTENT",
+    "TF_UNAVAILABLE",
+    "OBJECT_OBSERVATION_STALE",
+    "CONTROLLER_UNAVAILABLE",
+    "FEEDBACK_STALE",
+    "OBJECT_COLLISION_DISABLED",
     "TRAJECTORY_NOT_AUTHORIZED",
 }
 _INVALID_CODES = {
@@ -151,6 +160,7 @@ def status_for_ros_code(code: str, default: int = 409) -> int:
         "CONTROLLER_UNAVAILABLE",
         "ROBOT_STATE_UNAVAILABLE",
         "SCENE_STATE_UNAVAILABLE",
+        "PLANNING_SCENE_UNAVAILABLE",
         "FEEDBACK_STALE",
         "VALIDATION_UNAVAILABLE",
         "REGISTRY_UNAVAILABLE",
@@ -432,19 +442,24 @@ def simulation_status_dict(status) -> dict[str, Any]:
 
 
 def scene_object_dict(obj) -> dict[str, Any]:
-    """SceneObject → JSON-словарь с позой и размерами SI."""
+    """SceneObject → JSON-словарь с позой, фреймом, временем и признаком коллизий."""
+    frame_id = str(getattr(obj, "frame_id", "") or "world")
+    stamp = getattr(obj, "stamp", None)
     return {
         "id": str(obj.id),
         "gazebo_name": str(obj.gazebo_name),
         "gazebo_entity_id": int(obj.gazebo_entity_id),
         "shape": str(obj.shape),
-        "pose": pose_fields(obj.pose, "world"),
+        "frame_id": frame_id,
+        "stamp": time_to_dict(stamp),
+        "pose": pose_fields(obj.pose, frame_id, stamp),
         "dimensions": {
             "x": float(obj.dimensions.x),
             "y": float(obj.dimensions.y),
             "z": float(obj.dimensions.z),
         },
         "is_static": bool(obj.is_static),
+        "collision_enabled": bool(getattr(obj, "collision_enabled", True)),
         "attached": bool(obj.attached),
         "link_name": str(obj.link_name),
         "relative_pose": pose_fields(obj.relative_pose, str(obj.link_name or "world")),
@@ -800,42 +815,3 @@ def build_motion_request(
     request.timeout = max(float(model.planning_time or 0.0), 15.0)
     request.smooth_ruckig = False
     return request
-
-
-def planning_goal_from_joints(joints: list[float], *_, frame_id: str = "") -> PlanningGoal:
-    """PlanningGoal типа joints."""
-    goal = PlanningGoal()
-    goal.type = "joints"
-    goal.joints = [float(v) for v in joints]
-    return goal
-
-
-def planning_goal_from_pose(pose_input, frame_id: str, goal_type: str = "pose") -> PlanningGoal:
-    """PlanningGoal типа pose или named."""
-    goal = PlanningGoal()
-    goal.type = "pose"
-    goal.pose = pose_stamped_from_input(pose_input, frame_id)
-    return goal
-
-
-def planning_goal_from_request(model) -> PlanningGoal:
-    """Строит PlanningGoal для параллельного планирования или бенчмарка."""
-    goal = PlanningGoal()
-    if model.goal_type == "joints":
-        goal.type = "joints"
-        goal.joints = [float(v) for v in (model.joints or [])]
-    elif model.goal_type == "pose":
-        goal.type = "pose"
-        goal.pose = pose_stamped_from_input(model.target, model.frame_id or "base_link")
-    else:
-        goal.type = "named"
-        goal.named_target = str(model.name or "")
-    goal.velocity_scaling = float(model.velocity_scale)
-    goal.acceleration_scaling = float(model.acceleration_scale)
-    goal.avoid_collisions = True
-    return goal
-
-
-def read_float_list(values) -> list[float]:
-    """Преобразует ROS-массив чисел в список float."""
-    return [float(value) for value in values]

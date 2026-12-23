@@ -857,15 +857,158 @@ class TrajectoryExecuteRequest(ApiModel):
     source: str = Field("web:trajectory", description="Источник запроса для журнала")
 
 
-class SceneObjectRequest(ApiModel):
-    """Описание объекта сцены: форма, размеры и поза в SI."""
+class SceneStampInput(ApiModel):
+    """Метка времени измерения позы в часах ROS (sec и nanosec)."""
 
-    id: str = Field("", description="Стабильный идентификатор объекта (пусто для PUT — из пути)")
-    shape: Literal["box", "cylinder", "sphere"] = Field(..., description="Форма объекта")
-    dimensions: DimensionsInput = Field(..., description="Размеры объекта в метрах")
-    pose: PoseInput = Field(..., description="Поза объекта в кадре планирования")
-    is_static: bool = Field(True, description="Признак статического объекта")
-    replace: bool = Field(False, description="Заменить существующий объект с тем же id")
+    sec: int = Field(
+        0,
+        ge=0,
+        description="Секунды времени измерения позы; ноль — последнее доступное преобразование",
+    )
+    nanosec: int = Field(
+        0,
+        ge=0,
+        le=999_999_999,
+        description="Наносекунды времени измерения позы в диапазоне 0…999999999",
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"example": {"sec": 0, "nanosec": 0}},
+    )
+
+
+class SceneObjectRequest(ApiModel):
+    """Полное описание объекта сцены: форма, размеры, поза и учёт в коллизиях."""
+
+    id: str = Field(
+        "",
+        description=(
+            "Стабильный непустой идентификатор объекта; пусто для PUT — "
+            "идентификатор берётся из пути запроса"
+        ),
+    )
+    shape: Literal["box", "cylinder", "sphere"] = Field(
+        ..., description="Форма объекта: box, cylinder или sphere"
+    )
+    dimensions: DimensionsInput = Field(
+        ...,
+        description=(
+            "Размеры объекта в метрах: box (x, y, z), cylinder (диаметр X, диаметр Y, высота Z), "
+            "sphere (равные диаметры X, Y, Z)"
+        ),
+    )
+    pose: PoseInput = Field(
+        ..., description="Поза центра объекта: метры и углы KUKA ABC (ZYX) в радианах"
+    )
+    frame_id: str = Field(
+        "world",
+        min_length=1,
+        description=(
+            "Система координат позы: world или кадр робота (например base_link); "
+            "пустое значение не допускается, старые запросы без поля означают world"
+        ),
+    )
+    stamp: SceneStampInput = Field(
+        default_factory=SceneStampInput,
+        description=(
+            "Время измерения позы в часах ROS; нулевое время означает "
+            "последнее доступное преобразование TF"
+        ),
+    )
+    is_static: bool = Field(
+        True,
+        description="Признак статического объекта: True — неподвижен, False — подвержен физике",
+    )
+    collision_enabled: bool = Field(
+        True,
+        description=(
+            "Учитывать объект в коллизиях MoveIt и физических контактах Gazebo; "
+            "False сохраняет видимость объекта"
+        ),
+    )
+    replace: bool = Field(
+        False, description="Заменить существующий объект с тем же id при создании"
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "id": "barrier_1",
+                "shape": "box",
+                "dimensions": {"x": 0.30, "y": 0.08, "z": 0.40},
+                "pose": {
+                    "x": 0.55,
+                    "y": 0.12,
+                    "z": 0.20,
+                    "a": 0.0,
+                    "b": 0.0,
+                    "c": 0.0,
+                },
+                "frame_id": "base_link",
+                "stamp": {"sec": 0, "nanosec": 0},
+                "is_static": True,
+                "collision_enabled": True,
+                "replace": False,
+            }
+        },
+    )
+
+
+class SceneObjectPatchRequest(ApiModel):
+    """Частичное изменение объекта сцены: задаются только изменяемые поля."""
+
+    id: Optional[str] = Field(
+        None,
+        description=(
+            "Идентификатор объекта для проверки; менять id запрещено — "
+            "значение должно совпадать с идентификатором в пути"
+        ),
+    )
+    shape: Optional[Literal["box", "cylinder", "sphere"]] = Field(
+        None, description="Новая форма объекта: box, cylinder или sphere"
+    )
+    dimensions: Optional[DimensionsInput] = Field(
+        None, description="Новые размеры объекта в метрах по локальным осям"
+    )
+    pose: Optional[PoseInput] = Field(
+        None,
+        description=(
+            "Новая поза центра объекта: метры и углы KUKA ABC (ZYX) в радианах; "
+            "применяется в кадре frame_id или world, если кадр не указан"
+        ),
+    )
+    frame_id: Optional[str] = Field(
+        None,
+        min_length=1,
+        description=(
+            "Новая система координат позы: world или кадр робота (например base_link); "
+            "пустое значение не допускается, изменяется только вместе с pose"
+        ),
+    )
+    stamp: Optional[SceneStampInput] = Field(
+        None,
+        description=(
+            "Время измерения позы в часах ROS; нулевое время означает "
+            "последнее доступное преобразование TF; изменяется только вместе с pose"
+        ),
+    )
+    is_static: Optional[bool] = Field(
+        None, description="Новый признак статического объекта"
+    )
+    collision_enabled: Optional[bool] = Field(
+        None,
+        description=(
+            "Новый признак учёта объекта в коллизиях MoveIt и контактах Gazebo; "
+            "False сохраняет видимость объекта"
+        ),
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"example": {"collision_enabled": False}},
+    )
 
 
 class AttachRequest(ApiModel):

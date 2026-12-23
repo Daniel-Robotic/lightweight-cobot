@@ -72,6 +72,8 @@ def _series_dict(series) -> dict:
             "timeout_s": float(item.timeout_s),
             "has_trajectory": bool(item.has_trajectory),
             "metrics": _metrics_dict(item.metrics),
+            "revision": int(item.revision),
+            "epoch": int(item.epoch),
         })
     return {
         "series_id": str(series.series_id),

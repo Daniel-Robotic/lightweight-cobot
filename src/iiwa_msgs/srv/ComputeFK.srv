@@ -16,4 +16,4 @@ float64 min_singular_value
 float64 condition_number
 bool singular
 uint32 revision
-uint32 epoch
+uint64 epoch

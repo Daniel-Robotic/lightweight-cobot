@@ -3,18 +3,18 @@
 <package format="3">
   <name>iiwa_simulation</name>
   <version>2026.5.31</version>
-  <description>Управление симуляцией Gazebo Harmonic и сценой MoveIt: время, препятствия, захват и согласованность</description>
+  <description>Управление симуляцией Gazebo Harmonic и внутренний адаптер мира для узла сцены: время, сущности, подтверждение операций и состояние моста</description>
   <maintainer email="grabardm@ml-dev.ru">daniel</maintainer>
   <license>Apache-2.0</license>
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>iiwa_msgs</exec_depend>
+  <exec_depend>iiwa_utils</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
+  <exec_depend>builtin_interfaces</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
-  <exec_depend>shape_msgs</exec_depend>
-  <exec_depend>moveit_msgs</exec_depend>
   <exec_depend>ros_gz_interfaces</exec_depend>
   <exec_depend>rosgraph_msgs</exec_depend>
   <exec_depend>tf2_msgs</exec_depend>

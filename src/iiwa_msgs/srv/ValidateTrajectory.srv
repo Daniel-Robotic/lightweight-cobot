@@ -3,6 +3,10 @@
 moveit_msgs/RobotTrajectory trajectory
 # Снимок планирующей сцены для проверки коллизий
 moveit_msgs/PlanningScene planning_scene
+# Ревизия сцены, из которой взят снимок Planning Scene
+uint32 revision
+# Эпоха мира, из которой взят снимок Planning Scene
+uint64 epoch
 # Группа планирования
 string group_name
 ---
@@ -24,4 +28,4 @@ uint32 waypoint_count
 # Ревизия сцены из снимка
 uint32 revision
 # Эпоха мира из снимка
-uint32 epoch
+uint64 epoch

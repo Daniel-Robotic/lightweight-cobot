@@ -3,7 +3,7 @@
 <package format="3">
   <name>iiwa_bringup</name>
   <version>2026.5.31</version>
-  <description>Launch files for cobot: Gazebo Harmonic simulation, real robot via FRI, MoveIt motion planning and RViz visualization</description>
+  <description>Launch files for cobot: Gazebo Harmonic simulation, real robot via FRI, MoveIt motion planning, scene objects and RViz visualization</description>
   <maintainer email="grabardm@ml-dev.ru">daniel</maintainer>
   <license>Apache-2.0</license>
 
@@ -16,6 +16,7 @@
   <exec_depend>iiwa_msgs</exec_depend>
   <exec_depend>iiwa_planning</exec_depend>
   <exec_depend>iiwa_web</exec_depend>
+  <exec_depend>iiwa_scene</exec_depend>
   <exec_depend>foxglove_bridge</exec_depend>
 
   <!-- ROS 2 infrastructure -->
@@ -31,6 +32,7 @@
 
   <!-- ros2_control -->
   <exec_depend>controller_manager</exec_depend>
+  <exec_depend>controller_manager_msgs</exec_depend>
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>joint_trajectory_controller</exec_depend>
   <exec_depend>forward_command_controller</exec_depend>

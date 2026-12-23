@@ -14,7 +14,7 @@ setup(
     zip_safe=True,
     maintainer="daniel",
     maintainer_email="grabardm@ml-dev.ru",
-    description="Управление миром Gazebo и согласование препятствий с MoveIt Planning Scene",
+    description="Управление симуляцией Gazebo и внутренний адаптер мира для узла сцены",
     license="Apache-2.0",
     entry_points={
         "console_scripts": [

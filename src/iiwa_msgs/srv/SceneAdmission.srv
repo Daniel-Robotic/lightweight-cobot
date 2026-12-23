@@ -1,0 +1,36 @@
+# Внутренний шлюз согласованности сцены: сброс мира и допуск движения
+# Операция: reset_begin | reset_abort | reset_unknown | motion_admit | motion_release | controllers_ready | status
+string operation
+# Идентификатор операции для взаимного исключения и идемпотентности
+string request_id
+# Ожидаемая ревизия сцены (0 — не проверять)
+uint32 expected_revision
+# Ожидаемая эпоха мира (0 — не проверять)
+uint64 expected_epoch
+# Русское описание/причина
+string message
+# Для controllers_ready: контроллеры активны и готовы
+bool controllers_ready
+# Для motion_admit: ограничение времени краткого допуска [с]
+float64 lease_timeout
+---
+# Операция допущена
+bool success
+# Стабильный машинный код
+string code
+# Русская причина
+string message
+# Текущая/зарезервированная эпоха мира
+uint64 epoch
+# Текущая ревизия сцены
+uint32 revision
+# Сцена согласована
+bool consistent
+# Сцена устарела
+bool stale
+# Машинный код состояния сцены
+string state_code
+# Русское описание состояния сцены
+string state_message
+# Токен краткого допуска
+string token

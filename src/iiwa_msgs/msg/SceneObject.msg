@@ -6,7 +6,7 @@ string gazebo_name
 uint64 gazebo_entity_id
 # Форма: box | cylinder | sphere
 string shape
-# Поза в кадре планирования
+# Поза в кадре frame_id (в снимке — в кадре world)
 geometry_msgs/Pose pose
 # Размеры: box (x,y,z), cylinder (диаметр, диаметр, высота), sphere (диаметр)
 geometry_msgs/Vector3 dimensions
@@ -18,3 +18,9 @@ bool attached
 string link_name
 # Поза относительно ссылки захвата
 geometry_msgs/Pose relative_pose
+# Система координат позы; в снимке всегда world
+string frame_id world
+# Время измерения позы; ноль — последнее доступное преобразование
+builtin_interfaces/Time stamp
+# Учёт объекта в коллизиях MoveIt и контактах Gazebo
+bool collision_enabled true

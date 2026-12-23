@@ -100,6 +100,7 @@ PACKAGES = [
     "iiwa_planning",
     "iiwa_web",
     "iiwa_simulation",
+    "iiwa_scene",
     "iiwa_bringup",
 ]
 

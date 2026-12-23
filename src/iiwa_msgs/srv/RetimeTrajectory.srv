@@ -5,6 +5,10 @@ moveit_msgs/RobotTrajectory trajectory
 moveit_msgs/PlanningScene planning_scene
 # Группа планирования
 string group_name
+# Ревизия сцены, из которой взят снимок Planning Scene
+uint32 revision
+# Эпоха мира, из которой взят снимок Planning Scene
+uint64 epoch
 # Масштаб скорости в диапазоне (0, 1]
 float64 velocity_scaling_factor
 # Масштаб ускорения в диапазоне (0, 1]
@@ -34,4 +38,4 @@ string[] violations
 # Ревизия сцены из снимка
 uint32 revision
 # Эпоха мира из снимка
-uint32 epoch
+uint64 epoch

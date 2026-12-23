@@ -184,6 +184,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
             "iiwa_planning",
             "iiwa_web",
             "iiwa_simulation",
+            "iiwa_scene",
             "iiwa_bringup",
         ],
     )
@@ -2094,6 +2095,347 @@ def test_consistency_bridge_loss_and_world_reset(
     assert len(reset["gazebo_table_after_reset"]) == 1, reset["gazebo_table_after_reset"]
 
 
+TRIPLE_RESET_PROBE = PROBE_PRELUDE + r"""
+try:
+    from iiwa_msgs.srv import ControlSimulation, GetSimulationStatus, GetScene, ValidatePlan, CreateSceneObject
+    from controller_manager_msgs.srv import ListControllers
+    from geometry_msgs.msg import Pose, Point, Quaternion, Vector3
+    from moveit_msgs.srv import GetPlanningScene
+except Exception as exc:
+    print(json.dumps({"error": f"Отсутствует контрактный тип: {exc}"}, ensure_ascii=False))
+    raise SystemExit(0)
+
+rclpy.init()
+node = Node("stage05_triple_reset")
+data = {"error": None, "iterations": []}
+try:
+    status_client = node.create_client(GetSimulationStatus, "/simulation/status")
+    control_client = node.create_client(ControlSimulation, "/simulation/control")
+    scene_client = node.create_client(GetScene, "/scene/get_scene")
+    validate_client = node.create_client(ValidatePlan, "/scene/validate_plan")
+    create_client = node.create_client(CreateSceneObject, "/scene/create_object")
+    controllers_client = node.create_client(ListControllers, "/controller_manager/list_controllers")
+    planning_client = node.create_client(GetPlanningScene, "/get_planning_scene")
+    if not all(wait_service(node, c, 10.0) for c in (
+        status_client, control_client, scene_client, validate_client, create_client,
+        controllers_client, planning_client,
+    )):
+        data["error"] = "Сервисы сцены/контроллеров/планирования недоступны"
+        print(json.dumps(data, ensure_ascii=False))
+        raise SystemExit(0)
+
+    initial, initial_last = wait_status(
+        node, status_client,
+        lambda resp: resp.success and resp.status.consistent and not resp.status.stale,
+        timeout=25.0,
+    )
+    if initial is None:
+        data["error"] = f"Сцена не согласована до первого сброса: {initial_last}"
+        print(json.dumps(data, ensure_ascii=False))
+        raise SystemExit(0)
+
+    old_box = "triple_reset_old_box"
+    create_req = CreateSceneObject.Request()
+    create_req.object.id = old_box
+    create_req.object.shape = "box"
+    create_req.object.dimensions = Vector3(x=0.06, y=0.06, z=0.06)
+    create_req.object.pose.position = Point(x=1.1, y=1.1, z=1.0)
+    create_req.object.pose.orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
+    create_req.object.is_static = True
+    create_resp, err = call_service(node, create_client, create_req, timeout=45.0)
+    if err or not create_resp.success:
+        data["error"] = f"Не удалось создать объект перед сбросами: {err or create_resp.message}"
+        print(json.dumps(data, ensure_ascii=False))
+        raise SystemExit(0)
+
+    for iteration in range(1, 4):
+        before, last = wait_status(
+            node, status_client,
+            lambda resp: resp.success and resp.status.consistent and not resp.status.stale,
+            timeout=25.0,
+        )
+        if before is None:
+            data["error"] = f"Сцена не согласована до сброса {iteration}: {last}"
+            break
+        old_epoch = int(before.status.epoch)
+        old_rev = int(before.status.revision)
+        req = ControlSimulation.Request()
+        req.operation = "reset"
+        resp, err = call_service(node, control_client, req, timeout=20.0)
+        if err or not resp.success:
+            data["error"] = f"Сброс {iteration} отклонён: {err or resp.code + ': ' + resp.message}"
+            break
+        reset_info = {
+            "iteration": iteration,
+            "epoch": int(resp.status.epoch),
+            "code": str(resp.code),
+            "status_code": str(resp.status.code),
+            "status_consistent": bool(resp.status.consistent),
+            "status_stale": bool(resp.status.stale),
+            "status_message": str(resp.status.message),
+        }
+        if int(resp.status.epoch) != old_epoch + 1:
+            data["error"] = f"Сброс {iteration} вернул неверную эпоху: {old_epoch} -> {resp.status.epoch}"
+            break
+        after, last = wait_status(
+            node, status_client,
+            lambda r: (
+                r.success
+                and r.status.consistent
+                and not r.status.stale
+                and int(r.status.epoch) == old_epoch + 1
+            ),
+            timeout=30.0,
+        )
+        if after is None:
+            data["error"] = f"Восстановление после сброса {iteration} не подтверждено: {last}"
+            break
+        reset_info["revision"] = int(after.status.revision)
+        reset_info["revision_grew"] = int(after.status.revision) > old_rev
+        scene_resp, err = call_service(node, scene_client, GetScene.Request(), timeout=10.0)
+        if err or not scene_resp.success:
+            data["error"] = f"GetScene после сброса {iteration}: {err or scene_resp.message}"
+            break
+        ids = [str(obj.id) for obj in scene_resp.snapshot.objects]
+        reset_info["object_ids"] = ids
+        reset_info["barrier_count"] = ids.count("barrier_1")
+        reset_info["column_count"] = ids.count("column_1")
+        reset_info["old_box_count"] = ids.count(old_box)
+        current = ValidatePlan.Request()
+        current.revision = int(after.status.revision)
+        current.epoch = int(after.status.epoch)
+        current_resp, err = call_service(node, validate_client, current, timeout=10.0)
+        old_req = ValidatePlan.Request()
+        old_req.revision = old_rev
+        old_req.epoch = old_epoch
+        old_resp, err2 = call_service(node, validate_client, old_req, timeout=10.0)
+        reset_info["current_valid"] = bool(current_resp and current_resp.valid)
+        reset_info["current_code"] = str(current_resp.code) if current_resp else err
+        reset_info["old_valid"] = bool(old_resp and old_resp.valid)
+        reset_info["old_code"] = str(old_resp.code) if old_resp else err2
+        ctrl_resp, err3 = call_service(node, controllers_client, ListControllers.Request(), timeout=10.0)
+        states = {
+            str(item.name): str(item.state)
+            for item in (ctrl_resp.controller if ctrl_resp else [])
+        }
+        reset_info["controllers"] = states
+        planning = get_planning_scene(node, planning_client)
+        scene_msg, plan_err = planning if isinstance(planning, tuple) else (planning, None)
+        if scene_msg is not None:
+            plan_ids = collision_object_ids(scene_msg)
+            reset_info["plan_barrier_count"] = plan_ids.count("barrier_1")
+            reset_info["plan_column_count"] = plan_ids.count("column_1")
+            reset_info["plan_table_count"] = plan_ids.count("collaborative_robot_table")
+            reset_info["plan_old_box_count"] = plan_ids.count(old_box)
+        data["iterations"].append(reset_info)
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+print(json.dumps(data, ensure_ascii=False))
+"""
+
+
+def test_repeated_world_reset_restores_controllers_and_scene(
+    installed_workspace: InstalledWorkspace,
+    simulation_session: LaunchSession,
+) -> None:
+    """Три сброса мира подряд восстанавливают контроллеры, сцену и профиль без дублей."""
+    data = _run_ros_python(
+        installed_workspace, simulation_session.env, TRIPLE_RESET_PROBE, timeout=180
+    )
+    assert data.get("error") is None, data.get("error")
+    assert len(data["iterations"]) == 3, data
+    for item in data["iterations"]:
+        assert item["code"] == "WORLD_RESET", item
+        assert item["status_code"] == "WORLD_RESET", item
+        assert item["status_consistent"] is False and item["status_stale"] is True, item
+        assert CYRILLIC.search(item["status_message"]), item
+        assert item["revision_grew"] is True, item
+        assert item["barrier_count"] == 1 and item["column_count"] == 1, item
+        assert item["old_box_count"] == 0, item
+        assert item["current_valid"] is True and item["current_code"] == "OK", item
+        assert item["old_valid"] is False and item["old_code"] == "STALE_SCENE_EPOCH", item
+        assert item["controllers"].get("joint_state_broadcaster") == "active", item
+        assert item["controllers"].get("iiwa_arm_controller") == "active", item
+        assert item.get("plan_barrier_count") == 1, item
+        assert item.get("plan_column_count") == 1, item
+        assert item.get("plan_table_count") == 1, item
+        assert item.get("plan_old_box_count") == 0, item
+
+
+DYNAMIC_FREE_PROBE = PROBE_PRELUDE + r"""
+try:
+    from iiwa_msgs.srv import (
+        CreateSceneObject, DeleteSceneObject, GetScene, GetSimulationStatus,
+        ValidatePlan, ControlSimulation,
+    )
+    from geometry_msgs.msg import Pose, Point, Quaternion, Vector3
+    from moveit_msgs.srv import GetPlanningScene
+except Exception as exc:
+    print(json.dumps({"error": f"Отсутствует контрактный тип: {exc}"}, ensure_ascii=False))
+    raise SystemExit(0)
+
+rclpy.init()
+node = Node("stage05_dynamic_free")
+data = {"error": None}
+try:
+    status_client = node.create_client(GetSimulationStatus, "/simulation/status")
+    scene_client = node.create_client(GetScene, "/scene/get_scene")
+    create_client = node.create_client(CreateSceneObject, "/scene/create_object")
+    delete_client = node.create_client(DeleteSceneObject, "/scene/delete_object")
+    planning_client = node.create_client(GetPlanningScene, "/get_planning_scene")
+    validate_client = node.create_client(ValidatePlan, "/scene/validate_plan")
+    if not all(wait_service(node, c, 10.0) for c in (
+        status_client, scene_client, create_client, delete_client,
+        planning_client, validate_client,
+    )):
+        data["error"] = "Сервисы сцены недоступны"
+        print(json.dumps(data, ensure_ascii=False))
+        raise SystemExit(0)
+    assert wait_status(
+        node, status_client,
+        lambda r: r.success and r.status.consistent and not r.status.stale,
+        timeout=25.0,
+    )[0] is not None
+
+    object_id = "stage05_free_sphere"
+    create_req = CreateSceneObject.Request()
+    create_req.object.id = object_id
+    create_req.object.shape = "sphere"
+    create_req.object.dimensions = Vector3(x=0.06, y=0.06, z=0.06)
+    create_req.object.pose.position = Point(x=1.05, y=0.0, z=-0.25)
+    create_req.object.pose.orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
+    create_req.object.frame_id = "world"
+    create_req.object.is_static = False
+    create_req.object.collision_enabled = True
+    created, err = call_service(node, create_client, create_req, timeout=45.0)
+    if err or not created.success:
+        data["error"] = f"Создание свободной сферы отклонено: {err or created.code + ': ' + created.message}"
+        print(json.dumps(data, ensure_ascii=False))
+        raise SystemExit(0)
+    data["gazebo_name"] = str(created.object.gazebo_name)
+    data["create_revision"] = int(created.revision)
+
+    def snapshot_pose():
+        scene, s_err = call_service(node, scene_client, GetScene.Request(), timeout=10.0)
+        if s_err or scene is None or not scene.success:
+            return None, None, None
+        for obj in scene.snapshot.objects:
+            if str(obj.id) == object_id:
+                return scene, [float(v) for v in (
+                    obj.pose.position.x, obj.pose.position.y, obj.pose.position.z,
+                    obj.pose.orientation.x, obj.pose.orientation.y,
+                    obj.pose.orientation.z, obj.pose.orientation.w,
+                )], obj
+        return scene, None, None
+
+    # Ждём остановки сферы после падения на опору.
+    stable = None
+    previous = None
+    deadline = time.monotonic() + 12.0
+    settled = 0
+    while time.monotonic() < deadline:
+        spin_for(node, 0.25)
+        scene, pose, obj = snapshot_pose()
+        if pose is None:
+            previous = None
+            settled = 0
+            continue
+        if previous is not None:
+            dpos = math.sqrt(sum((pose[i] - previous[i]) ** 2 for i in range(3)))
+            if dpos < 2e-4:
+                settled += 1
+            else:
+                settled = 0
+        previous = pose
+        if settled >= 4:
+            stable = (scene, pose, obj)
+            break
+    if stable is None:
+        data["error"] = "Свободная сфера не подтвердила остановку в пределах ожидания"
+        print(json.dumps(data, ensure_ascii=False))
+        raise SystemExit(0)
+    scene_stable, stable_pose, stable_obj = stable
+    data["stable_pose"] = stable_pose
+    data["stable_stamp"] = [int(stable_obj.stamp.sec), int(stable_obj.stamp.nanosec)]
+    data["stable_revision"] = int(scene_stable.snapshot.revision)
+    data["stable_consistent"] = bool(scene_stable.snapshot.consistent)
+    data["stable_entity_id"] = int(stable_obj.gazebo_entity_id)
+    data["gazebo_pose"] = read_gazebo_pose("workspace", data["gazebo_name"])
+    data["gazebo_pose"] = data["gazebo_pose"][0] if data["gazebo_pose"] else None
+
+    # В покое ревизия не должна расти без значимого смещения.
+    spin_for(node, 1.0)
+    scene_after, pose_after, _obj_after = snapshot_pose()
+    data["after_rest_revision"] = int(scene_after.snapshot.revision) if scene_after else None
+    data["after_rest_pose_delta"] = (
+        math.sqrt(sum((pose_after[i] - stable_pose[i]) ** 2 for i in range(3)))
+        if pose_after is not None else None
+    )
+
+    planning_scene, plan_err = get_planning_scene(node, planning_client)
+    plan_match = None
+    if planning_scene is not None:
+        for item in planning_scene.world.collision_objects:
+            if str(item.id) == object_id:
+                plan_match = [float(v) for v in (
+                    item.pose.position.x, item.pose.position.y, item.pose.position.z,
+                    item.pose.orientation.x, item.pose.orientation.y,
+                    item.pose.orientation.z, item.pose.orientation.w,
+                )]
+                break
+    data["planning_pose"] = plan_match
+    data["planning_count"] = (
+        len([item for item in planning_scene.world.collision_objects if str(item.id) == object_id])
+        if planning_scene is not None else 0
+    )
+    status_resp, _serr = call_service(node, status_client, GetSimulationStatus.Request(), timeout=8.0)
+    if status_resp is not None:
+        data["status_code"] = str(status_resp.status.code)
+        data["status_message"] = str(status_resp.status.message)
+        data["status_consistent"] = bool(status_resp.status.consistent)
+        data["status_stale"] = bool(status_resp.status.stale)
+    data["scene_code"] = str(scene_after.snapshot.code) if scene_after else None
+    data["scene_message"] = str(scene_after.snapshot.message) if scene_after else None
+
+    delete_req = DeleteSceneObject.Request()
+    delete_req.id = object_id
+    deleted, del_err = call_service(node, delete_client, delete_req, timeout=45.0)
+    data["delete_success"] = bool(deleted and deleted.success)
+    data["delete_code"] = str(deleted.code) if deleted else del_err
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+print(json.dumps(data, ensure_ascii=False))
+"""
+
+
+def test_dynamic_free_body_tracks_gazebo_and_keeps_revision_in_rest(
+    installed_workspace: InstalledWorkspace,
+    simulation_session: LaunchSession,
+) -> None:
+    """Свободная сфера падает на опору, синхронизируется с MoveIt и не меняет ревизию в покое."""
+    data = _run_ros_python(
+        installed_workspace, simulation_session.env, DYNAMIC_FREE_PROBE, timeout=120
+    )
+    assert data.get("error") is None, data.get("error")
+    assert data["stable_consistent"] is True, data
+    assert data["stable_revision"] > data["create_revision"], data
+    assert data["stable_entity_id"] > 0, data
+    assert data["gazebo_pose"] is not None, data
+    expected_gz = planning_to_gazebo_from_list(data["stable_pose"])
+    gz_pose = data["gazebo_pose"]["pose"]
+    assert pose_close(expected_gz, gz_pose, 1e-3, 1e-2), (
+        f"Поза сферы в реестре не совпадает с Gazebo: {expected_gz} vs {gz_pose}"
+    )
+    assert data["planning_count"] == 1, data
+    assert data["planning_pose"] is not None, data
+    assert pose_close(data["planning_pose"], data["stable_pose"], 1e-3, 1e-2), data
+    assert data["after_rest_revision"] == data["stable_revision"], data
+    assert data["after_rest_pose_delta"] is not None and data["after_rest_pose_delta"] <= 1e-3, data
+    assert data["delete_success"] is True, data
+
+
 def planning_to_gazebo_from_list(pose: list[float]) -> list[float]:
     """Переводит позу планирования в кадр Gazebo (база: +0.25, yaw π)."""
     x, y, z, qx, qy, qz, qw = (float(v) for v in pose)
@@ -2171,22 +2513,9 @@ try:
     else:
         operations["pause"] = {"error": "SERVICE_UNAVAILABLE"}
     data["operations"] = operations
-    if wait_service(node, create_client, 3.0):
-        request = CreateSceneObject.Request()
-        request.object.id = "real_box"
-        request.object.shape = "box"
-        request.object.dimensions = Vector3(x=0.1, y=0.1, z=0.1)
-        pose = Pose()
-        pose.position = Point(x=0.0, y=0.0, z=0.5)
-        pose.orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
-        request.object.pose = pose
-        response, err = call_service(node, create_client, request, timeout=5.0)
-        data["create"] = {
-            "error": err,
-            "success": bool(response.success) if response else False,
-            "code": response.code if response else "",
-            "message": response.message if response else "",
-        }
+    # Операции объектов сцены в режиме real принадлежат узлу iiwa_scene;
+    # здесь проверяется только отказ управления симулятором у iiwa_simulation.
+    data["scene_create_service_ready"] = bool(wait_service(node, create_client, 1.0))
 finally:
     node.destroy_node()
     rclpy.shutdown()
@@ -2269,9 +2598,9 @@ def test_physical_mode_rejects_simulation_operations_with_russian_reason(
         assert item["code"] == "SIMULATION_DISABLED", (op, item)
         assert CYRILLIC.search(item["message"]), (op, item)
         assert "симуляц" in item["message"].lower(), (op, item)
-    create = data["create"]
-    assert create["success"] is False and create["code"] == "SIMULATION_DISABLED", create
-    assert CYRILLIC.search(create["message"]), create
+    assert data.get("scene_create_service_ready") is False, (
+        "Узел iiwa_simulation больше не владеет сервисами /scene/*"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2331,7 +2660,7 @@ print(json.dumps({
 def test_clean_install_prefix_contains_simulation_package(tmp_path_factory: pytest.TempPathFactory) -> None:
     """Пакет iiwa_simulation и типы iiwa_msgs устанавливаются в чистый префикс."""
     root = tmp_path_factory.mktemp("simulation_clean_install")
-    ws = _colcon_build(root, ["iiwa_msgs", "iiwa_simulation"], timeout=300)
+    ws = _colcon_build(root, ["iiwa_msgs", "iiwa_utils", "iiwa_simulation"], timeout=300)
     outputs = _belated_run_installed_python(ws, CLEAN_PREFIX_PROBE, timeout=60)
     data = json.loads(outputs.strip().splitlines()[-1])
     prefix = Path(data["prefix"]).resolve()

@@ -21,18 +21,6 @@ find_package(pilz_industrial_motion_planner REQUIRED)
 find_package(iiwa_msgs REQUIRED)
 find_package(ruckig REQUIRED)
 
-add_executable(motion_planning_cpp src/motion_planning_cpp.cpp)
-target_include_directories(motion_planning_cpp PUBLIC include)
-
-ament_target_dependencies(motion_planning_cpp
-  rclcpp
-  moveit_ros_planning_interface
-  moveit_core
-  moveit_ros_planning
-  moveit_msgs
-  geometry_msgs
-)
-
 add_executable(planning_native src/planning_native.cpp)
 target_include_directories(planning_native PUBLIC include)
 ament_target_dependencies(planning_native
@@ -55,7 +43,6 @@ target_link_libraries(planning_native
 ament_python_install_package(${PROJECT_NAME})
 
 install(TARGETS
-  motion_planning_cpp
   planning_native
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -64,12 +51,6 @@ install(PROGRAMS
   scripts/move_to_pose_server.py
   DESTINATION lib/${PROJECT_NAME}
   RENAME move_to_pose_server
-)
-
-install(PROGRAMS
-  scripts/motion_sequence_runner.py
-  DESTINATION lib/${PROJECT_NAME}
-  RENAME motion_sequence_runner
 )
 
 install(PROGRAMS
@@ -88,11 +69,6 @@ install(PROGRAMS
   scripts/motion_safety_supervisor.py
   DESTINATION lib/${PROJECT_NAME}
   RENAME motion_safety_supervisor
-)
-
-install(FILES
-  scripts/motion_sequence_config.json
-  DESTINATION share/${PROJECT_NAME}
 )
 
 

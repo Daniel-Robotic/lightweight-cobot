@@ -332,6 +332,31 @@ def make_simulation_nodes(
         parameters=[{"use_sim_time": False}],
     )
 
+    supervisor_args = []
+    if watchdog_controller_domain:
+        supervisor_args = ["--controller-domain", str(watchdog_controller_domain)]
+    supervisor_node = Node(
+        package="iiwa_bringup",
+        executable="controller_supervisor",
+        name="simulation_controller_supervisor",
+        output="screen",
+        arguments=supervisor_args,
+        parameters=[{
+            "world_sdf_file": runtime_world_path,
+            "server_domain": str((server_env or {}).get("ROS_DOMAIN_ID", "") or ""),
+            "spawn_name": str(settings.robot.name),
+            "spawn_topic": "/robot_description",
+            "spawn_x": float(x),
+            "spawn_y": float(y),
+            "spawn_z": float(z),
+            "spawn_R": float(roll),
+            "spawn_P": float(pitch),
+            "spawn_Y": float(yaw),
+            "spawn_use_sim_time": True,
+        }],
+    )
+    ready_actions.append(supervisor_node)
+
     def _read_reason(default: str) -> str:
         path = Path(reason_file)
         try:

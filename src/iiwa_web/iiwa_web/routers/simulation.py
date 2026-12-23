@@ -5,13 +5,12 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter
-from iiwa_msgs.srv import ControlSimulation, GetScene, GetSimulationStatus
+from iiwa_msgs.srv import ControlSimulation, GetSimulationStatus
 
 from ..api_common import (
     call_ros,
     cyrillic_message,
     ensure_response,
-    scene_snapshot_dict,
     simulation_status_dict,
     status_for_ros_code,
 )
@@ -25,6 +24,7 @@ from ..models import (
 from ..scene_ops import (
     create_scene_object,
     delete_scene_object,
+    list_scene_objects,
     update_scene_object,
 )
 
@@ -33,6 +33,27 @@ router = APIRouter(
     tags=["simulation"],
     responses=ERROR_RESPONSES,
 )
+
+
+def _require_simulation_mode() -> None:
+    """Проверяет симуляционный режим через /simulation/status для операций мира."""
+    response = call_ros(
+        GetSimulationStatus,
+        "/simulation/status",
+        GetSimulationStatus.Request(),
+        timeout=8.0,
+    )
+    if response is None:
+        raise ApiError(503, "ROS_UNAVAILABLE", "ROS-узел симуляции не вернул ответ")
+    if not bool(getattr(response, "success", False)):
+        ensure_response(response, stage="проверки режима симуляции")
+    status = getattr(response, "status", None)
+    if status is None or not bool(getattr(status, "in_simulation", False)):
+        raise ApiError(
+            409,
+            "SIMULATION_DISABLED",
+            "Управление объектами симуляции доступно только в режиме simulation.",
+        )
 
 
 @router.get(
@@ -63,17 +84,19 @@ def simulation_status():
     "/objects",
     response_model=OkResponse,
     summary="Объекты симуляции",
-    description="Возвращает управляемые объекты Gazebo и Planning Scene с ревизией и эпохой мира.",
+    description=(
+        "Возвращает управляемые объекты Gazebo и Planning Scene с ревизией и эпохой мира. "
+        "Доступно только в режиме simulation; в режиме real возвращает 409 SIMULATION_DISABLED."
+    ),
 )
 def simulation_objects():
     """Объекты симуляции."""
-    response = call_ros(GetScene, "/scene/get_scene", GetScene.Request(), timeout=10.0)
-    ensure_response(response, stage="чтения объектов симуляции")
-    data = scene_snapshot_dict(response.snapshot)
+    _require_simulation_mode()
+    data = list_scene_objects()
     return {
         "success": True,
-        "message": str(response.message),
-        "snapshot": data,
+        "message": data["message"],
+        "snapshot": data["snapshot"],
         "objects": data["objects"],
         "revision": data["revision"],
         "epoch": data["epoch"],
@@ -102,7 +125,7 @@ def _simulation_control(operation: str, *, speed_factor: float = 0.0, steps: int
             status = 503
         elif code.startswith("INVALID_") or code == "NOT_PAUSED":
             status = 422
-        elif code.startswith("STALE_") or code in ("SCENE_INCONSISTENT",):
+        elif code.startswith("STALE_") or code in ("SCENE_INCONSISTENT", "RESET_MOTION_ACTIVE", "RESET_NOT_READY", "RESET_IN_PROGRESS"):
             status = 409
         else:
             status = status_for_ros_code(code, default=409)
@@ -177,10 +200,14 @@ def simulation_speed(model: SimulationSpeedRequest):
     "/objects",
     response_model=OkResponse,
     summary="Создать объект симуляции",
-    description="Создаёт объект в Gazebo и Planning Scene (в режиме real — 409 SIMULATION_DISABLED).",
+    description=(
+        "Создаёт объект в Gazebo и Planning Scene только в режиме simulation; "
+        "в режиме real возвращает 409 SIMULATION_DISABLED."
+    ),
 )
 def simulation_objects_create(model: SceneObjectRequest):
     """Создать объект симуляции."""
+    _require_simulation_mode()
     return create_scene_object(model)
 
 
@@ -188,10 +215,14 @@ def simulation_objects_create(model: SceneObjectRequest):
     "/objects/{object_id}",
     response_model=OkResponse,
     summary="Обновить объект симуляции",
-    description="Обновляет позу или геометрию объекта с подтверждением Gazebo и Planning Scene.",
+    description=(
+        "Полностью обновляет объект в Gazebo и Planning Scene только в режиме simulation; "
+        "в режиме real возвращает 409 SIMULATION_DISABLED."
+    ),
 )
 def simulation_objects_update(object_id: str, model: SceneObjectRequest):
     """Обновить объект симуляции."""
+    _require_simulation_mode()
     return update_scene_object(object_id, model)
 
 
@@ -199,8 +230,12 @@ def simulation_objects_update(object_id: str, model: SceneObjectRequest):
     "/objects/{object_id}",
     response_model=OkResponse,
     summary="Удалить объект симуляции",
-    description="Удаляет объект из Gazebo и Planning Scene с подтверждением.",
+    description=(
+        "Удаляет объект из Gazebo и Planning Scene только в режиме simulation; "
+        "в режиме real возвращает 409 SIMULATION_DISABLED."
+    ),
 )
 def simulation_objects_delete(object_id: str):
     """Удалить объект симуляции."""
+    _require_simulation_mode()
     return delete_scene_object(object_id)

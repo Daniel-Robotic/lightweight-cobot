@@ -141,6 +141,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
             "iiwa_planning",
             "iiwa_web",
             "iiwa_simulation",
+            "iiwa_scene",
             "iiwa_bringup",
         ],
     )
@@ -1007,6 +1008,51 @@ print(json.dumps({
     )
     assert data["modes"] == "ok"
     assert data["authorized_counter_grew"]
+
+
+def test_scene_objects_stay_visible_in_moveit_with_motion_manager(
+    motion_session: MotionSession,
+) -> None:
+    """Объекты сцены и стол согласованы с MoveIt при включённом Motion Manager."""
+    data = _run_probe(
+        motion_session,
+        r"""
+from iiwa_msgs.srv import GetScene
+from moveit_msgs.msg import PlanningSceneComponents
+from moveit_msgs.srv import GetPlanningScene
+
+assert wait_scene_consistent(20.0), "Сцена не согласована"
+scene_resp = call_service(GetScene, "/scene/get_scene", GetScene.Request())
+scene_ids = [str(item.id) for item in scene_resp.snapshot.objects]
+expected = {"barrier_1", "column_1", "collaborative_robot_table", "d455_top"}
+assert {"barrier_1", "column_1"} <= set(scene_ids), scene_ids
+
+planning_ids = []
+for _ in range(5):
+    request = GetPlanningScene.Request()
+    request.components = PlanningSceneComponents(components=0xffffffff)
+    response = call_service(GetPlanningScene, "/get_planning_scene", request)
+    ids = [str(item.id) for item in response.scene.world.collision_objects]
+    planning_ids.append(ids)
+    assert expected <= set(ids), ids
+
+snapshot_resp = call_service(
+    GetSceneSnapshot, "/planning/scene_snapshot", GetSceneSnapshot.Request()
+)
+assert snapshot_resp.success, (snapshot_resp.code, snapshot_resp.message)
+snapshot_ids = [str(item.id) for item in snapshot_resp.scene.world.collision_objects]
+assert expected <= set(snapshot_ids), snapshot_ids
+print(json.dumps({
+    "scene_ids": scene_ids,
+    "planning_ids": planning_ids,
+    "snapshot_ids": snapshot_ids,
+}, ensure_ascii=False))
+""",
+        timeout=90,
+    )
+    assert "barrier_1" in data["scene_ids"] and "column_1" in data["scene_ids"]
+    assert all("collaborative_robot_table" in ids for ids in data["planning_ids"])
+    assert "barrier_1" in data["snapshot_ids"]
 
 
 def test_unified_goal_types_relative_pose_named(motion_session: MotionSession) -> None:
@@ -1953,3 +1999,166 @@ def test_web_trajectory_adapter_has_no_direct_controller_publish() -> None:
     assert "/motion/submit" in text, "Веб-адаптер не передаёт траекторию в Motion Manager"
     assert "/motion/control" in text, "Веб-останов не проходит через Motion Manager"
     assert ".publish(" not in text, "Веб-адаптер не должен публиковать напрямую в ROS-топики"
+
+
+def test_attached_object_follows_tool_without_revision_change_and_detaches(
+    motion_session: MotionSession,
+) -> None:
+    """Захваченная деталь следует за инструментом без роста ревизии и освобождается с ростом ревизии."""
+    data = _run_probe(
+        motion_session,
+        r"""
+from iiwa_msgs.srv import AttachObject, DetachObject, GetScene
+from geometry_msgs.msg import Pose, Point, Quaternion, Vector3
+from moveit_msgs.srv import GetPlanningScene
+
+reset_idle_unlocked()
+assert wait_scene_consistent(20.0), "Сцена не согласована"
+object_id = "stage08_held_box"
+delete_req = DeleteSceneObject.Request(); delete_req.id = object_id
+try:
+    call_service(DeleteSceneObject, "/scene/delete_object", delete_req, timeout=20.0)
+except Exception:
+    pass
+
+create_req = CreateSceneObject.Request()
+create_req.object.id = object_id
+create_req.object.shape = "box"
+create_req.object.dimensions = Vector3(x=0.06, y=0.05, z=0.04)
+create_req.object.pose.position = Point(x=0.8, y=0.0, z=0.2)
+create_req.object.pose.orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
+create_req.object.frame_id = "world"
+create_req.object.is_static = True
+create_req.object.collision_enabled = True
+created = call_service(CreateSceneObject, "/scene/create_object", create_req, timeout=45.0)
+assert created.success, (created.code, created.message)
+assert wait_scene_consistent(20.0)
+
+def quat_mul(a, b):
+    ax, ay, az, aw = a; bx, by, bz, bw = b
+    return [aw*bx+ax*bw+ay*bz-az*by, aw*by-ax*bz+ay*bw+az*bx,
+            aw*bz+ax*by-ay*bx+az*bw, aw*bw-ax*bx-ay*by-az*bz]
+
+def quat_rotate(q, v):
+    x, y, z, w = q; vx, vy, vz = v
+    tx = 2.0*(y*vz-z*vy); ty = 2.0*(z*vx-x*vz); tz = 2.0*(x*vy-y*vx)
+    return [vx+w*tx+(y*tz-z*ty), vy+w*ty+(z*tx-x*tz), vz+w*tz+(x*ty-y*tx)]
+
+def pose_compose(parent, child):
+    r = quat_rotate(parent[3:7], child[0:3])
+    q = quat_mul(parent[3:7], child[3:7])
+    return [parent[0]+r[0], parent[1]+r[1], parent[2]+r[2], *q]
+
+def pose_close(a, b, pos_tol=1e-3, ang_tol=1e-2):
+    dpos = math.sqrt(sum((a[i]-b[i])**2 for i in range(3)))
+    dot = abs(sum(a[3+i]*b[3+i] for i in range(4)))
+    dot = max(-1.0, min(1.0, dot))
+    return dpos <= pos_tol and 2.0*math.acos(dot) <= ang_tol
+
+def scene_object():
+    resp = call_service(GetScene, "/scene/get_scene", GetScene.Request(), timeout=10.0)
+    assert resp.success, resp.message
+    for obj in resp.snapshot.objects:
+        if str(obj.id) == object_id:
+            return resp.snapshot, obj
+    return resp.snapshot, None
+
+def fk_tcp(q):
+    req = ComputeFK.Request()
+    req.joint_positions = [float(v) for v in q]
+    req.link_name = "tcp"
+    req.frame_id = "world"
+    resp = call_service(ComputeFK, "/planning/forward_kinematics", req, timeout=10.0)
+    assert resp.success, (resp.code, resp.message)
+    p = resp.pose.pose
+    return [p.position.x, p.position.y, p.position.z,
+            p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w]
+
+def planning_counts():
+    req = GetPlanningScene.Request()
+    req.components.components = 0xffffffff
+    resp = call_service(GetPlanningScene, "/get_planning_scene", req, timeout=10.0)
+    world = [item for item in resp.scene.world.collision_objects if str(item.id) == object_id]
+    attached = [item for item in resp.scene.robot_state.attached_collision_objects
+                if str(item.object.id) == object_id]
+    return len(world), len(attached)
+
+relative = [0.03, -0.02, 0.12, 0.0, 0.0, 0.0, 1.0]
+attach_req = AttachObject.Request()
+attach_req.id = object_id
+attach_req.link_name = "tcp"
+attach_req.use_relative_pose = True
+attach_req.relative_pose = Pose(
+    position=Point(x=relative[0], y=relative[1], z=relative[2]),
+    orientation=Quaternion(x=0.0, y=0.0, z=0.0, w=1.0),
+)
+attached = call_service(AttachObject, "/scene/attach_object", attach_req, timeout=45.0)
+assert attached.success, (attached.code, attached.message)
+attach_revision = int(attached.revision)
+assert attached.object.attached is True
+_, attached_obj = scene_object()
+old_pose = [attached_obj.pose.position.x, attached_obj.pose.position.y, attached_obj.pose.position.z,
+            attached_obj.pose.orientation.x, attached_obj.pose.orientation.y,
+            attached_obj.pose.orientation.z, attached_obj.pose.orientation.w]
+old_stamp = [int(attached_obj.stamp.sec), int(attached_obj.stamp.nanosec)]
+assert planning_counts() == (0, 1), planning_counts()
+
+q0 = wait_joints()
+target = list(q0)
+target[1] = min(1.8, max(-1.8, q0[1] + 0.16))
+plan = plan_only_joints(target, speed=0.8)
+assert plan.success, (plan.code, plan.message)
+executed = execute_plan(plan.plan_id)
+assert executed.success, (executed.code, executed.message)
+wait_joints_stable()
+assert wait_scene_consistent(20.0)
+
+def moved_and_updated():
+    snap, obj = scene_object()
+    if obj is None:
+        return False
+    pose = [obj.pose.position.x, obj.pose.position.y, obj.pose.position.z,
+            obj.pose.orientation.x, obj.pose.orientation.y, obj.pose.orientation.z,
+            obj.pose.orientation.w]
+    dpos = math.sqrt(sum((pose[i]-old_pose[i])**2 for i in range(3)))
+    return dpos > 0.02
+assert wait_until(moved_and_updated, 15.0, message="движение прикреплённого объекта")
+snap, obj = scene_object()
+pose = [obj.pose.position.x, obj.pose.position.y, obj.pose.position.z,
+        obj.pose.orientation.x, obj.pose.orientation.y, obj.pose.orientation.z,
+        obj.pose.orientation.w]
+stamp = [int(obj.stamp.sec), int(obj.stamp.nanosec)]
+current_q = wait_joints()
+expected = pose_compose(fk_tcp(current_q), relative)
+assert pose_close(pose, expected), (pose, expected)
+assert int(snap.revision) == attach_revision, (snap.revision, attach_revision)
+assert stamp != old_stamp, (stamp, old_stamp)
+assert planning_counts() == (0, 1), planning_counts()
+
+detach_req = DetachObject.Request(); detach_req.id = object_id
+detached = call_service(DetachObject, "/scene/detach_object", detach_req, timeout=45.0)
+assert detached.success, (detached.code, detached.message)
+assert int(detached.revision) > attach_revision, (detached.revision, attach_revision)
+assert detached.object.attached is False
+assert wait_scene_consistent(20.0)
+assert planning_counts() == (1, 0), planning_counts()
+snap2, obj2 = scene_object()
+pose2 = [obj2.pose.position.x, obj2.pose.position.y, obj2.pose.position.z,
+         obj2.pose.orientation.x, obj2.pose.orientation.y, obj2.pose.orientation.z,
+         obj2.pose.orientation.w]
+assert pose_close(pose2, expected), (pose2, expected)
+delete_req2 = DeleteSceneObject.Request(); delete_req2.id = object_id
+deleted = call_service(DeleteSceneObject, "/scene/delete_object", delete_req2, timeout=45.0)
+assert deleted.success, (deleted.code, deleted.message)
+print(json.dumps({
+    "attach_revision": attach_revision,
+    "detach_revision": int(detached.revision),
+    "pose_delta": math.sqrt(sum((pose[i]-expected[i])**2 for i in range(3))),
+    "stamp_updated": stamp != old_stamp,
+}, ensure_ascii=False))
+""",
+        timeout=140,
+    )
+    assert data["detach_revision"] > data["attach_revision"]
+    assert data["pose_delta"] <= 1e-3
+    assert data["stamp_updated"] is True

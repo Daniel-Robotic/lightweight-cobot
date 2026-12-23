@@ -4,5 +4,5 @@ bool success
 string code
 string message
 uint32 revision
-uint32 epoch
+uint64 epoch
 moveit_msgs/PlanningScene scene

@@ -1,0 +1,20 @@
+# Команда внутреннего адаптера Gazebo
+# Операция: spawn | update | delete | set_pose | get_objects
+string operation
+# Объект в кадре планирования world с желаемыми свойствами
+iiwa_msgs/SceneObject object
+# Предыдущее состояние объекта для согласования и отката
+iiwa_msgs/SceneObject previous
+# Есть ли предыдущее состояние
+bool has_previous
+---
+# Успешность операции
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Подтверждённое состояние объекта
+iiwa_msgs/SceneObject object
+# Текущие подтверждённые объекты адаптера для операции get_objects
+iiwa_msgs/SceneObject[] objects

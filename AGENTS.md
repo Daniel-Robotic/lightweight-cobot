@@ -20,11 +20,11 @@
 
 ## Архитектура и границы
 - `iiwa_bringup` — единственный владелец всех `*.launch.py` (контракт `test_package_boundaries.py` запрещает launch в других пакетах). Узлы собираются модулями `launch/supported/{description,moveit_nodes,rviz_nodes,motion_nodes,simulation_nodes}.py`.
-- Назначение пакетов: `iiwa_config` — MoveIt, контроллеры, камеры, RViz, `tools.yaml`; `iiwa_description` — URDF и миры Gazebo; `iiwa_controller` — FRI и аппаратный интерфейс; `iiwa_planning` — Motion Manager и планирование (`planning_native`, `motion_planning_cpp` + Python); `iiwa_web` — FastAPI `/api/v1` на порту 8007 и MCP; `iiwa_msgs` — action/srv; `iiwa_utils` — чистая библиотека без импортов ROS-узлов и пакетов `iiwa_*` (проверяется контрактом).
+- Назначение пакетов: `iiwa_config` — MoveIt, контроллеры, камеры, RViz, `tools.yaml`; `iiwa_description` — URDF и миры Gazebo; `iiwa_controller` — FRI и аппаратный интерфейс; `iiwa_planning` — Motion Manager и планирование (`planning_native` + Python); `iiwa_web` — FastAPI `/api/v1` на порту 8007 и MCP; `iiwa_msgs` — action/srv; `iiwa_utils` — чистая библиотека без импортов ROS-узлов и пакетов `iiwa_*` (проверяется контрактом).
 - Единый резолвер настроек — `iiwa_utils.setting_loader.build_settings`: приоритет CLI > корневой YAML > вложенный профиль, результат не записывается в файл. Не дублируйте разбор YAML в launch/CLI.
 - В симуляции исполнение движения идёт только через Motion Manager: привод изолирован в отдельном `ROS_DOMAIN_ID`, `/move_action` и `/execute_trajectory` из RViz перенаправлены в него. Не добавляйте обходные публикации в контроллер — `test_motion_ownership.py` проверяет единого владельца и блокировку `LOCKED`.
 - В REST `/api/v1` каждый запрос движения требует явных `pipeline` и `planner` (автовыбор запрещён), пространственные цели — `frame_id`; долгие операции возвращают 202 и `task_id`.
-- Webots и старая браузерная сцена удалены. Контракты запрещают возвращать `iiwa_visualization`, Webots-модули (`camera_spawner.py` и др.) и маршруты без `/api/v1`.
+- Старая браузерная сцена и прежний симулятор удалены. Контракты запрещают возвращать `iiwa_visualization`, старые модули симуляции и маршруты без `/api/v1`.
 
 ## Тесты и проверки
 - Одиночный pytest после сборки и `source install/setup.bash`:

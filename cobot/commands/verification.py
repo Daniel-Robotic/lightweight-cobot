@@ -65,6 +65,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
             "tests/contracts/test_planning_benchmarks.py",
             "tests/contracts/test_robot_api.py",
             "tests/contracts/test_simulation_scene.py",
+            "tests/contracts/test_scene_objects.py",
         ],
         "strict": False,
     },
@@ -126,6 +127,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
             "tests/contracts/test_trajectory_store.py",
             "tests/contracts/test_planning_benchmarks.py",
             "tests/contracts/test_robot_api.py",
+            "tests/contracts/test_scene_objects.py",
             "tests/contracts/test_native_viewers.py",
             "tests/contracts/test_cobot_cli.py",
             "tests/contracts/test_container_runtime.py",
@@ -146,14 +148,6 @@ MANDATORY_STOP_SCENARIOS: Dict[str, str] = {
     "reset_after_lock": "reset снимает LOCKED после свежего покоя",
     "feedback_loss_fault": "потеря /joint_states во время останова даёт FAULT без новых целей",
 }
-
-
-class CompletenessError(RuntimeError):
-    """Ошибка неполноты отчёта автоматической проверки."""
-
-    def __init__(self, issues: List[str]) -> None:
-        self.issues = list(issues)
-        super().__init__("; ".join(self.issues))
 
 
 def algorithm_registry(project_dir: Path) -> List[str]:
@@ -516,26 +510,6 @@ def wait_marked_processes_absent(
             pass
     time.sleep(0.2)
     return find_marked_processes(marker, value)
-
-
-def copy_tree_files(source: Path, target: Path) -> List[str]:
-    """Копирует файлы дерева в целевой каталог и возвращает относительные пути."""
-    copied: List[str] = []
-    source = Path(source)
-    target = Path(target)
-    target.mkdir(parents=True, exist_ok=True)
-    if not source.is_dir():
-        return copied
-    for path in sorted(source.rglob("*")):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(source)
-        destination = target / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.resolve() != path.resolve():
-            destination.write_bytes(path.read_bytes())
-        copied.append(str(Path(target.name) / relative).replace(os.sep, "/"))
-    return copied
 
 
 def relative_files(root: Path) -> List[str]:

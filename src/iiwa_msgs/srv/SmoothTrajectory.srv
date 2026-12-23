@@ -2,6 +2,10 @@
 moveit_msgs/RobotTrajectory trajectory
 moveit_msgs/PlanningScene planning_scene
 string group_name
+# Ревизия сцены, из которой взят снимок Planning Scene
+uint32 revision
+# Эпоха мира, из которой взят снимок Planning Scene
+uint64 epoch
 float64 velocity_scaling_factor
 float64 acceleration_scaling_factor
 bool mitigate_overshoot
@@ -19,4 +23,4 @@ float64 max_acceleration_excess
 float64 max_jerk_excess
 string[] violations
 uint32 revision
-uint32 epoch
+uint64 epoch

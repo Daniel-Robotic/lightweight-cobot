@@ -80,11 +80,6 @@ def _load_base_settings(config_path: Path) -> Any:
         raise AssertionError("недостижимо")
 
 
-def _detect_gpu() -> str:
-    """Возвращает тип доступного GPU: nvidia, intel, amd или cpu."""
-    return str(runtime.detect_gpu_profile().get("kind", "cpu"))
-
-
 def _docker_images() -> set[str]:
     """Возвращает множество локальных Docker-образов вида repository:tag."""
     result = subprocess.run(
@@ -859,6 +854,8 @@ def run(args: argparse.Namespace) -> None:
         "partition": child_env["GZ_PARTITION"],
         "resources": resource_path,
         "world": windows.world_name(settings) if mode == "simulation" else None,
+        "robot_name": str(settings.robot.name),
+        "scene_object_count": len(settings.scene.objects) if mode == "simulation" else 0,
         "signals": ["SIGTERM", "SIGKILL"],
         "log_file": str(log_file),
         "request_file": str(request_path),

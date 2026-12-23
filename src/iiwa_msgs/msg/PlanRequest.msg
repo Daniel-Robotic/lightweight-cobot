@@ -12,7 +12,7 @@ moveit_msgs/RobotState start_state
 # Ожидаемая ревизия сцены; 0 — не проверять
 uint32 expected_revision
 # Ожидаемая эпоха мира; 0 — не проверять
-uint32 expected_epoch
+uint64 expected_epoch
 # Применить сглаживание Ruckig с повторной проверкой
 bool smooth_ruckig
 # Таймаут планирования [с]; 0 — значение профиля

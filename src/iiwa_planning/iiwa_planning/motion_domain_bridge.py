@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
+import time
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -212,17 +214,45 @@ def main() -> None:
         drive_executor = SingleThreadedExecutor(context=drive_ctx)
         drive_executor.add_node(drive_node)
         def _spin_drive() -> None:
-            """Крутит исполнитель домена привода до штатного завершения."""
-            try:
-                drive_executor.spin()
-            except Exception:
-                pass
+            """Крутит исполнитель домена привода до штатного завершения.
+
+            Транзиентная ошибка исполнителя при смене участника DDS (например,
+            после перезапуска gzserver) не должна навсегда останавливать
+            передачу /joint_states из домена привода в публичный граф.
+            """
+            while drive_ctx.ok():
+                try:
+                    drive_executor.spin_once(timeout_sec=0.1)
+                except KeyboardInterrupt:
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if drive_ctx.ok():
+                        print(
+                            "Ошибка исполнителя домена привода моста движения: "
+                            f"{exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        time.sleep(0.05)
 
         drive_thread = threading.Thread(
             target=_spin_drive, daemon=True, name="motion_bridge_drive"
         )
         drive_thread.start()
-        public_executor.spin()
+        while public_ctx.ok():
+            try:
+                public_executor.spin_once(timeout_sec=0.1)
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:  # noqa: BLE001
+                if public_ctx.ok():
+                    print(
+                        "Ошибка исполнителя публичного графа моста движения: "
+                        f"{exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(0.05)
     except KeyboardInterrupt:
         pass
     finally:

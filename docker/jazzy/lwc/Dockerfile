@@ -55,6 +55,7 @@ COPY src/iiwa_utils/package.xml /tmp/rosdep-src/iiwa_utils/package.xml
 COPY src/iiwa_controller/package.xml /tmp/rosdep-src/iiwa_controller/package.xml
 COPY src/iiwa_planning/package.xml /tmp/rosdep-src/iiwa_planning/package.xml
 COPY src/iiwa_web/package.xml /tmp/rosdep-src/iiwa_web/package.xml
+COPY src/iiwa_scene/package.xml /tmp/rosdep-src/iiwa_scene/package.xml
 COPY src/iiwa_bringup/package.xml /tmp/rosdep-src/iiwa_bringup/package.xml
 
 RUN echo "yaml file:///ros2_ws/rosdep.yaml" \
@@ -74,6 +75,7 @@ COPY src/iiwa_utils src/iiwa_utils
 COPY src/iiwa_controller src/iiwa_controller
 COPY src/iiwa_planning src/iiwa_planning
 COPY src/iiwa_web src/iiwa_web
+COPY src/iiwa_scene src/iiwa_scene
 COPY src/iiwa_bringup src/iiwa_bringup
 
 RUN . /opt/ros/${ROS_DISTRO}/setup.sh && \

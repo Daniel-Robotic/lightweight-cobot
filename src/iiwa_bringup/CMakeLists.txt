@@ -21,4 +21,10 @@ install(
   RENAME simulation_watchdog
 )
 
+install(
+  PROGRAMS scripts/controller_supervisor.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME controller_supervisor
+)
+
 ament_package()

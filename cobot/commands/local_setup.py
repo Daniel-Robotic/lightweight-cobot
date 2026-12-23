@@ -44,13 +44,6 @@ def _detect_ubuntu_2404() -> bool:
     return info.get("ID") == "ubuntu" and info.get("VERSION_ID") == "24.04"
 
 
-def _detect_ros2() -> bool:
-    """Return True if ROS2 Jazzy is already installed under /opt/ros/jazzy.
-    Возвращает True, если ROS2 Jazzy уже установлен в /opt/ros/jazzy.
-    """
-    return Path(f"/opt/ros/{_DISTRO}").is_dir()
-
-
 def gazebo_installed() -> bool:
     """Возвращает True, если доступен исполняемый файл Gazebo Harmonic (gz)."""
     if shutil.which("gz"):

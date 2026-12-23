@@ -12,7 +12,7 @@ string message
 # Номер ревизии после подтверждения
 uint32 revision
 # Номер эпохи мира
-uint32 epoch
+uint64 epoch
 # Полное состояние симуляции
 iiwa_msgs/SimulationStatus status
 # Подтверждённый объект сцены

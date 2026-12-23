@@ -68,6 +68,7 @@ PROJECT_PACKAGES = (
     "iiwa_planning",
     "iiwa_web",
     "iiwa_simulation",
+    "iiwa_scene",
     "iiwa_bringup",
 )
 REMOVED_LEGACY_PATHS = (
@@ -894,6 +895,7 @@ shares = {
         "iiwa_description",
         "iiwa_msgs",
         "iiwa_planning",
+        "iiwa_scene",
         "iiwa_simulation",
         "iiwa_utils",
         "iiwa_web",

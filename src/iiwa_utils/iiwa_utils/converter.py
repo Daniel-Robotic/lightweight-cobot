@@ -1,11 +1,9 @@
 """Преобразование описания робота и параметров YAML для ROS 2."""
 
-import tempfile
 from pathlib import Path
 from typing import Dict, Optional, Union
 
 import xacro
-import yaml
 
 
 def load_robot_description(
@@ -31,13 +29,3 @@ def load_robot_description(
         f"Поддерживаются только форматы .xacro/.urdf, получено: {model_path}"
     )
 
-
-def wrap_for_ros2_params(yaml_path: str, namespace: str) -> str:
-    """Оборачивает YAML-параметры в формат ros__parameters и возвращает путь к файлу."""
-    with open(yaml_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-    wrapped = {namespace: {"ros__parameters": data}}
-    tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False)
-    yaml.dump(wrapped, tmp, default_flow_style=False)
-    tmp.close()
-    return tmp.name

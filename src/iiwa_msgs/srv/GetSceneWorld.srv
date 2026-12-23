@@ -1,0 +1,24 @@
+# Запрос геометрии мира и готовности внутреннего адаптера Gazebo
+---
+# Успешность запроса
+bool success
+# Стабильный машинный код
+string code
+# Русская причина или сообщение
+string message
+# Адаптер мира готов к операциям
+bool available
+# Состояние моста Gazebo↔ROS
+string bridge_state
+# Имя мира Gazebo
+string world_name
+# Кадр планирования
+string planning_frame
+# Зарезервированные идентификаторы встроенной геометрии мира
+string[] reserved_ids
+# Встроенные статические примитивы мира; один id может повторяться по примитивам
+iiwa_msgs/SceneObject[] static_objects
+# Наблюдаемые адаптером управляемые объекты с фактическими позами и идентичностью тел
+iiwa_msgs/SceneObject[] observed_objects
+# Порядковый номер снимка поз Gazebo
+uint64 observation_seq

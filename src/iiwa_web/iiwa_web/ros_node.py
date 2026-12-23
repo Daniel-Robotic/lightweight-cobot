@@ -410,12 +410,6 @@ def _spin_executor(executor: MultiThreadedExecutor) -> None:
         pass
 
 
-def set_bridge(node: CobotWebNode) -> None:
-    """Устанавливает используемый маршрутизаторами экземпляр моста."""
-    global _bridge
-    _bridge = node
-
-
 def get_bridge() -> CobotWebNode:
     """Возвращает единственный ROS-мост или поднимает ошибку недоступности."""
     if _bridge is None:

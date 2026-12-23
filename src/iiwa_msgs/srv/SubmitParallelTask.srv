@@ -5,7 +5,7 @@ iiwa_msgs/PlanningGoal goal
 bool has_start_state
 moveit_msgs/RobotState start_state
 uint32 expected_revision
-uint32 expected_epoch
+uint64 expected_epoch
 bool smooth_ruckig
 float64 timeout
 ---

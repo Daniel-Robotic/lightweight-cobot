@@ -1,5 +1,7 @@
 # Описание обновляемого объекта; id обязателен
 iiwa_msgs/SceneObject object
+# Маска изменяемых полей; пустая — полная замена, непустая — частичное изменение
+string[] field_mask
 ---
 # Успешность операции
 bool success
@@ -10,7 +12,7 @@ string message
 # Номер ревизии после подтверждения
 uint32 revision
 # Номер эпохи мира
-uint32 epoch
+uint64 epoch
 # Полное состояние симуляции
 iiwa_msgs/SimulationStatus status
 # Подтверждённый объект сцены

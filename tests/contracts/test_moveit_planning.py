@@ -175,6 +175,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
             "iiwa_planning",
             "iiwa_web",
             "iiwa_simulation",
+            "iiwa_scene",
             "iiwa_bringup",
         ],
     )
@@ -619,7 +620,9 @@ def wait_scene_consistent(node, timeout=20.0):
         spin_for(node, 0.2)
     return False
 
-def create_scene_box(node, object_id, position, dimensions=(0.06, 0.06, 0.06)):
+def create_scene_box(node, object_id, position, dimensions=(0.06, 0.06, 0.06), is_static=True):
+    # Препятствие для проверок коллизий должно быть неподвижным: динамический
+    # объект синхронизируется с физикой Gazebo и падает, уходя с проверяемого пути.
     assert wait_scene_consistent(node, 20.0), "Сцена MoveIt не стала согласованной до создания объекта"
     from iiwa_msgs.srv import CreateSceneObject
     from iiwa_msgs.msg import SceneObject
@@ -631,7 +634,7 @@ def create_scene_box(node, object_id, position, dimensions=(0.06, 0.06, 0.06)):
     obj.dimensions.x = float(dimensions[0])
     obj.dimensions.y = float(dimensions[1])
     obj.dimensions.z = float(dimensions[2])
-    obj.is_static = False
+    obj.is_static = bool(is_static)
     request.object = obj
     response, err = call_service(node, CreateSceneObject, "/scene/create_object", request, timeout=15.0)
     if err:
@@ -1293,6 +1296,146 @@ print(json.dumps(data, ensure_ascii=False))
 
     assert data["controller_status_delta"] == 0, data["controller_check"]
     assert data["controller_check"]["joints_unchanged"], data["controller_check"]
+
+
+def test_native_trajectory_services_return_snapshot_versions(
+    planning_session: PlanningSession,
+) -> None:
+    """Три нативных сервиса возвращают пару снимка, отклоняют старую пару и пустую сцену."""
+    data = _run_probe(
+        planning_session,
+        r"""
+rclpy.init()
+node = Node("stage07_versions_probe")
+data = {}
+try:
+    assert wait_planning_ready(node, 45.0), "Сервисы планирования не готовы"
+    from iiwa_msgs.srv import (
+        SmoothTrajectory, ValidateTrajectory, RetimeTrajectory, GetSceneSnapshot,
+    )
+    from moveit_msgs.msg import PlanningScene, RobotTrajectory
+    from trajectory_msgs.msg import JointTrajectoryPoint
+    from moveit_msgs.srv import GetPlanningScene as GetPlanningSceneSrv
+
+    snapshot_req = GetSceneSnapshot.Request()
+    snapshot_resp, err = call_service(
+        node, GetSceneSnapshot, "/planning/scene_snapshot", snapshot_req, timeout=15.0
+    )
+    assert err is None and snapshot_resp.success, (err, snapshot_resp)
+    revision = int(snapshot_resp.revision)
+    epoch = int(snapshot_resp.epoch)
+    scene = snapshot_resp.scene
+
+    q0 = [0.4, -0.5, 0.8, -1.2, 0.6, 1.0, 0.3]
+    q1 = [0.42, -0.51, 0.81, -1.2, 0.61, 1.01, 0.31]
+    trajectory = RobotTrajectory()
+    trajectory.joint_trajectory.joint_names = [f"joint{i}" for i in range(1, 8)]
+    for index, q in enumerate((q0, q1)):
+        point = JointTrajectoryPoint()
+        point.positions = [float(v) for v in q]
+        point.velocities = [0.0] * 7
+        point.accelerations = [0.0] * 7
+        point.time_from_start.sec = 0 if index == 0 else 2
+        point.time_from_start.nanosec = 0
+        trajectory.joint_trajectory.points.append(point)
+
+    def smooth(req_revision, req_epoch, req_scene=None):
+        request = SmoothTrajectory.Request()
+        request.trajectory = trajectory
+        request.planning_scene = scene if req_scene is None else req_scene
+        request.group_name = "iiwa_arm"
+        request.velocity_scaling_factor = 0.3
+        request.acceleration_scaling_factor = 0.3
+        request.mitigate_overshoot = True
+        request.overshoot_threshold = 0.01
+        request.revision = int(req_revision)
+        request.epoch = int(req_epoch)
+        response, error = call_service(
+            node, SmoothTrajectory, "/planning/smooth_ruckig", request, timeout=20.0
+        )
+        return {
+            "error": error,
+            "success": bool(response.success) if response else False,
+            "code": response.code if response else "",
+            "message": response.message if response else "",
+            "revision": int(response.revision) if response else -1,
+            "epoch": int(response.epoch) if response else -1,
+        }
+
+    def validate(req_revision, req_epoch):
+        request = ValidateTrajectory.Request()
+        request.trajectory = trajectory
+        request.planning_scene = scene
+        request.group_name = "iiwa_arm"
+        request.revision = int(req_revision)
+        request.epoch = int(req_epoch)
+        response, error = call_service(
+            node, ValidateTrajectory, "/planning/trajectory_validate", request, timeout=20.0
+        )
+        return {
+            "error": error,
+            "success": bool(response.success) if response else False,
+            "code": response.code if response else "",
+            "revision": int(response.revision) if response else -1,
+            "epoch": int(response.epoch) if response else -1,
+        }
+
+    def retime(req_revision, req_epoch):
+        request = RetimeTrajectory.Request()
+        request.trajectory = trajectory
+        request.planning_scene = scene
+        request.group_name = "iiwa_arm"
+        request.velocity_scaling_factor = 0.3
+        request.acceleration_scaling_factor = 0.3
+        request.sample_period = 0.02
+        request.method = "time_optimal"
+        request.revision = int(req_revision)
+        request.epoch = int(req_epoch)
+        response, error = call_service(
+            node, RetimeTrajectory, "/planning/retime_ruckig", request, timeout=20.0
+        )
+        return {
+            "error": error,
+            "success": bool(response.success) if response else False,
+            "code": response.code if response else "",
+            "revision": int(response.revision) if response else -1,
+            "epoch": int(response.epoch) if response else -1,
+        }
+
+    data["current"] = {"revision": revision, "epoch": epoch}
+    data["smooth_ok"] = smooth(revision, epoch)
+    data["validate_ok"] = validate(revision, epoch)
+    data["retime_ok"] = retime(revision, epoch)
+    # Для исторического снимка сервис использует переданную версию, не
+    # подменяя её текущими счётчиками сцены.
+    historical_pair = (max(1, revision + 1), max(1, epoch + 1))
+    data["smooth_historical"] = smooth(*historical_pair)
+    data["validate_historical"] = validate(*historical_pair)
+    data["retime_historical"] = retime(*historical_pair)
+    data["smooth_empty_scene"] = smooth(revision, epoch, PlanningScene())
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+print(json.dumps(data, ensure_ascii=False))
+""",
+        timeout=120,
+    )
+    assert data.get("error") is None, data.get("error")
+    pair = (data["current"]["revision"], data["current"]["epoch"])
+    assert pair[0] > 0 and pair[1] >= 4294967296, pair
+    for key in ("smooth_ok", "validate_ok", "retime_ok"):
+        item = data[key]
+        assert item["error"] is None, (key, item)
+        assert item["success"] is True, (key, item)
+        assert (item["revision"], item["epoch"]) == pair, (key, item)
+    historical = (max(1, pair[0] + 1), max(1, pair[1] + 1))
+    for key in ("smooth_historical", "validate_historical", "retime_historical"):
+        item = data[key]
+        assert item["error"] is None, (key, item)
+        assert item["success"] is True, (key, item)
+        assert (item["revision"], item["epoch"]) == historical, (key, item)
+    empty = data["smooth_empty_scene"]
+    assert empty["success"] is False and empty["code"] == "INVALID_SCENE", empty
 
 
 def test_kinematics_fk_ik_jacobian_singularity_collisions(

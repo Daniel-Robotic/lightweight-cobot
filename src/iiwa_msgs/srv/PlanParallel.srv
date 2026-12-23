@@ -12,7 +12,7 @@ moveit_msgs/RobotState start_state
 # Ожидаемая ревизия сцены; 0 — не проверять
 uint32 expected_revision
 # Ожидаемая эпоха мира; 0 — не проверять
-uint32 expected_epoch
+uint64 expected_epoch
 # Применить сглаживание Ruckig к каждому успешному плану
 bool smooth_ruckig
 # Общий таймаут кандидатов [с]; 0 — значение профиля
@@ -29,4 +29,4 @@ iiwa_msgs/PlanCandidate[] candidates
 # Ревизия сцены
 uint32 revision
 # Эпоха мира
-uint32 epoch
+uint64 epoch

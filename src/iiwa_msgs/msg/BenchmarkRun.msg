@@ -33,3 +33,8 @@ iiwa_msgs/BenchmarkMetrics metrics
 bool has_trajectory
 # Нормализованная траектория с общим шагом дискретизации
 moveit_msgs/RobotTrajectory trajectory
+
+# Ревизия сцены, на которой выполнен запуск
+uint32 revision
+# Эпоха мира, на которой выполнен запуск
+uint64 epoch

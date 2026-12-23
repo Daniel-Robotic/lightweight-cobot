@@ -324,11 +324,6 @@ def _clean_json_value(value: Any) -> Any:
     return value
 
 
-def _time_to_dict(time_msg) -> dict:
-    """Преобразует builtin_interfaces/Time в словарь секунд и наносекунд."""
-    return {"sec": int(getattr(time_msg, "sec", 0)), "nanosec": int(getattr(time_msg, "nanosec", 0))}
-
-
 def _pose_to_dict(pose) -> dict:
     """Преобразует geometry_msgs/Pose в сериализуемый словарь."""
     return {
@@ -679,6 +674,8 @@ def make_run_record(
     metrics: dict,
     has_trajectory: bool,
     trajectory_waypoint_count: int = 0,
+    revision: int = 0,
+    epoch: int = 0,
 ) -> dict:
     """Собирает сериализуемую запись одного запуска серии."""
     record = {
@@ -700,6 +697,8 @@ def make_run_record(
         "missing_metrics": missing_metrics(metrics),
         "has_trajectory": bool(has_trajectory),
         "trajectory_waypoint_count": int(trajectory_waypoint_count),
+        "revision": int(revision),
+        "epoch": int(epoch),
     }
     for key in METRIC_KEYS:
         record[key] = finite_or_none(metrics.get(key))
@@ -827,6 +826,9 @@ def make_series_payload(
     discretization: dict,
 ) -> dict:
     """Собирает полную сериализуемую серию с сырыми прогонами и сводкой."""
+    # Версии каждого запуска берутся только из самой записи запуска:
+    # подстановка пары заголовка серии скрыла бы последующее изменение сцены.
+    normalized_runs = [dict(run) for run in runs]
     payload = {
         "schema": "iiwa-planner-benchmark-v1",
         "series_id": str(series_id),
@@ -834,8 +836,8 @@ def make_series_payload(
         "snapshot": snapshot,
         "units": dict(METRIC_UNITS),
         "discretization": dict(discretization),
-        "runs": list(runs),
-        "summary": summarize_runs(runs),
+        "runs": normalized_runs,
+        "summary": summarize_runs(normalized_runs),
     }
     return _clean_json_value(payload)
 
@@ -893,8 +895,8 @@ def export_csv(series: dict) -> str:
             "units": units_text,
             "discretization_step_s": discretization.get("step_s", ""),
             "parametrization": discretization.get("parametrization", ""),
-            "revision": snapshot.get("revision", ""),
-            "epoch": snapshot.get("epoch", ""),
+            "revision": run.get("revision", snapshot.get("revision", "")),
+            "epoch": run.get("epoch", snapshot.get("epoch", "")),
             "repeats": snapshot.get("repeats", ""),
             "moveit_version": snapshot.get("moveit_version", ""),
             "ompl_version": snapshot.get("ompl_version", ""),
@@ -905,14 +907,3 @@ def export_csv(series: dict) -> str:
         writer.writerow([_format_cell(row.get(column)) for column in CSV_COLUMNS])
     return buffer.getvalue()
 
-
-def analyze_sampled_trajectory(
-    trajectory_msg,
-    *,
-    planning_time_s: float | None,
-    clearance_m: float | None,
-) -> dict:
-    """Считает метрики уже нормализованной известной траектории."""
-    return compute_trajectory_metrics(
-        trajectory_msg, planning_time_s=planning_time_s, clearance_m=clearance_m
-    )

@@ -170,6 +170,7 @@ def installed_workspace(tmp_path_factory: pytest.TempPathFactory) -> InstalledWo
             "iiwa_planning",
             "iiwa_web",
             "iiwa_simulation",
+            "iiwa_scene",
             "iiwa_bringup",
         ],
     )
@@ -863,11 +864,13 @@ EXPECTED_CATALOG: dict[str, dict[str, list[str]]] = {
         "/api/v1/trajectories/{trajectory_id}/execute": ["post"],
     },
     "scene": {
-        "/api/v1/scene/objects": ["get", "post"],
         "/api/v1/scene/attach": ["post"],
         "/api/v1/scene/detach": ["post"],
         "/api/v1/scene/collision": ["post"],
-        "/api/v1/scene/objects/{object_id}": ["put", "delete"],
+    },
+    "scene-objects": {
+        "/api/v1/scene/objects": ["get", "post"],
+        "/api/v1/scene/objects/{object_id}": ["put", "patch", "delete"],
     },
     "simulation": {
         "/api/v1/simulation/status": ["get"],
@@ -1026,7 +1029,7 @@ def test_01_contract_v1_old_routes_404_new_pose_and_openapi(
 
     # 6. Все теги и маршруты проверяем в опубликованной схеме.
     assert schema["info"]["version"].startswith("1.")
-    assert len(schema["tags"]) == len(EXPECTED_CATALOG) == 14
+    assert len(schema["tags"]) == len(EXPECTED_CATALOG) == 15
     assert {tag["name"] for tag in schema["tags"]} == set(EXPECTED_CATALOG)
     for tag in schema["tags"]:
         _assert_cyrillic(tag["description"])
@@ -1710,6 +1713,44 @@ def test_06_catalog_scene_and_simulation(stack_and_api, api_without_ros) -> None
     updated = client.put(f"/api/v1/scene/objects/{scene_id}", json_body=moved_body, timeout=35.0)
     assert updated.status_code == 200, updated.text
     assert abs(float(updated.json()["object"]["pose"]["position"]["x"]) - 1.5) < 0.2
+    patched = client.request(
+        "PATCH",
+        f"/api/v1/scene/objects/{scene_id}",
+        json_body={"collision_enabled": False},
+        timeout=35.0,
+    )
+    assert patched.status_code == 200, patched.text
+    patched_obj = patched.json()["object"]
+    assert patched_obj["collision_enabled"] is False
+    assert abs(float(patched_obj["dimensions"]["x"]) - 0.08) < 1e-9
+    assert abs(float(patched_obj["pose"]["position"]["x"]) - 1.5) < 0.2
+    _assert_error(
+        client.request(
+            "PATCH",
+            f"/api/v1/scene/objects/{scene_id}",
+            json_body={"unknown_field": 1},
+            timeout=15.0,
+        ),
+        422,
+        "VALIDATION_ERROR",
+    )
+    _assert_error(
+        client.request(
+            "PATCH",
+            f"/api/v1/scene/objects/{scene_id}",
+            json_body={},
+            timeout=15.0,
+        ),
+        422,
+        "INVALID_OBJECT",
+    )
+    repatched = client.request(
+        "PATCH",
+        f"/api/v1/scene/objects/{scene_id}",
+        json_body={"collision_enabled": True},
+        timeout=35.0,
+    )
+    assert repatched.status_code == 200 and repatched.json()["object"]["collision_enabled"] is True
     _assert_error(
         client.put(
             f"/api/v1/scene/objects/no-such-scene-object",
@@ -2548,12 +2589,10 @@ def test_08_equipment_mode_rejects_simulation_operations(
             timeout=15.0,
         )
         _assert_error(objects, 409, "SIMULATION_DISABLED")
-        scene_objects = client.post(
-            "/api/v1/scene/objects",
-            json_body=_scene_object_body("real_mode_scene", 1.0, 1.0, 1.0),
-            timeout=15.0,
-        )
-        _assert_error(scene_objects, 409, "SIMULATION_DISABLED")
+        # Объекты сцены в режиме real обслуживает iiwa_scene; без него
+        # устаревший /simulation/objects всё равно отклоняется, а не пишет в мир.
+        legacy_objects = client.get("/api/v1/simulation/objects", timeout=15.0)
+        _assert_error(legacy_objects, 409, "SIMULATION_DISABLED")
     finally:
         try:
             api.stop()
@@ -3307,6 +3346,41 @@ def _wait_executing_motion(client: ApiClient, task_id: str, q_start: list[float]
     )
 
 
+# ---------------------------------------------------------------------------
+# 11. Сброс мира Gazebo (выполняется после всех сценариев движения)
+# ---------------------------------------------------------------------------
+
+
+def test_13_simulation_reset_world_epoch(stack_and_api, api_without_ros) -> None:
+    """POST simulation/reset сбрасывает мир и меняет эпоху; отказ ROS даёт 503."""
+    _session, _api, client = stack_and_api
+    no_ros, _server = api_without_ros
+    before = client.get("/api/v1/simulation/status", timeout=15.0).json()
+    epoch_before = int(before["epoch"])
+    world_response = client.post("/api/v1/simulation/reset", timeout=60.0)
+    assert world_response.status_code == 200, world_response.text
+    world_data = world_response.json()
+    assert world_data["success"] is True
+    assert "сброшен" in world_data["message"].lower()
+    _wait_until(
+        lambda: (
+            lambda d: d.get("consistent") is True
+            and d.get("stale") is False
+            and int(d.get("epoch", 0)) > epoch_before
+        )(client.get("/api/v1/simulation/status", timeout=15.0).json()),
+        timeout=60.0,
+        step=0.3,
+        message="согласование сцены после сброса мира",
+    )
+    after_reset = client.get("/api/v1/simulation/status", timeout=15.0).json()
+    assert int(after_reset["epoch"]) > epoch_before
+    _assert_error(no_ros.post("/api/v1/simulation/reset", json_body={}, timeout=10.0), 503)
+
+# ---------------------------------------------------------------------------
+# Потеря ROS-узла Motion Manager завершает общую сессию, поэтому выполняется последней.
+# ---------------------------------------------------------------------------
+
+
 def test_12_tasks_cancel_running_motion_and_ros_loss(stack_and_api, api_without_ros) -> None:
     """«Задачи»: отмена выполняющегося движения без раннего canceled, затем явная ошибка 503 при потере ROS."""
     session, api, client = stack_and_api
@@ -3404,34 +3478,3 @@ def test_12_tasks_cancel_running_motion_and_ros_loss(stack_and_api, api_without_
     _assert_error(lost_get, 503)
     lost_result = client.get(f"/api/v1/tasks/{task2}/result", timeout=20.0)
     _assert_error(lost_result, 503)
-
-
-# ---------------------------------------------------------------------------
-# 11. Сброс мира Gazebo (выполняется после всех сценариев движения)
-# ---------------------------------------------------------------------------
-
-
-def test_13_simulation_reset_world_epoch(stack_and_api, api_without_ros) -> None:
-    """POST simulation/reset сбрасывает мир и меняет эпоху; отказ ROS даёт 503."""
-    _session, _api, client = stack_and_api
-    no_ros, _server = api_without_ros
-    before = client.get("/api/v1/simulation/status", timeout=15.0).json()
-    epoch_before = int(before["epoch"])
-    world_response = client.post("/api/v1/simulation/reset", timeout=60.0)
-    assert world_response.status_code == 200, world_response.text
-    world_data = world_response.json()
-    assert world_data["success"] is True
-    assert "сброшен" in world_data["message"].lower()
-    _wait_until(
-        lambda: (
-            lambda d: d.get("consistent") is True
-            and d.get("stale") is False
-            and int(d.get("epoch", 0)) > epoch_before
-        )(client.get("/api/v1/simulation/status", timeout=15.0).json()),
-        timeout=60.0,
-        step=0.3,
-        message="согласование сцены после сброса мира",
-    )
-    after_reset = client.get("/api/v1/simulation/status", timeout=15.0).json()
-    assert int(after_reset["epoch"]) > epoch_before
-    _assert_error(no_ros.post("/api/v1/simulation/reset", json_body={}, timeout=10.0), 503)

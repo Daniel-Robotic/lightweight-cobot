@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
 
 
 # ---------------------------------------------------------------------------
@@ -44,21 +43,6 @@ _BASE_COLLISIONS: list[tuple[str, str, str]] = [
     ("link5",     "link7", "Never"),
     ("link6",     "link7", "Adjacent"),
 ]
-
-
-def load_registry(tools_yaml_path: Path) -> dict[str, Any]:
-    """Загружает реестр инструментов из tools.yaml.
-    Поддерживает PyYAML и ruamel.yaml (что доступно в окружении)."""
-    try:
-        import yaml as _yaml
-        with open(tools_yaml_path, encoding="utf-8") as f:
-            data = _yaml.safe_load(f)
-    except ImportError:
-        from ruamel.yaml import YAML as _RYAML
-        _y = _RYAML()
-        with open(tools_yaml_path, encoding="utf-8") as f:
-            data = _y.load(f)
-    return dict(data.get("tools", {}))
 
 
 def _read_group_states(srdf_path: Path) -> list[dict]:

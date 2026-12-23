@@ -1,4 +1,4 @@
-"""Общие операции сцены и симуляции через ROS-сервисы iiwa_simulation."""
+"""Общие операции сцены через ROS-сервисы узла iiwa_scene."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from iiwa_msgs.srv import (
     CreateSceneObject,
     DeleteSceneObject,
     DetachObject,
+    GetScene,
     UpdateSceneObject,
 )
 
@@ -17,6 +18,7 @@ from .api_common import (
     ensure_response,
     pose_input_to_msg,
     scene_object_dict,
+    scene_snapshot_dict,
     simulation_status_dict,
     status_for_ros_code,
 )
@@ -26,7 +28,23 @@ _SCENE_SERVICE_ERROR_STATUS = {
     "SIMULATION_DISABLED": 409,
     "STALE_SCENE_REVISION": 409,
     "STALE_SCENE_EPOCH": 409,
+    "SCENE_SYNCING": 409,
     "SCENE_INCONSISTENT": 409,
+    "RESET_MOTION_ACTIVE": 409,
+    "RESET_NOT_READY": 409,
+    "RESET_IN_PROGRESS": 409,
+    "INVALID_SCENE_VERSION": 409,
+    "OBJECT_OBSERVATION_STALE": 409,
+    "CONTROLLER_UNAVAILABLE": 503,
+    "FEEDBACK_STALE": 409,
+    "SCENE_EPOCH_UNAVAILABLE": 503,
+    "SCENE_REVISION_EXHAUSTED": 503,
+    "EPOCH_STORE_BUSY": 503,
+    "EPOCH_STORE_CORRUPTED": 503,
+    "EPOCH_STORE_IO": 503,
+    "EPOCH_EXHAUSTED": 503,
+    "TF_UNAVAILABLE": 409,
+    "OBJECT_COLLISION_DISABLED": 409,
     "PATH_COLLISION": 409,
     "INVALID_OBJECT": 422,
     "INVALID_OBJECT_ID": 422,
@@ -35,12 +53,25 @@ _SCENE_SERVICE_ERROR_STATUS = {
     "INVALID_POSE": 422,
     "INVALID_RADIUS": 422,
     "INVALID_PATH": 422,
+    "UNKNOWN_FRAME": 422,
     "RESERVED_OBJECT_ID": 422,
     "OBJECT_NOT_FOUND": 404,
     "OBJECT_ALREADY_EXISTS": 409,
     "OBJECT_ALREADY_ATTACHED": 409,
     "OBJECT_ATTACHED": 409,
     "OBJECT_NOT_ATTACHED": 409,
+    "PLANNING_SCENE_UNAVAILABLE": 503,
+    "PLANNING_SCENE_FAILED": 409,
+    "PLANNING_SCENE_CONFIRMATION_FAILED": 409,
+    "SCENE_STATE_UNAVAILABLE": 503,
+    "SCENE_INIT_FAILED": 503,
+    "SCENE_INIT_TIMEOUT": 503,
+    "BRIDGE_LOST": 503,
+    "GAZEBO_UNAVAILABLE": 503,
+    "ADAPTER_UNAVAILABLE": 503,
+    "ADAPTER_COMMAND_FAILED": 503,
+    "ADAPTER_CONFIRMATION_FAILED": 503,
+    "ROS_UNAVAILABLE": 503,
 }
 
 
@@ -58,6 +89,23 @@ def scene_error(response, stage: str) -> ApiError:
     return ApiError(status, code, message)
 
 
+def list_scene_objects() -> dict:
+    """Читает полный снимок сцены через /scene/get_scene."""
+    response = call_ros(GetScene, "/scene/get_scene", GetScene.Request(), timeout=10.0)
+    ensure_response(response, stage="чтения сцены")
+    snapshot = scene_snapshot_dict(response.snapshot)
+    return {
+        "success": True,
+        "message": str(response.message),
+        "snapshot": snapshot,
+        "objects": snapshot["objects"],
+        "revision": int(response.snapshot.revision),
+        "epoch": int(response.snapshot.epoch),
+        "consistent": bool(response.snapshot.consistent),
+        "stale": bool(response.snapshot.stale),
+    }
+
+
 def build_scene_object(model, object_id: str | None = None) -> SceneObject:
     """Строит SceneObject из схемы REST (SI, ABC радианы → кватернион)."""
     oid = str(object_id if object_id is not None else model.id).strip()
@@ -70,14 +118,21 @@ def build_scene_object(model, object_id: str | None = None) -> SceneObject:
     message.dimensions.x = float(model.dimensions.x)
     message.dimensions.y = float(model.dimensions.y)
     message.dimensions.z = float(model.dimensions.z)
+    frame_id = str(getattr(model, "frame_id", "world") or "world").strip() or "world"
+    message.frame_id = frame_id
+    stamp = getattr(model, "stamp", None)
+    if stamp is not None:
+        message.stamp.sec = int(getattr(stamp, "sec", 0))
+        message.stamp.nanosec = int(getattr(stamp, "nanosec", 0))
     message.is_static = bool(model.is_static)
+    message.collision_enabled = bool(getattr(model, "collision_enabled", True))
     message.attached = False
     message.link_name = ""
     return message
 
 
 def create_scene_object(model, *, replace: bool | None = None) -> dict:
-    """Создаёт объект в Gazebo и Planning Scene через /scene/create_object."""
+    """Создаёт объект сцены через /scene/create_object в simulation и real."""
     request = CreateSceneObject.Request()
     request.object = build_scene_object(model)
     request.replace = bool(model.replace if replace is None else replace)
@@ -98,23 +153,12 @@ def create_scene_object(model, *, replace: bool | None = None) -> dict:
     }
 
 
-def update_scene_object(object_id: str, model) -> dict:
-    """Обновляет объект через /scene/update_object."""
-    if model.id and str(model.id) != str(object_id):
-        raise ApiError(
-            422,
-            "INVALID_OBJECT_ID",
-            "Идентификатор объекта в теле запроса не совпадает с идентификатором в пути",
-        )
-    request = UpdateSceneObject.Request()
-    request.object = build_scene_object(model, object_id=object_id)
-    response = call_ros(
-        UpdateSceneObject, "/scene/update_object", request, timeout=25.0
-    )
+def _scene_update_result(response, stage: str) -> dict:
+    """Преобразует ответ /scene/update_object в JSON-словарь REST и MCP."""
     if response is None:
         raise ApiError(503, "ROS_UNAVAILABLE", "ROS-узел сцены не вернул ответ")
     if not bool(response.success):
-        raise scene_error(response, "обновления объекта")
+        raise scene_error(response, stage)
     return {
         "success": True,
         "message": str(response.message),
@@ -123,6 +167,106 @@ def update_scene_object(object_id: str, model) -> dict:
         "object": scene_object_dict(response.object),
         "status": simulation_status_dict(response.status),
     }
+
+
+def update_scene_object(object_id: str, model) -> dict:
+    """Полностью заменяет объект сцены через /scene/update_object."""
+    oid = str(object_id or "").strip()
+    if not oid:
+        raise ApiError(422, "INVALID_OBJECT_ID", "Идентификатор объекта не может быть пустым")
+    if model.id and str(model.id) != oid:
+        raise ApiError(
+            422,
+            "INVALID_OBJECT_ID",
+            "Идентификатор объекта в теле запроса не совпадает с идентификатором в пути",
+        )
+    request = UpdateSceneObject.Request()
+    request.object = build_scene_object(model, object_id=oid)
+    request.field_mask = []
+    response = call_ros(
+        UpdateSceneObject, "/scene/update_object", request, timeout=25.0
+    )
+    return _scene_update_result(response, "обновления объекта")
+
+
+_PATCH_FIELD_ORDER = (
+    "shape",
+    "dimensions",
+    "pose",
+    "frame_id",
+    "stamp",
+    "is_static",
+    "collision_enabled",
+)
+
+
+def patch_scene_object(object_id: str, model) -> dict:
+    """Частично изменяет объект сцены через /scene/update_object с field_mask."""
+    oid = str(object_id or "").strip()
+    if not oid:
+        raise ApiError(422, "INVALID_OBJECT_ID", "Идентификатор объекта не может быть пустым")
+    explicit = set(getattr(model, "model_fields_set", set()) or ())
+    if "id" in explicit:
+        if model.id is None or not str(model.id).strip():
+            raise ApiError(
+                422,
+                "INVALID_OBJECT_ID",
+                "Идентификатор объекта не может быть пустым и не может изменяться через PATCH",
+            )
+        if str(model.id).strip() != oid:
+            raise ApiError(
+                422,
+                "INVALID_OBJECT_ID",
+                "Изменение идентификатора объекта запрещено: идентификатор в теле не совпадает с путём",
+            )
+    present = explicit & set(_PATCH_FIELD_ORDER)
+    if not present:
+        raise ApiError(
+            422,
+            "INVALID_OBJECT",
+            "Пустое изменение объекта: укажите хотя бы одно изменяемое поле",
+        )
+    if ("frame_id" in present or "stamp" in present) and "pose" not in present:
+        raise ApiError(
+            422,
+            "INVALID_OBJECT",
+            "Поля frame_id и stamp изменяются только вместе с полем pose",
+        )
+    for name in present:
+        if getattr(model, name) is None:
+            raise ApiError(
+                422,
+                "INVALID_OBJECT",
+                f"Поле '{name}' не может быть пустым при частичном изменении объекта",
+            )
+    request = UpdateSceneObject.Request()
+    obj = request.object
+    obj.id = oid
+    if "shape" in present:
+        obj.shape = str(model.shape)
+    if "dimensions" in present:
+        obj.dimensions.x = float(model.dimensions.x)
+        obj.dimensions.y = float(model.dimensions.y)
+        obj.dimensions.z = float(model.dimensions.z)
+    if "frame_id" in present:
+        frame_id = str(model.frame_id or "world").strip() or "world"
+        obj.frame_id = frame_id
+    if "pose" in present:
+        if "frame_id" not in present:
+            obj.frame_id = "world"
+        obj.pose = pose_input_to_msg(model.pose)
+    if "stamp" in present:
+        obj.stamp.sec = int(model.stamp.sec)
+        obj.stamp.nanosec = int(model.stamp.nanosec)
+    if "is_static" in present:
+        obj.is_static = bool(model.is_static)
+    if "collision_enabled" in present:
+        obj.collision_enabled = bool(model.collision_enabled)
+    request.field_mask = [name for name in _PATCH_FIELD_ORDER if name in present]
+    response = call_ros(
+        UpdateSceneObject, "/scene/update_object", request, timeout=25.0
+    )
+    return _scene_update_result(response, "частичного изменения объекта")
 
 
 def delete_scene_object(object_id: str) -> dict:

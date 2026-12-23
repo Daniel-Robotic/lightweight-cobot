@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -39,7 +40,7 @@ from moveit.core.robot_state import RobotState
 from moveit.planning import MoveItPy, PlanRequestParameters
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from scipy.spatial.transform import Rotation
@@ -70,6 +71,7 @@ from iiwa_msgs.msg import (
     PlannerRegistry,
     PlanningGoal,
     PilzSegment,
+    SceneSnapshot,
     SimulationStatus,
 )
 from iiwa_msgs.srv import (
@@ -91,12 +93,146 @@ from iiwa_msgs.srv import (
     RunPlannerBenchmark,
     SmoothTrajectory,
     SolveIK,
+    ValidateTrajectory,
+    GetScene,
     GetSceneSnapshot,
 )
 
 from iiwa_planning import planning_benchmarks as benchmarks
 from iiwa_planning import planning_utils as utils
 from iiwa_planning.planning_utils import PlanningCode, PlanningValidationError
+
+
+def _primitive_shape_dimensions(primitive) -> tuple[str, list[float]]:
+    """Возвращает форму и размеры примитива SolidPrimitive для сверки."""
+    from shape_msgs.msg import SolidPrimitive
+
+    kind = int(getattr(primitive, "type", 0) or 0)
+    dims = [float(v) for v in getattr(primitive, "dimensions", [])]
+    if kind == int(SolidPrimitive.BOX):
+        return "box", dims
+    if kind == int(SolidPrimitive.CYLINDER):
+        if len(dims) >= 2:
+            return "cylinder", [dims[1] * 2.0, dims[1] * 2.0, dims[0]]
+        return "cylinder", dims
+    if kind == int(SolidPrimitive.SPHERE):
+        if dims:
+            return "sphere", [dims[0] * 2.0] * 3
+        return "sphere", dims
+    return "unknown", dims
+
+
+def obj_utils_shape_matches_primitive(obj, primitive) -> bool:
+    """Проверяет совпадение формы и размеров SceneObject с примитивом MoveIt."""
+    shape, dimensions = _primitive_shape_dimensions(primitive)
+    expected = str(getattr(obj, "shape", "") or "").strip().lower()
+    if expected != shape:
+        return False
+    actual_dims = getattr(obj, "dimensions", None)
+    values = (
+        [
+            float(getattr(actual_dims, "x", 0.0)),
+            float(getattr(actual_dims, "y", 0.0)),
+            float(getattr(actual_dims, "z", 0.0)),
+        ]
+        if actual_dims is not None
+        else [0.0, 0.0, 0.0]
+    )
+    if shape == "cylinder":
+        expected_values = [values[0], values[1], values[2]]
+    elif shape == "sphere":
+        expected_values = [values[0], values[0], values[0]]
+    else:
+        expected_values = values
+    if len(expected_values) != len(dimensions):
+        return False
+    return all(
+        math.isfinite(float(a)) and abs(float(a) - float(b)) <= 1e-3
+        for a, b in zip(dimensions, expected_values)
+    )
+
+
+def _composed_collision_pose(collision_object, index: int) -> Pose:
+    """Возвращает мировую позу примитива CollisionObject с учётом позы объекта."""
+    base = getattr(collision_object, "pose", None)
+    base_values = [
+        float(getattr(base.position, "x", 0.0)) if base is not None else 0.0,
+        float(getattr(base.position, "y", 0.0)) if base is not None else 0.0,
+        float(getattr(base.position, "z", 0.0)) if base is not None else 0.0,
+        float(getattr(base.orientation, "x", 0.0)) if base is not None else 0.0,
+        float(getattr(base.orientation, "y", 0.0)) if base is not None else 0.0,
+        float(getattr(base.orientation, "z", 0.0)) if base is not None else 0.0,
+        float(getattr(base.orientation, "w", 1.0)) if base is not None else 1.0,
+    ]
+    posed = list(getattr(collision_object, "primitive_poses", []))
+    local = posed[index] if index < len(posed) else Pose()
+    local = Pose() if local is None else local
+    local_values = [
+        float(local.position.x),
+        float(local.position.y),
+        float(local.position.z),
+        float(local.orientation.x),
+        float(local.orientation.y),
+        float(local.orientation.z),
+        float(local.orientation.w),
+    ]
+    values = utils.pose_compose_pose(base_values, local_values) if hasattr(utils, "pose_compose_pose") else None
+    if values is None:
+        # Локальная композиция без зависимости от вспомогательных функций.
+        def _quat_mul(a, b):
+            ax, ay, az, aw = a
+            bx, by, bz, bw = b
+            return [
+                aw * bx + ax * bw + ay * bz - az * by,
+                aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw,
+                aw * bw - ax * bx - ay * by - az * bz,
+            ]
+
+        def _quat_rotate(q, v):
+            x, y, z, w = q
+            vx, vy, vz = v
+            tx = 2.0 * (y * vz - z * vy)
+            ty = 2.0 * (z * vx - x * vz)
+            tz = 2.0 * (x * vy - y * vx)
+            return [
+                vx + w * tx + (y * tz - z * ty),
+                vy + w * ty + (z * tx - x * tz),
+                vz + w * tz + (x * ty - y * tx),
+            ]
+
+        base_q = base_values[3:7]
+        norm = math.sqrt(sum(v * v for v in base_q))
+        if norm < 1e-12:
+            base_q = [0.0, 0.0, 0.0, 1.0]
+        else:
+            base_q = [v / norm for v in base_q]
+        local_q = local_values[3:7]
+        norm = math.sqrt(sum(v * v for v in local_q))
+        if norm < 1e-12:
+            local_q = [0.0, 0.0, 0.0, 1.0]
+        else:
+            local_q = [v / norm for v in local_q]
+        rotated = _quat_rotate(base_q, local_values[0:3])
+        q = _quat_mul(base_q, local_q)
+        values = [
+            base_values[0] + rotated[0],
+            base_values[1] + rotated[1],
+            base_values[2] + rotated[2],
+            q[0],
+            q[1],
+            q[2],
+            q[3],
+        ]
+    pose = Pose()
+    pose.position.x = float(values[0])
+    pose.position.y = float(values[1])
+    pose.position.z = float(values[2])
+    pose.orientation.x = float(values[3])
+    pose.orientation.y = float(values[4])
+    pose.orientation.z = float(values[5])
+    pose.orientation.w = float(values[6])
+    return pose
 
 
 _PLANNER_ERROR_MESSAGES = {
@@ -130,6 +266,19 @@ def _error_reason(code_value: int) -> str:
     return _PLANNER_ERROR_MESSAGES.get(int(code_value), f"код ошибки MoveIt {code_value}")
 
 
+@dataclass
+class _VerifiedSceneSnapshot:
+    """Согласованный снимок сцены iiwa_scene и Planning Scene MoveIt."""
+
+    scene_msg: PlanningSceneMsg
+    current_q: list[float]
+    scene_copy: object
+    revision: int
+    epoch: int
+    objects: list
+    scene_snapshot: object = None
+
+
 class IiwaMotionServer(Node):
     """Сервер планирования, кинематики и совместимых действий iiwa."""
 
@@ -146,6 +295,8 @@ class IiwaMotionServer(Node):
         self._sim_revision = 0
         self._sim_epoch = 0
         self._sim_available = False
+        self._latest_scene_snapshot = None
+        self._latest_scene_snapshot_lock = threading.Lock()
         self._benchmark_lock = threading.Lock()
         self._benchmark_series = {}
         self._benchmark_order = []
@@ -160,6 +311,8 @@ class IiwaMotionServer(Node):
             raise
         self._setup_moveit()
         self._setup_simulation_subscription()
+        self._setup_scene_subscription()
+        self._wait_for_scene_ready_startup()
         self._setup_servers()
         self.get_logger().info(
             f"Сервер планирования iiwa запущен: pose_link={self._pose_link}, "
@@ -210,7 +363,13 @@ class IiwaMotionServer(Node):
         self._default_planner = ""
 
     def _setup_moveit(self) -> None:
-        self._moveit = MoveItPy(node_name="iiwa_motion_server")
+        # Локальный PlanningSceneMonitor MoveItPy не должен публиковать
+        # собственный /get_planning_scene: иначе сервис дублируется с move_group
+        # и клиенты сцены могут получить пустую локальную сцену вместо рабочей.
+        self._moveit = MoveItPy(
+            node_name="iiwa_motion_server",
+            provide_planning_service=False,
+        )
         self._arm = self._moveit.get_planning_component(self._planning_group)
         self._robot_model = self._moveit.get_robot_model()
         self._monitor = self._moveit.get_planning_scene_monitor()
@@ -240,9 +399,83 @@ class IiwaMotionServer(Node):
         self._sim_epoch = int(msg.epoch)
         self._sim_available = True
 
+    def _setup_scene_subscription(self) -> None:
+        """Подписывается на публикуемый снимок сцены iiwa_scene."""
+        qos_latched = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._scene_snapshot_sub = self.create_subscription(
+            SceneSnapshot,
+            "/scene/snapshot",
+            self._on_scene_snapshot,
+            qos_latched,
+        )
+
+    def _on_scene_snapshot(self, msg: SceneSnapshot) -> None:
+        """Запоминает последний снимок сцены iiwa_scene для сверки версии."""
+        with self._latest_scene_snapshot_lock:
+            self._latest_scene_snapshot = copy.deepcopy(msg)
+
     # ------------------------------------------------------------------
     # Сервисы и действия
     # ------------------------------------------------------------------
+
+    def _wait_for_scene_ready_startup(self) -> bool:
+        """Ждёт готовности iiwa_scene, чтобы открыть планирование после загрузки профиля."""
+        timeout = float(self._param("scene_startup_timeout", 30.0))
+        client = self.create_client(GetScene, "/scene/get_scene")
+        self._service_clients["scene"] = client
+        deadline = time.monotonic() + max(0.0, timeout)
+        executor = SingleThreadedExecutor()
+        executor.add_node(self)
+        try:
+            while time.monotonic() < deadline and rclpy.ok():
+                if not client.service_is_ready():
+                    executor.spin_once(timeout_sec=0.05)
+                    continue
+                try:
+                    future = client.call_async(GetScene.Request())
+                except Exception:
+                    executor.spin_once(timeout_sec=0.05)
+                    continue
+                wait_until = min(deadline, time.monotonic() + 1.0)
+                while not future.done() and time.monotonic() < wait_until:
+                    executor.spin_once(timeout_sec=0.02)
+                if not future.done():
+                    try:
+                        future.cancel()
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                    continue
+                try:
+                    response = future.result()
+                except Exception:
+                    response = None
+                if response is not None and bool(response.success):
+                    snapshot = response.snapshot
+                    if (
+                        snapshot is not None
+                        and bool(snapshot.consistent)
+                        and not bool(snapshot.stale)
+                    ):
+                        with self._latest_scene_snapshot_lock:
+                            self._latest_scene_snapshot = copy.deepcopy(snapshot)
+                        return True
+                executor.spin_once(timeout_sec=0.05)
+            self.get_logger().warn(
+                "Сцена iiwa_scene не подтвердила готовность за "
+                f"{timeout:.1f} с; сервисы планирования откроются, но запросы "
+                "будут отклоняться до согласования сцены"
+            )
+            return False
+        finally:
+            try:
+                executor.remove_node(self)
+            except Exception:
+                pass
 
     def _setup_servers(self) -> None:
         cb = ReentrantCallbackGroup()
@@ -312,8 +545,15 @@ class IiwaMotionServer(Node):
         self._service_clients["get_scene"] = self.create_client(
             GetPlanningScene, "get_planning_scene", callback_group=cb
         )
+        if "scene" not in self._service_clients:
+            self._service_clients["scene"] = self.create_client(
+                GetScene, "/scene/get_scene", callback_group=cb
+            )
         self._service_clients["retime"] = self.create_client(
             RetimeTrajectory, "planning/retime_ruckig", callback_group=cb
+        )
+        self._service_clients["validate_trajectory"] = self.create_client(
+            ValidateTrajectory, "planning/trajectory_validate", callback_group=cb
         )
         self.create_service(
             RunPlannerBenchmark, "planning/benchmark/run", self._handle_benchmark_run,
@@ -438,26 +678,39 @@ class IiwaMotionServer(Node):
                 f"(поддерживаются: {allowed})",
             )
 
-    def _check_scene_expectation(self, expected_revision: int, expected_epoch: int) -> None:
-        """Проверяет ожидаемую ревизию/эпоху сцены при ненулевых значениях."""
+    def _check_scene_expectation(
+        self, expected_revision: int, expected_epoch: int, snapshot=None
+    ) -> None:
+        """Проверяет ожидаемую ревизию/эпоху по согласованному снимку iiwa_scene."""
         expected_revision = int(expected_revision or 0)
         expected_epoch = int(expected_epoch or 0)
         if expected_revision == 0 and expected_epoch == 0:
             return
-        if not self._sim_available:
-            raise PlanningValidationError(
-                PlanningCode.SCENE_STATE_UNAVAILABLE,
-                "Состояние сцены недоступно: невозможно проверить ревизию и эпоху",
-            )
-        if expected_revision and expected_revision != self._sim_revision:
-            raise PlanningValidationError(
-                PlanningCode.STALE_SCENE_REVISION,
-                f"Устаревшая ревизия сцены: ожидалась {expected_revision}, текущая {self._sim_revision}",
-            )
-        if expected_epoch and expected_epoch != self._sim_epoch:
+        if snapshot is None:
+            snapshot, error = self._call_scene_get(timeout=1.5)
+            if snapshot is None:
+                raise PlanningValidationError(
+                    PlanningCode.SCENE_STATE_UNAVAILABLE,
+                    "Состояние сцены недоступно: невозможно проверить ревизию и эпоху: "
+                    + (error or "нет ответа /scene/get_scene"),
+                )
+        if isinstance(snapshot, _VerifiedSceneSnapshot):
+            revision = int(snapshot.revision)
+            epoch = int(snapshot.epoch)
+        else:
+            revision = int(getattr(snapshot, "revision", 0) or 0)
+            epoch = int(getattr(snapshot, "epoch", 0) or 0)
+        if expected_epoch and expected_epoch != epoch:
             raise PlanningValidationError(
                 PlanningCode.STALE_SCENE_EPOCH,
-                f"Устаревшая эпоха мира: ожидалась {expected_epoch}, текущая {self._sim_epoch}",
+                f"Устаревшая эпоха мира: ожидалась {expected_epoch}, текущая {epoch}. "
+                "Мир был сброшен, выполните новое планирование",
+            )
+        if expected_revision and expected_revision != revision:
+            raise PlanningValidationError(
+                PlanningCode.STALE_SCENE_REVISION,
+                f"Устаревшая ревизия сцены: ожидалась {expected_revision}, текущая {revision}. "
+                "Сцена изменилась, выполните новое планирование",
             )
 
     def _parse_timeout(self, value, default: float | None = None) -> float:
@@ -666,13 +919,417 @@ class IiwaMotionServer(Node):
         msg.joint_state.position = [float(value) for value in q]
         return msg
 
-    def _build_scene_snapshot(self):
-        """Возвращает неизменяемые снимки Planning Scene, текущих суставов и блокировку."""
+    def _read_local_scene_snapshot(self):
+        """Читает неизменяемые снимки MoveIt Planning Scene и текущих суставов."""
         with self._monitor.read_only() as ro:
             scene_msg = copy.deepcopy(ro.planning_scene_message)
             current_q = self._current_joints_from_scene(ro)
             scene_copy = copy.deepcopy(ro)
         return scene_msg, current_q, scene_copy
+
+    def _call_scene_get(self, timeout: float):
+        """Запрашивает согласованный снимок SceneSnapshot у iiwa_scene."""
+        client = self._service_clients.get("scene")
+        if client is None:
+            return None, "Клиент сервиса /scene/get_scene не создан"
+        if not self._wait_client(client, min(2.0, max(0.2, float(timeout)))):
+            return None, "Сервис /scene/get_scene недоступен"
+        request = GetScene.Request()
+        future = client.call_async(request)
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not future.done():
+            try:
+                future.cancel()
+            except Exception:
+                pass
+            return None, f"Сервис /scene/get_scene не ответил за {float(timeout):.3f} с"
+        try:
+            response = future.result()
+        except Exception as exc:
+            return None, f"Ошибка вызова /scene/get_scene: {exc}"
+        if response is None:
+            return None, "Сервис /scene/get_scene не вернул ответ"
+        if not bool(response.success):
+            reason = str(response.message or response.code or "сцена iiwa_scene недоступна")
+            return None, f"Сцена iiwa_scene недоступна: {reason}"
+        snapshot = response.snapshot
+        if snapshot is None:
+            return None, "Сервис /scene/get_scene не вернул снимок сцены"
+        if not bool(getattr(snapshot, "consistent", False)) or bool(
+            getattr(snapshot, "stale", False)
+        ):
+            detail = str(
+                getattr(snapshot, "message", "")
+                or getattr(snapshot, "code", "")
+                or "сцена не согласована"
+            )
+            raise PlanningValidationError(
+                PlanningCode.SCENE_STALE,
+                "Сцена не согласована или устарела "
+                f"(ревизия {int(getattr(snapshot, 'revision', 0))}, "
+                f"эпоха {int(getattr(snapshot, 'epoch', 0))}): {detail}. "
+                "Дождитесь согласования сцены и повторите запрос",
+            )
+        return snapshot, None
+
+    @staticmethod
+    def _verify_collision_object_shape(obj, collision_object) -> tuple[bool, str]:
+        """Проверяет форму и размеры примитива объекта в Planning Scene MoveIt."""
+        shape = str(getattr(obj, "shape", "") or "").strip().lower()
+        dimensions = getattr(obj, "dimensions", None)
+        dims = (
+            [
+                float(getattr(dimensions, "x", 0.0)),
+                float(getattr(dimensions, "y", 0.0)),
+                float(getattr(dimensions, "z", 0.0)),
+            ]
+            if dimensions is not None
+            else [0.0, 0.0, 0.0]
+        )
+        if shape == "box":
+            expected_type = SolidPrimitive.BOX
+            expected = [dims[0], dims[1], dims[2]]
+        elif shape == "cylinder":
+            expected_type = SolidPrimitive.CYLINDER
+            expected = [dims[2], dims[0] / 2.0]
+        elif shape == "sphere":
+            expected_type = SolidPrimitive.SPHERE
+            expected = [dims[0] / 2.0]
+        else:
+            return False, f"неизвестная форма '{shape}'"
+        primitives = list(getattr(collision_object, "primitives", []))
+        poses = list(getattr(collision_object, "primitive_poses", []))
+        if len(primitives) != 1 or len(poses) != 1:
+            return (
+                False,
+                f"ожидался один примитив с одной позой, найдено примитивов "
+                f"{len(primitives)}, поз {len(poses)}",
+            )
+        primitive = primitives[0]
+        if int(primitive.type) != int(expected_type):
+            return (
+                False,
+                f"тип примитива {int(primitive.type)} не совпадает с ожидаемым "
+                f"{int(expected_type)} для формы '{shape}'",
+            )
+        actual = [float(value) for value in primitive.dimensions]
+        if len(actual) != len(expected):
+            return (
+                False,
+                f"число размеров примитива {len(actual)} не совпадает с ожидаемым {len(expected)}",
+            )
+        for index, (got, want) in enumerate(zip(actual, expected)):
+            if not math.isfinite(got) or abs(got - want) > 1e-3:
+                return (
+                    False,
+                    f"размер примитива [{index}] {got:.6f} не совпадает с ожидаемым {want:.6f}",
+                )
+        identity_pose = Pose()
+        identity_pose.orientation.w = 1.0
+        pos_error, ang_error = utils.pose_error(poses[0], identity_pose)
+        if pos_error > 1e-5 or ang_error > 1e-4:
+            return (
+                False,
+                "поза примитива относительно объекта не единичная: "
+                f"положение {pos_error:.6f} м, ориентация {ang_error:.6f} рад",
+            )
+        return True, ""
+
+    def _verify_scene_snapshot_objects(self, objects: list, scene_msg) -> str:
+        """Сверяет управляемые и встроенные объекты iiwa_scene с Planning Scene MoveIt."""
+        world_by_id: dict[str, list] = {}
+        world = getattr(scene_msg, "world", None)
+        for item in list(getattr(world, "collision_objects", [])):
+            world_by_id.setdefault(str(getattr(item, "id", "")), []).append(item)
+        attached_by_id: dict[str, list] = {}
+        robot_state = getattr(scene_msg, "robot_state", None)
+        for item in list(getattr(robot_state, "attached_collision_objects", [])):
+            collision_object = getattr(item, "object", None)
+            key = str(getattr(collision_object, "id", "")) if collision_object is not None else ""
+            attached_by_id.setdefault(key, []).append(item)
+        position_tolerance = 1e-3
+        orientation_tolerance = 1e-2
+        grouped: dict[str, list] = {}
+        for obj in objects:
+            object_id = str(getattr(obj, "id", "") or "")
+            if not object_id:
+                return "в снимке iiwa_scene обнаружен объект без идентификатора"
+            grouped.setdefault(object_id, []).append(obj)
+        extra_world = sorted(set(world_by_id) - set(grouped) - {""})
+        if extra_world:
+            return (
+                "в Planning Scene MoveIt присутствуют объекты, отсутствующие в снимке "
+                f"iiwa_scene: {', '.join(extra_world)}"
+            )
+        extra_attached = sorted(set(attached_by_id) - set(grouped) - {""})
+        if extra_attached:
+            return (
+                "в Planning Scene MoveIt присутствуют прикреплённые объекты, отсутствующие "
+                f"в снимке iiwa_scene: {', '.join(extra_attached)}"
+            )
+        for object_id in sorted(grouped):
+            group = grouped[object_id]
+            enabled = all(bool(getattr(obj, "collision_enabled", True)) for obj in group)
+            attached_flags = {bool(getattr(obj, "attached", False)) for obj in group}
+            if len(attached_flags) != 1:
+                return (
+                    f"снимок iiwa_scene содержит противоречивые признаки крепления объекта "
+                    f"'{object_id}'"
+                )
+            attached = attached_flags.pop()
+            world_items = world_by_id.get(object_id, [])
+            attached_items = attached_by_id.get(object_id, [])
+            if not enabled:
+                if world_items or attached_items:
+                    return (
+                        f"отключённый объект '{object_id}' присутствует в Planning Scene MoveIt "
+                        f"(world={len(world_items)}, attached={len(attached_items)})"
+                    )
+                continue
+            if attached:
+                if len(group) != 1:
+                    return (
+                        f"прикреплённый объект '{object_id}' должен быть описан одним "
+                        f"примитивом в снимке iiwa_scene, получено {len(group)}"
+                    )
+                if len(attached_items) != 1:
+                    return (
+                        f"ожидался один attached-объект '{object_id}' в Planning Scene MoveIt, "
+                        f"найдено {len(attached_items)}"
+                    )
+                if world_items:
+                    return (
+                        f"для attached-объекта '{object_id}' найден дублирующий world-объект "
+                        "в Planning Scene MoveIt"
+                    )
+                item = attached_items[0]
+                obj = group[0]
+                expected_link = str(getattr(obj, "link_name", "") or "")
+                actual_link = str(getattr(item, "link_name", "") or "")
+                if actual_link != expected_link:
+                    return (
+                        f"attached-объект '{object_id}' прикреплён к ссылке '{actual_link}', "
+                        f"ожидалась '{expected_link}'"
+                    )
+                collision_object = getattr(item, "object", None)
+                actual_pose = getattr(collision_object, "pose", None)
+                expected_pose = getattr(obj, "relative_pose", None)
+                if actual_pose is None or expected_pose is None:
+                    return f"у attached-объекта '{object_id}' отсутствует относительная поза"
+                if len(getattr(collision_object, "primitives", [])) != 1 or len(
+                    getattr(collision_object, "primitive_poses", [])
+                ) != 1:
+                    return (
+                        f"attached-объект '{object_id}' в Planning Scene MoveIt должен "
+                        "содержать ровно один примитив и одну позу"
+                    )
+                shape_ok, shape_reason = self._verify_collision_object_shape(
+                    obj, collision_object
+                )
+                if not shape_ok:
+                    return (
+                        f"attached-объект '{object_id}' в Planning Scene MoveIt не совпадает "
+                        f"по форме: {shape_reason}"
+                    )
+                pos_error, ang_error = utils.pose_error(actual_pose, expected_pose)
+                if pos_error > position_tolerance or ang_error > orientation_tolerance:
+                    return (
+                        f"относительная поза attached-объекта '{object_id}' не совпадает с "
+                        f"iiwa_scene: положение {pos_error:.4f} м, ориентация {ang_error:.4f} рад"
+                    )
+                continue
+            if len(world_items) != 1:
+                return (
+                    f"ожидался один world-объект '{object_id}' в Planning Scene MoveIt, "
+                    f"найдено {len(world_items)}"
+                )
+            if attached_items:
+                return (
+                    f"для world-объекта '{object_id}' найден дублирующий attached-объект "
+                    "в Planning Scene MoveIt"
+                )
+            collision_object = world_items[0]
+            primitives = list(getattr(collision_object, "primitives", []))
+            primitive_poses = list(getattr(collision_object, "primitive_poses", []))
+            if len(primitives) != len(group) or len(primitive_poses) != len(group):
+                return (
+                    f"объект '{object_id}' в Planning Scene MoveIt содержит "
+                    f"{len(primitives)} примитивов и {len(primitive_poses)} поз, "
+                    f"в снимке iiwa_scene — {len(group)}"
+                )
+            if len(group) == 1:
+                obj = group[0]
+                shape_ok, shape_reason = self._verify_collision_object_shape(
+                    obj, collision_object
+                )
+                if not shape_ok:
+                    return (
+                        f"объект '{object_id}' в Planning Scene MoveIt не совпадает по форме: "
+                        f"{shape_reason}"
+                    )
+                expected_pose = getattr(obj, "pose", None)
+                actual_pose = getattr(collision_object, "pose", None)
+                if expected_pose is None or actual_pose is None:
+                    return f"у объекта '{object_id}' отсутствует поза в снимке или Planning Scene"
+                pos_error, ang_error = utils.pose_error(actual_pose, expected_pose)
+                if pos_error > position_tolerance or ang_error > orientation_tolerance:
+                    return (
+                        f"поза объекта '{object_id}' в Planning Scene MoveIt не совпадает со снимком: "
+                        f"положение {pos_error:.4f} м, ориентация {ang_error:.4f} рад"
+                    )
+                continue
+            # Встроенный объект может состоять из нескольких примитивов в одном
+            # CollisionObject: сверяем каждый примитив по форме, размерам и мировой позе.
+            remaining = list(range(len(group)))
+            for primitive_index, primitive in enumerate(primitives):
+                matched_index = None
+                for group_index in remaining:
+                    obj = group[group_index]
+                    if not obj_utils_shape_matches_primitive(obj, primitive):
+                        continue
+                    actual_pose = _composed_collision_pose(
+                        collision_object, primitive_index
+                    )
+                    pos_error, ang_error = utils.pose_error(
+                        actual_pose, getattr(obj, "pose", Pose())
+                    )
+                    if (
+                        pos_error <= position_tolerance
+                        and ang_error <= orientation_tolerance
+                    ):
+                        matched_index = group_index
+                        break
+                if matched_index is None:
+                    return (
+                        f"примитив {primitive_index} встроенного объекта '{object_id}' в "
+                        "Planning Scene MoveIt не совпадает с геометрией и позой снимка "
+                        "iiwa_scene"
+                    )
+                remaining.remove(matched_index)
+        return ""
+
+    def _build_verified_scene_snapshot(
+        self, *, timeout: float = 2.5, strict: bool = True
+    ) -> _VerifiedSceneSnapshot:
+        """Возвращает единый согласованный снимок сцены iiwa_scene и MoveIt."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            remaining = max(0.05, deadline - time.monotonic())
+            snapshot, snapshot_error = self._call_scene_get(timeout=min(1.0, remaining))
+            if snapshot is None:
+                if not strict:
+                    scene_msg, current_q, scene_copy = self._read_local_scene_snapshot()
+                    with self._latest_scene_snapshot_lock:
+                        latest = copy.deepcopy(self._latest_scene_snapshot)
+                    revision = int(
+                        getattr(latest, "revision", self._sim_revision) or 0
+                    )
+                    epoch = int(getattr(latest, "epoch", self._sim_epoch) or 0)
+                    if latest is not None:
+                        static_objects = list(
+                            getattr(latest, "static_objects", []) or []
+                        )
+                        static_ids = {
+                            str(getattr(item, "id", "")) for item in static_objects
+                        }
+                        objects = [
+                            item
+                            for item in getattr(latest, "objects", [])
+                            if str(getattr(item, "id", "")) not in static_ids
+                        ] + static_objects
+                    else:
+                        objects = []
+                    return _VerifiedSceneSnapshot(
+                        scene_msg=scene_msg,
+                        current_q=current_q,
+                        scene_copy=scene_copy,
+                        revision=revision,
+                        epoch=epoch,
+                        objects=objects,
+                        scene_snapshot=latest,
+                    )
+                raise PlanningValidationError(
+                    PlanningCode.SCENE_STATE_UNAVAILABLE,
+                    "Сцена iiwa_scene недоступна для согласования снимка: "
+                    + (snapshot_error or "нет ответа /scene/get_scene"),
+                )
+            revision = int(getattr(snapshot, "revision", 0) or 0)
+            epoch = int(getattr(snapshot, "epoch", 0) or 0)
+            try:
+                scene_msg, current_q, scene_copy = self._read_local_scene_snapshot()
+            except Exception as exc:
+                if time.monotonic() >= deadline:
+                    raise PlanningValidationError(
+                        PlanningCode.SCENE_STATE_UNAVAILABLE,
+                        "Не удалось прочитать Planning Scene MoveIt для согласования сцены: "
+                        + str(exc),
+                    )
+                time.sleep(0.05)
+                continue
+            static_objects = list(getattr(snapshot, "static_objects", []) or [])
+            static_ids = {str(getattr(item, "id", "")) for item in static_objects}
+            objects = [
+                item
+                for item in getattr(snapshot, "objects", [])
+                if str(getattr(item, "id", "")) not in static_ids
+            ] + static_objects
+            mismatch = self._verify_scene_snapshot_objects(objects, scene_msg)
+            if mismatch:
+                if time.monotonic() >= deadline:
+                    raise PlanningValidationError(
+                        PlanningCode.SCENE_STALE,
+                        "Сцена MoveIt не согласована с подтверждённым снимком iiwa_scene "
+                        f"(ревизия {revision}, эпоха {epoch}): {mismatch}. "
+                        "Дождитесь полной сверки сцены и повторите запрос",
+                    )
+                time.sleep(0.05)
+                continue
+            after_remaining = max(0.05, deadline - time.monotonic())
+            snapshot_after, after_error = self._call_scene_get(
+                timeout=min(1.0, after_remaining)
+            )
+            if snapshot_after is None:
+                if not strict:
+                    return _VerifiedSceneSnapshot(
+                        scene_msg=scene_msg,
+                        current_q=current_q,
+                        scene_copy=scene_copy,
+                        revision=revision,
+                        epoch=epoch,
+                        objects=objects,
+                        scene_snapshot=snapshot,
+                    )
+                if time.monotonic() >= deadline:
+                    raise PlanningValidationError(
+                        PlanningCode.SCENE_STATE_UNAVAILABLE,
+                        "Не удалось повторно проверить состояние сцены iiwa_scene: "
+                        + (after_error or "нет ответа /scene/get_scene"),
+                    )
+                time.sleep(0.05)
+                continue
+            after_revision = int(getattr(snapshot_after, "revision", 0) or 0)
+            after_epoch = int(getattr(snapshot_after, "epoch", 0) or 0)
+            if after_revision != revision or after_epoch != epoch:
+                if time.monotonic() >= deadline:
+                    raise PlanningValidationError(
+                        PlanningCode.SCENE_STALE,
+                        "Сцена изменилась во время получения согласованного снимка: "
+                        f"ревизия/эпоха {revision}/{epoch} сменились на "
+                        f"{after_revision}/{after_epoch}; повторите запрос",
+                    )
+                time.sleep(0.05)
+                continue
+            return _VerifiedSceneSnapshot(
+                scene_msg=scene_msg,
+                current_q=current_q,
+                scene_copy=scene_copy,
+                revision=revision,
+                epoch=epoch,
+                objects=objects,
+                scene_snapshot=snapshot,
+            )
 
     def _pose_goal_constraints(self, pose: Pose, frame_id: str, link_name: str, tolerance: float = 1e-3):
         """Строит moveit_msgs/Constraints для цели по позе."""
@@ -722,7 +1379,15 @@ class IiwaMotionServer(Node):
     # Планирование: одиночный запрос
     # ------------------------------------------------------------------
 
-    def _apply_ruckig(self, candidate: PlanCandidate, scene_msg: PlanningSceneMsg, velocity_scale: float, acceleration_scale: float) -> None:
+    def _apply_ruckig(
+        self,
+        candidate: PlanCandidate,
+        scene_msg: PlanningSceneMsg,
+        velocity_scale: float,
+        acceleration_scale: float,
+        revision: int = 0,
+        epoch: int = 0,
+    ) -> None:
         """Вызывает нативный сервис Ruckig и обновляет кандидата."""
         if not candidate.success or len(candidate.trajectory.joint_trajectory.points) < 2:
             return
@@ -735,11 +1400,25 @@ class IiwaMotionServer(Node):
         request.acceleration_scaling_factor = float(acceleration_scale)
         request.mitigate_overshoot = bool(ruckig_profile.get("mitigate_overshoot", True))
         request.overshoot_threshold = float(ruckig_profile.get("overshoot_threshold", 0.01))
+        request.revision = int(revision)
+        request.epoch = int(epoch)
         response, error = self._call_sync("smooth", request, timeout=15.0)
         if error or response is None:
             candidate.success = False
             candidate.code = PlanningCode.RUCKIG_FAILED
             candidate.message = "Сглаживание Ruckig недоступно: " + (error or "нет ответа")
+            candidate.trajectory = RobotTrajectory()
+            return
+        returned_pair = (int(getattr(response, "revision", 0) or 0), int(getattr(response, "epoch", 0) or 0))
+        expected_pair = (int(revision), int(epoch))
+        if returned_pair != expected_pair and (response.success or str(response.code) in ("COLLISION_AFTER_SMOOTHING",)):
+            candidate.success = False
+            candidate.code = PlanningCode.SCENE_STALE
+            candidate.message = (
+                "Ответ сглаживания Ruckig относится к другой версии сцены: "
+                f"запрошена revision/epoch {expected_pair[0]}/{expected_pair[1]}, "
+                f"получена {returned_pair[0]}/{returned_pair[1]}; результат не подтверждён"
+            )
             candidate.trajectory = RobotTrajectory()
             return
         if not response.success:
@@ -753,12 +1432,12 @@ class IiwaMotionServer(Node):
         candidate.code = PlanningCode.OK
         candidate.message = (candidate.message + "; " if candidate.message else "") + response.message
 
-    def _plan_cartesian(self, goal: PlanningGoal, start_q: list[float], scene_msg, velocity_scale, acceleration_scale, smooth_ruckig) -> PlanCandidate:
+    def _plan_cartesian(self, goal: PlanningGoal, start_q: list[float], scene_msg, velocity_scale, acceleration_scale, smooth_ruckig, revision: int = 0, epoch: int = 0) -> PlanCandidate:
         """Планирует Cartesian Path через MoveIt и проверяет долю прохождения."""
         candidate = PlanCandidate()
         candidate.cartesian_fraction = 0.0
-        candidate.revision = self._sim_revision
-        candidate.epoch = self._sim_epoch
+        candidate.revision = int(revision)
+        candidate.epoch = int(epoch)
         profile = self._profile["planning"]
         if not goal.cartesian_poses:
             raise PlanningValidationError(
@@ -831,7 +1510,7 @@ class IiwaMotionServer(Node):
             f"Cartesian Path построен ({points} точек, доля {fraction:.3f} за {elapsed:.3f} с)"
         )
         if smooth_ruckig:
-            self._apply_ruckig(candidate, scene_msg, velocity_scale, acceleration_scale)
+            self._apply_ruckig(candidate, scene_msg, velocity_scale, acceleration_scale, revision, epoch)
         return candidate
 
     def _resolve_sequence_geometry(self, segments, start_pose: Pose, ro, start_state: RobotState):
@@ -911,11 +1590,11 @@ class IiwaMotionServer(Node):
         utils.check_blend_radii_overlap(lengths, radii)
         return resolved, planning_frame
 
-    def _plan_sequence(self, goal: PlanningGoal, start_q: list[float], timeout: float, scene_msg: PlanningSceneMsg, velocity_scale, acceleration_scale, smooth_ruckig) -> PlanCandidate:
+    def _plan_sequence(self, goal: PlanningGoal, start_q: list[float], timeout: float, scene_msg: PlanningSceneMsg, velocity_scale, acceleration_scale, smooth_ruckig, revision: int = 0, epoch: int = 0) -> PlanCandidate:
         """Планирует Motion Sequence реальным Pilz CommandListManager."""
         candidate = PlanCandidate()
-        candidate.revision = self._sim_revision
-        candidate.epoch = self._sim_epoch
+        candidate.revision = int(revision)
+        candidate.epoch = int(epoch)
         with self._monitor.read_only() as ro:
             state = self._make_state(start_q)
             start_pose = self._fk_pose(start_q, self._pose_link)
@@ -1005,7 +1684,7 @@ class IiwaMotionServer(Node):
             f"blending проверен, {elapsed:.3f} с)"
         )
         if smooth_ruckig:
-            self._apply_ruckig(candidate, scene_msg, velocity_scale, acceleration_scale)
+            self._apply_ruckig(candidate, scene_msg, velocity_scale, acceleration_scale, revision, epoch)
         return candidate
 
     def _plan_single(self, request: PlanRequest) -> PlanCandidate:
@@ -1019,11 +1698,18 @@ class IiwaMotionServer(Node):
                 f"Неизвестный тип цели планирования: '{request.goal.type}'",
             )
         self._check_goal_supported(entry, goal_type)
-        self._check_scene_expectation(request.expected_revision, request.expected_epoch)
+        scene_state = self._build_verified_scene_snapshot()
+        self._check_scene_expectation(
+            request.expected_revision, request.expected_epoch, scene_state
+        )
         timeout = self._parse_timeout(request.timeout)
         velocity, acceleration, attempts, planning_time = self._validate_goal_numbers(request.goal)
 
-        scene_msg, current_q, scene_copy = self._build_scene_snapshot()
+        scene_msg = scene_state.scene_msg
+        current_q = scene_state.current_q
+        scene_copy = scene_state.scene_copy
+        scene_revision = int(scene_state.revision)
+        scene_epoch = int(scene_state.epoch)
         start_q = (
             self._joints_from_state_msg(request.start_state)
             if request.has_start_state
@@ -1039,10 +1725,12 @@ class IiwaMotionServer(Node):
                 velocity,
                 acceleration,
                 bool(request.smooth_ruckig),
+                revision=scene_revision,
+                epoch=scene_epoch,
             )
             _set_candidate_base(candidate, entry)
-            candidate.revision = self._sim_revision
-            candidate.epoch = self._sim_epoch
+            candidate.revision = scene_revision
+            candidate.epoch = scene_epoch
             return candidate
         if goal_type == "cartesian_path":
             candidate = self._plan_cartesian(
@@ -1052,16 +1740,18 @@ class IiwaMotionServer(Node):
                 velocity,
                 acceleration,
                 bool(request.smooth_ruckig),
+                revision=scene_revision,
+                epoch=scene_epoch,
             )
             _set_candidate_base(candidate, entry)
-            candidate.revision = self._sim_revision
-            candidate.epoch = self._sim_epoch
+            candidate.revision = scene_revision
+            candidate.epoch = scene_epoch
             return candidate
 
         candidate = PlanCandidate()
         _set_candidate_base(candidate, entry)
-        candidate.revision = self._sim_revision
-        candidate.epoch = self._sim_epoch
+        candidate.revision = scene_revision
+        candidate.epoch = scene_epoch
         candidate.cartesian_fraction = 1.0
         candidate.planning_time = 0.0
         planning_time = min(planning_time, timeout)
@@ -1181,7 +1871,7 @@ class IiwaMotionServer(Node):
             f"План построен планировщиком '{entry.id}' ({points} точек за {elapsed:.3f} с)"
         )
         if request.smooth_ruckig:
-            self._apply_ruckig(candidate, scene_msg, velocity, acceleration)
+            self._apply_ruckig(candidate, scene_msg, velocity, acceleration, scene_revision, scene_epoch)
         return candidate
 
     def _handle_plan_motion(self, request: PlanMotion.Request, response: PlanMotion.Response):
@@ -1323,13 +2013,21 @@ class IiwaMotionServer(Node):
         response.success = False
         response.code = PlanningCode.INVALID_REQUEST
         response.message = "Параллельное планирование не выполнено"
-        response.revision = self._sim_revision
-        response.epoch = self._sim_epoch
+        response.revision = 0
+        response.epoch = 0
         workdir = None
         workers = []
+        scene_state = None
         try:
             registry = self._ensure_registry()
-            self._check_scene_expectation(request.expected_revision, request.expected_epoch)
+            scene_state = self._build_verified_scene_snapshot()
+            scene_revision = int(scene_state.revision)
+            scene_epoch = int(scene_state.epoch)
+            response.revision = scene_revision
+            response.epoch = scene_epoch
+            self._check_scene_expectation(
+                request.expected_revision, request.expected_epoch, scene_state
+            )
             planners = [str(item or "").strip() for item in request.planners]
             if not planners:
                 raise PlanningValidationError(
@@ -1382,7 +2080,8 @@ class IiwaMotionServer(Node):
             else:
                 timeouts = [common_timeout for _ in planners]
 
-            scene_msg, current_q, _ = self._build_scene_snapshot()
+            scene_msg = scene_state.scene_msg
+            current_q = scene_state.current_q
             start_q = (
                 self._joints_from_state_msg(request.start_state)
                 if request.has_start_state
@@ -1569,8 +2268,8 @@ class IiwaMotionServer(Node):
                 }
                 candidate = PlanCandidate()
                 _set_candidate_base(candidate, entry)
-                candidate.revision = self._sim_revision
-                candidate.epoch = self._sim_epoch
+                candidate.revision = scene_revision
+                candidate.epoch = scene_epoch
                 candidate.success = bool(result_data.get("success", False)) and not worker["timed_out"]
                 candidate.code = str(result_data.get("code") or PlanningCode.PLANNING_FAILED)
                 candidate.message = str(result_data.get("message") or "")
@@ -1601,6 +2300,8 @@ class IiwaMotionServer(Node):
                         scene_msg,
                         float(request.goal.velocity_scaling or self._profile["planning"]["velocity_scaling"]),
                         float(request.goal.acceleration_scaling or self._profile["planning"]["acceleration_scaling"]),
+                        scene_revision,
+                        scene_epoch,
                     )
                 if candidate.success:
                     success_count += 1
@@ -1616,14 +2317,17 @@ class IiwaMotionServer(Node):
                 "победитель автоматически не выбирается"
             )
             response.candidates = candidates
-            response.revision = self._sim_revision
-            response.epoch = self._sim_epoch
+            response.revision = scene_revision
+            response.epoch = scene_epoch
         except PlanningValidationError as exc:
             response.success = False
             response.code = exc.code
             response.message = exc.message
             response.candidates = []
         except Exception as exc:
+            self.get_logger().error(
+                f"Внутренняя ошибка параллельного планирования: {exc!r}"
+            )
             response.success = False
             response.code = PlanningCode.PLANNING_FAILED
             response.message = f"Внутренняя ошибка параллельного планирования: {exc}"
@@ -1794,6 +2498,8 @@ class IiwaMotionServer(Node):
         message.trajectory = (
             copy.deepcopy(trajectory) if trajectory is not None else RobotTrajectory()
         )
+        message.revision = int(record.get("revision", 0) or 0)
+        message.epoch = int(record.get("epoch", 0) or 0)
         return message
 
     def _compute_min_clearance(self, scene_msg, trajectory_msg, group_name: str) -> float:
@@ -2131,7 +2837,6 @@ class IiwaMotionServer(Node):
         cancel_event = None
         try:
             registry = self._ensure_registry()
-            self._check_scene_expectation(request.expected_revision, request.expected_epoch)
             profile = self._benchmark_profile
             planners_raw = [str(item or "").strip() for item in request.planners]
             allowed = self._allowed_ids_message(registry)
@@ -2235,7 +2940,14 @@ class IiwaMotionServer(Node):
                         benchmarks.BenchmarkCode.SERIES_EXISTS,
                         f"Серия сравнения планировщиков '{series_id}' уже существует",
                     )
-            scene_msg, current_q, _ = self._build_scene_snapshot()
+            scene_state = self._build_verified_scene_snapshot()
+            self._check_scene_expectation(
+                request.expected_revision, request.expected_epoch, scene_state
+            )
+            scene_revision = int(scene_state.revision)
+            scene_epoch = int(scene_state.epoch)
+            scene_msg = scene_state.scene_msg
+            current_q = scene_state.current_q
             start_q = (
                 self._joints_from_state_msg(request.start_state)
                 if request.has_start_state
@@ -2297,8 +3009,8 @@ class IiwaMotionServer(Node):
                 planning_attempts=attempts,
                 smooth_ruckig=False,
                 discretization=discretization,
-                revision=self._sim_revision,
-                epoch=self._sim_epoch,
+                revision=scene_revision,
+                epoch=scene_epoch,
                 digest=digest,
             )
             workdir = Path(tempfile.mkdtemp(prefix="iiwa_benchmark_", dir="/tmp"))
@@ -2335,6 +3047,8 @@ class IiwaMotionServer(Node):
                             timeout_s=timeout,
                             metrics=metrics,
                             has_trajectory=False,
+                            revision=scene_revision,
+                            epoch=scene_epoch,
                         )
                         run_records.append(record)
                         run_messages.append(self._benchmark_run_message(record, None))
@@ -2373,12 +3087,26 @@ class IiwaMotionServer(Node):
                         retime_request.path_tolerance = float(
                             profile.get("path_tolerance_rad", 0.00001)
                         )
+                        retime_request.revision = int(scene_revision)
+                        retime_request.epoch = int(scene_epoch)
                         retime_response, retime_error = self._call_sync(
                             "retime", retime_request, timeout=max(20.0, timeout + 15.0)
                         )
-                        if retime_error or retime_response is None or not retime_response.success:
+                        pair_mismatch = (
+                            retime_response is not None
+                            and bool(retime_response.success)
+                            and (
+                                int(retime_response.revision) != int(scene_revision)
+                                or int(retime_response.epoch) != int(scene_epoch)
+                            )
+                        )
+                        if retime_error or retime_response is None or not retime_response.success or pair_mismatch:
                             outcome = benchmarks.BenchmarkCode.OUTCOME_FAILED
-                            code = benchmarks.BenchmarkCode.PARAMETRIZATION_FAILED
+                            code = (
+                                PlanningCode.SCENE_STALE
+                                if pair_mismatch
+                                else benchmarks.BenchmarkCode.PARAMETRIZATION_FAILED
+                            )
                             detail = (
                                 retime_error
                                 or (
@@ -2432,6 +3160,8 @@ class IiwaMotionServer(Node):
                         metrics=metrics,
                         has_trajectory=has_trajectory,
                         trajectory_waypoint_count=point_count,
+                        revision=scene_revision,
+                        epoch=scene_epoch,
                     )
                     run_records.append(record)
                     run_messages.append(
@@ -2672,10 +3402,14 @@ class IiwaMotionServer(Node):
                         benchmarks.BenchmarkCode.SERIES_EXISTS,
                         f"Серия сравнения планировщиков '{series_id}' уже существует",
                     )
+            scene_state = self._build_verified_scene_snapshot(timeout=3.0)
+            scene_msg = scene_state.scene_msg
+            scene_revision = int(scene_state.revision)
+            scene_epoch = int(scene_state.epoch)
             if request.parametrize:
                 retime_request = RetimeTrajectory.Request()
                 retime_request.trajectory = copy.deepcopy(request.trajectory)
-                retime_request.planning_scene = copy.deepcopy(request.planning_scene)
+                retime_request.planning_scene = copy.deepcopy(scene_msg)
                 retime_request.group_name = group_name
                 retime_request.velocity_scaling_factor = float(profile["velocity_scaling"])
                 retime_request.acceleration_scaling_factor = float(profile["acceleration_scaling"])
@@ -2684,15 +3418,29 @@ class IiwaMotionServer(Node):
                 retime_request.path_tolerance = float(
                     profile.get("path_tolerance_rad", 0.00001)
                 )
+                retime_request.revision = int(scene_revision)
+                retime_request.epoch = int(scene_epoch)
                 retime_response, retime_error = self._call_sync(
                     "retime", retime_request, timeout=30.0
                 )
-                if retime_error or retime_response is None or not retime_response.success:
-                    detail = retime_error or (
-                        retime_response.message if retime_response is not None else "нет ответа"
+                pair_mismatch = (
+                    retime_response is not None
+                    and bool(retime_response.success)
+                    and (
+                        int(retime_response.revision) != int(scene_revision)
+                        or int(retime_response.epoch) != int(scene_epoch)
+                    )
+                )
+                if retime_error or retime_response is None or not retime_response.success or pair_mismatch:
+                    detail = (
+                        "ответ относится к другой версии снимка"
+                        if pair_mismatch
+                        else retime_error or (
+                            retime_response.message if retime_response is not None else "нет ответа"
+                        )
                     )
                     raise benchmarks.BenchmarkError(
-                        benchmarks.BenchmarkCode.PARAMETRIZATION_FAILED,
+                        PlanningCode.SCENE_STALE if pair_mismatch else benchmarks.BenchmarkCode.PARAMETRIZATION_FAILED,
                         f"Не удалось перепараметризовать траекторию Ruckig: {detail}",
                     )
                 normalized = retime_response.trajectory
@@ -2713,9 +3461,14 @@ class IiwaMotionServer(Node):
                 parametrization = "fixed_samples"
                 velocity_scaling = 1.0
                 acceleration_scaling = 1.0
+            # Итоговая проверка траектории учитывает включённые препятствия
+            # подтверждённого снимка сцены в обоих режимах параметризации.
+            self._validate_analyzed_trajectory(
+                normalized, scene_msg, group_name, scene_revision, scene_epoch
+            )
             samples = benchmarks.parse_trajectory_samples(normalized)
             clearance = self._compute_min_clearance(
-                request.planning_scene, normalized, profile["clearance_group"]
+                scene_msg, normalized, profile["clearance_group"]
             )
             elapsed = time.monotonic() - started
             if elapsed <= 0.0:
@@ -2768,7 +3521,7 @@ class IiwaMotionServer(Node):
                 created_at=created_at_dict,
                 group_name=group_name,
                 pose_link=self._pose_link,
-                scene_msg=request.planning_scene,
+                scene_msg=scene_msg,
                 start_joints=first_positions,
                 goal=request.goal,
                 moveit_version=registry.moveit_version,
@@ -2783,8 +3536,8 @@ class IiwaMotionServer(Node):
                 planning_attempts=1,
                 smooth_ruckig=False,
                 discretization=discretization,
-                revision=self._sim_revision,
-                epoch=self._sim_epoch,
+                revision=scene_revision,
+                epoch=scene_epoch,
             )
             point_count = len(normalized.joint_trajectory.points)
             record = benchmarks.make_run_record(
@@ -2802,6 +3555,8 @@ class IiwaMotionServer(Node):
                 metrics=metrics,
                 has_trajectory=True,
                 trajectory_waypoint_count=point_count,
+                revision=scene_revision,
+                epoch=scene_epoch,
             )
             payload = benchmarks.make_series_payload(
                 series_id=series_id,
@@ -2813,7 +3568,7 @@ class IiwaMotionServer(Node):
             series_message = self._benchmark_series_message(
                 payload=payload,
                 created_at=created_at,
-                scene_msg=request.planning_scene,
+                scene_msg=scene_msg,
                 start_q=first_positions,
                 goal=request.goal,
                 selected_entries=[reference_info],
@@ -2874,16 +3629,22 @@ class IiwaMotionServer(Node):
                     f"Неизвестная ссылка '{link}': {exc}",
                 )
             matrix = utils.pose_to_matrix(pose)
+            snapshot = (
+                self._build_verified_scene_snapshot(timeout=3.0)
+                if request.check_collisions
+                else None
+            )
             with self._monitor.read_only() as ro:
                 planning_frame = str(ro.planning_frame or "world")
                 if frame != planning_frame:
                     world_from_frame = self._world_from_frame(ro, state, frame)
                     matrix = utils.invert_transform(world_from_frame) @ matrix
-                collision_free = (
-                    not self._check_state_collision(ro, state)
-                    if request.check_collisions
-                    else True
+            if snapshot is not None:
+                collision_free = not self._check_state_collision(
+                    snapshot.scene_copy, state
                 )
+            else:
+                collision_free = True
             _, min_singular, condition, singular = self._jacobian_metrics(state, link)
             response.success = True
             response.code = PlanningCode.STATE_COLLISION if not collision_free else PlanningCode.OK
@@ -2899,8 +3660,8 @@ class IiwaMotionServer(Node):
             response.min_singular_value = float(min_singular)
             response.condition_number = float(condition)
             response.singular = bool(singular)
-            response.revision = self._sim_revision
-            response.epoch = self._sim_epoch
+            response.revision = int(snapshot.revision) if snapshot is not None else 0
+            response.epoch = int(snapshot.epoch) if snapshot is not None else 0
         except PlanningValidationError as exc:
             response.success = False
             response.code = exc.code
@@ -2929,6 +3690,11 @@ class IiwaMotionServer(Node):
                     f"Недопустимый таймаут решения ИК: {timeout}",
                 )
             state = self._make_state(seed)
+            snapshot = (
+                self._build_verified_scene_snapshot(timeout=3.0)
+                if request.check_collisions
+                else None
+            )
             with self._monitor.read_only() as ro:
                 planning_frame = str(ro.planning_frame or "world")
                 target_pose = self._pose_to_world(request.target_pose, ro, state)
@@ -2950,8 +3716,8 @@ class IiwaMotionServer(Node):
                         f"Цель недостижима: обратная кинематика не нашла решения для '{link}' "
                         f"за {timeout:.3f} с"
                     )
-                    response.revision = self._sim_revision
-                    response.epoch = self._sim_epoch
+                    response.revision = int(snapshot.revision) if snapshot is not None else 0
+                    response.epoch = int(snapshot.epoch) if snapshot is not None else 0
                     return response
                 solver_state.update()
                 solution = utils.check_joint_vector(
@@ -2961,8 +3727,8 @@ class IiwaMotionServer(Node):
                 position_error, orientation_error = utils.pose_error(fk_pose, target_pose)
                 _, min_singular, condition, singular = self._jacobian_metrics(solver_state, link)
                 colliding = (
-                    self._check_state_collision(ro, solver_state)
-                    if request.check_collisions
+                    self._check_state_collision(snapshot.scene_copy, solver_state)
+                    if request.check_collisions and snapshot is not None
                     else False
                 )
             max_position = float(self._profile["kinematics"].get("max_position_error", 0.001))
@@ -2978,8 +3744,8 @@ class IiwaMotionServer(Node):
             response.singular = bool(singular)
             response.collision_free = not bool(colliding)
             response.reachable = True
-            response.revision = self._sim_revision
-            response.epoch = self._sim_epoch
+            response.revision = int(snapshot.revision) if snapshot is not None else 0
+            response.epoch = int(snapshot.epoch) if snapshot is not None else 0
             if colliding:
                 response.success = False
                 response.code = PlanningCode.IK_COLLISION
@@ -3107,9 +3873,10 @@ class IiwaMotionServer(Node):
             matrix, min_singular, condition, singular = self._jacobian_metrics(state, self._pose_link)
             singular = bool(min_singular < threshold)
             colliding = False
-            with self._monitor.read_only() as ro:
-                if request.check_collisions:
-                    colliding = self._check_state_collision(ro, state)
+            snapshot = None
+            if request.check_collisions:
+                snapshot = self._build_verified_scene_snapshot(timeout=3.0)
+                colliding = self._check_state_collision(snapshot.scene_copy, state)
             collision_free = not colliding
             valid = bool(within_limits and collision_free and not singular)
             response.success = True
@@ -3119,8 +3886,8 @@ class IiwaMotionServer(Node):
             response.singular = bool(singular)
             response.min_singular_value = float(min_singular)
             response.condition_number = float(condition)
-            response.revision = self._sim_revision
-            response.epoch = self._sim_epoch
+            response.revision = int(snapshot.revision) if snapshot is not None else 0
+            response.epoch = int(snapshot.epoch) if snapshot is not None else 0
             if not within_limits:
                 response.code = PlanningCode.LIMIT_VIOLATION_STATE
                 response.message = "Состояние выходит за допустимые границы суставов"
@@ -3153,6 +3920,76 @@ class IiwaMotionServer(Node):
     # Совместимые действия движения
     # ------------------------------------------------------------------
 
+    def _verify_scene_version_before_execute(self, scene_state):
+        """Повторно сверяет revision/epoch сцены перед отправкой траектории исполнителю."""
+        try:
+            current = self._build_verified_scene_snapshot(timeout=3.0)
+        except PlanningValidationError as exc:
+            return (
+                False,
+                exc.code,
+                "Не удалось подтвердить актуальность сцены перед исполнением: "
+                + exc.message
+                + "; траектория не отправлена исполнителю, выполните новое планирование",
+            )
+        if int(current.epoch) != int(scene_state.epoch):
+            return (
+                False,
+                PlanningCode.STALE_SCENE_EPOCH,
+                f"Эпоха мира изменилась после планирования с {int(scene_state.epoch)} "
+                f"на {int(current.epoch)}; требуется перепланирование, "
+                "траектория не отправлена исполнителю",
+            )
+        if int(current.revision) != int(scene_state.revision):
+            return (
+                False,
+                PlanningCode.STALE_SCENE_REVISION,
+                f"Ревизия сцены изменилась после планирования с "
+                f"{int(scene_state.revision)} на {int(current.revision)}; "
+                "требуется перепланирование, траектория не отправлена исполнителю",
+            )
+        return True, PlanningCode.OK, ""
+
+    def _validate_analyzed_trajectory(
+        self,
+        trajectory,
+        scene_msg,
+        group_name: str,
+        revision: int = 0,
+        epoch: int = 0,
+    ):
+        """Проверяет структуру, лимиты и коллизии контрольной траектории."""
+        request = ValidateTrajectory.Request()
+        request.trajectory = copy.deepcopy(trajectory)
+        request.planning_scene = copy.deepcopy(scene_msg)
+        request.group_name = str(group_name)
+        request.revision = int(revision)
+        request.epoch = int(epoch)
+        response, error = self._call_sync("validate_trajectory", request, timeout=30.0)
+        if error or response is None:
+            raise PlanningValidationError(
+                PlanningCode.SCENE_STATE_UNAVAILABLE,
+                "Сервис проверки траектории недоступен: " + (error or "нет ответа"),
+            )
+        returned_pair = (int(getattr(response, "revision", 0) or 0), int(getattr(response, "epoch", 0) or 0))
+        expected_pair = (int(revision), int(epoch))
+        if returned_pair != expected_pair and (
+            bool(response.success) or bool(response.collision) or str(response.code) == "COLLISION"
+        ):
+            raise PlanningValidationError(
+                PlanningCode.SCENE_STALE,
+                "Ответ проверки траектории относится к другой версии сцены: "
+                f"запрошена revision/epoch {expected_pair[0]}/{expected_pair[1]}, "
+                f"получена {returned_pair[0]}/{returned_pair[1]}",
+            )
+        if not bool(response.success):
+            code = str(response.code or benchmarks.BenchmarkCode.INVALID_TRAJECTORY)
+            message = str(response.message or "Траектория не прошла проверку")
+            if not any("\u0400" <= ch <= "\u04ff" for ch in message):
+                message = "Траектория не прошла проверку: " + message
+            raise PlanningValidationError(code, message)
+        return response
+
     def _finish_action(self, goal_handle, result, ok, msg, code: str = ""):
         result.success = bool(ok)
         result.message = msg
@@ -3166,43 +4003,6 @@ class IiwaMotionServer(Node):
             self.get_logger().error(msg)
             goal_handle.abort()
         return result
-
-    def _plan_and_execute(self, plan_params: PlanRequestParameters, goal_handle, plan_only: bool = False):
-        """Планирует траекторию и при необходимости выполняет её."""
-        with self._plan_lock:
-            self._arm.set_path_constraints(Constraints())
-            plan_result = self._arm.plan(single_plan_parameters=plan_params)
-        if not plan_result:
-            return False, "Планирование не удалось: поза недостижима, в коллизии или запрос некорректен", PlanningCode.PLANNING_FAILED
-        if goal_handle.is_cancel_requested:
-            return None, "canceled", "CANCELED"
-        if plan_only:
-            return True, "План построен без отправки контроллеру", PlanningCode.OK
-
-        done = threading.Event()
-        failed = threading.Event()
-
-        def do_execute():
-            try:
-                self._moveit.execute(plan_result.trajectory, controllers=[])
-            except Exception as exc:
-                self.get_logger().error(f"Ошибка выполнения траектории: {exc}")
-                failed.set()
-            finally:
-                done.set()
-
-        threading.Thread(target=do_execute, daemon=True).start()
-        while not done.wait(timeout=0.05):
-            if goal_handle.is_cancel_requested:
-                try:
-                    self._moveit.get_trajectory_execution_manager().stop_execution()
-                except Exception:
-                    pass
-                done.wait()
-                return None, "canceled", "CANCELED"
-        if failed.is_set():
-            return False, "Выполнение траектории завершилось ошибкой", PlanningCode.PLANNING_FAILED
-        return True, "Движение выполнено успешно", PlanningCode.OK
 
     def _execute_pose(self, goal_handle):
         req = goal_handle.request
@@ -3233,13 +4033,26 @@ class IiwaMotionServer(Node):
         plan_time = float(req.planning_time or 0.0)
         if plan_time <= 0.0:
             plan_time = float(self._profile["planning"]["planning_time"])
+        try:
+            scene_state = self._build_verified_scene_snapshot(timeout=3.0)
+        except PlanningValidationError as exc:
+            return self._finish_action(
+                goal_handle,
+                result,
+                False,
+                f"Планирование отклонено: {exc.message}",
+                exc.code,
+            )
         with self._plan_lock:
             self._arm.set_start_state_to_current_state()
             self._arm.set_goal_state(pose_stamped_msg=pose, pose_link=self._pose_link)
             plan_params = self._make_plan_params(
                 entry.pipeline, entry.planner_id, plan_time, velocity_scale
             )
-            plan_result = self._arm.plan(single_plan_parameters=plan_params)
+            plan_result = self._arm.plan(
+                single_plan_parameters=plan_params,
+                planning_scene=scene_state.scene_copy,
+            )
         if not plan_result:
             return self._finish_action(
                 goal_handle,
@@ -3252,6 +4065,9 @@ class IiwaMotionServer(Node):
             return self._finish_action(
                 goal_handle, result, True, "План построен без отправки контроллеру", PlanningCode.OK
             )
+        ok, code, message = self._verify_scene_version_before_execute(scene_state)
+        if not ok:
+            return self._finish_action(goal_handle, result, False, message, code)
         done = threading.Event()
         failed = threading.Event()
 
@@ -3302,6 +4118,16 @@ class IiwaMotionServer(Node):
         plan_time = float(req.planning_time or 0.0)
         if plan_time <= 0.0:
             plan_time = float(self._profile["planning"]["planning_time"])
+        try:
+            scene_state = self._build_verified_scene_snapshot(timeout=3.0)
+        except PlanningValidationError as exc:
+            return self._finish_action(
+                goal_handle,
+                result,
+                False,
+                f"Планирование отклонено: {exc.message}",
+                exc.code,
+            )
         with self._plan_lock:
             self._arm.set_start_state_to_current_state()
             self._arm.set_goal_state(robot_state=goal_state)
@@ -3309,7 +4135,10 @@ class IiwaMotionServer(Node):
             plan_params = self._make_plan_params(
                 entry.pipeline, entry.planner_id, plan_time, velocity_scale
             )
-            plan_result = self._arm.plan(single_plan_parameters=plan_params)
+            plan_result = self._arm.plan(
+                single_plan_parameters=plan_params,
+                planning_scene=scene_state.scene_copy,
+            )
         if not plan_result:
             return self._finish_action(
                 goal_handle,
@@ -3322,6 +4151,9 @@ class IiwaMotionServer(Node):
             return self._finish_action(
                 goal_handle, result, True, "План построен без отправки контроллеру", PlanningCode.OK
             )
+        ok, code, message = self._verify_scene_version_before_execute(scene_state)
+        if not ok:
+            return self._finish_action(goal_handle, result, False, message, code)
         done = threading.Event()
         failed = threading.Event()
 
@@ -3371,6 +4203,14 @@ class IiwaMotionServer(Node):
         plan_time = float(request.planning_time or 0.0)
         if plan_time <= 0.0:
             plan_time = float(self._profile["planning"]["planning_time"])
+        try:
+            scene_state = self._build_verified_scene_snapshot(timeout=3.0)
+        except PlanningValidationError as exc:
+            response.success = False
+            response.code = exc.code
+            response.message = f"Планирование отклонено: {exc.message}"
+            self.get_logger().error(response.message)
+            return response
         with self._plan_lock:
             self._arm.set_start_state_to_current_state()
             try:
@@ -3385,7 +4225,10 @@ class IiwaMotionServer(Node):
             plan_params = self._make_plan_params(
                 entry.pipeline, entry.planner_id, plan_time, velocity_scale, accel_scale
             )
-            plan_result = self._arm.plan(single_plan_parameters=plan_params)
+            plan_result = self._arm.plan(
+                single_plan_parameters=plan_params,
+                planning_scene=scene_state.scene_copy,
+            )
         if not plan_result:
             response.success = False
             response.code = PlanningCode.PLANNING_FAILED
@@ -3396,6 +4239,13 @@ class IiwaMotionServer(Node):
             response.success = True
             response.code = PlanningCode.OK
             response.message = f"План для '{name}' построен без отправки контроллеру"
+            return response
+        ok, code, message = self._verify_scene_version_before_execute(scene_state)
+        if not ok:
+            response.success = False
+            response.code = code
+            response.message = message
+            self.get_logger().error(message)
             return response
         exec_result = self._moveit.execute(plan_result.trajectory, controllers=[])
         if exec_result:
@@ -3411,19 +4261,27 @@ class IiwaMotionServer(Node):
         return response
 
     def _handle_scene_snapshot(self, request: GetSceneSnapshot.Request, response: GetSceneSnapshot.Response):
-        """Возвращает снимок планирующей сцены и её ревизию/эпоху для Motion Manager."""
+        """Возвращает согласованный снимок Planning Scene и версию iiwa_scene."""
         try:
-            scene_msg, _current_q, _scene_copy = self._build_scene_snapshot()
+            scene_state = self._build_verified_scene_snapshot()
             response.success = True
             response.code = PlanningCode.OK
-            response.message = "Снимок планирующей сцены получен"
-            response.revision = int(self._sim_revision)
-            response.epoch = int(self._sim_epoch)
-            response.scene = scene_msg
+            response.message = "Согласованный снимок планирующей сцены получен"
+            response.revision = int(scene_state.revision)
+            response.epoch = int(scene_state.epoch)
+            response.scene = copy.deepcopy(scene_state.scene_msg)
+        except PlanningValidationError as exc:
+            response.success = False
+            response.code = exc.code
+            response.message = exc.message
+            response.revision = 0
+            response.epoch = 0
         except Exception as exc:
             response.success = False
             response.code = PlanningCode.SCENE_STATE_UNAVAILABLE
             response.message = f"Не удалось получить снимок планирующей сцены: {exc}"
+            response.revision = 0
+            response.epoch = 0
         return response
 
     def _handle_stop(self, request: Trigger.Request, response: Trigger.Response):

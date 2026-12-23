@@ -13,7 +13,7 @@ float64[7] start_joints
 # Ревизия сцены на момент планирования
 uint32 revision
 # Эпоха мира на момент планирования
-uint32 epoch
+uint64 epoch
 # Отпечаток инструмента и его конфигурации
 string tool_fingerprint
 # Имя активного инструмента

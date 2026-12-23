@@ -29,7 +29,7 @@ string tool_fingerprint
 # Ревизия сцены
 uint32 revision
 # Эпоха мира
-uint32 epoch
+uint64 epoch
 # Счётчик реально принятых приводом команд движения во внутреннем контуре
 uint64 drive_command_count
 # Число задач в таблице

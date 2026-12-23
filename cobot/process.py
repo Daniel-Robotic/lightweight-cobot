@@ -547,11 +547,3 @@ def wait_port_free(host: str, port: int, timeout: float = 5.0) -> bool:
         time.sleep(0.05)
     return port_is_free(host, port)
 
-
-def port_accepts_connections(host: str, port: int, timeout: float = 0.2) -> bool:
-    """Проверяет, принимает ли кто-либо соединения на порту."""
-    try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
-            return True
-    except OSError:
-        return False

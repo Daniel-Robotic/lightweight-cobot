@@ -28,19 +28,6 @@ def _parse_joint_limits_data(data: dict) -> tuple[list[str], list[tuple[float, f
     return names, limits
 
 
-def load_joint_names(
-    path: str | None = None,
-    package: str = "iiwa_config",
-    relative: str = "config/moveit/joint_limits.yaml",
-) -> list[str]:
-    """Возвращает упорядоченный список имён суставов из joint_limits.yaml."""
-    resolved = Path(path) if path else resolve_package_path(package, relative)
-    with open(resolved) as f:
-        data = yaml.safe_load(f)
-    names, _ = _parse_joint_limits_data(data)
-    return names
-
-
 def load_joint_limits(
     path: str | None = None,
     package: str = "iiwa_config",
