@@ -118,7 +118,9 @@ from iiwa_planning.experiments import artifacts as experiment_artifacts
 from iiwa_planning.experiments import coordinator as experiment_coordinator
 from iiwa_planning.experiments import export as experiment_export
 from iiwa_planning.experiments import geometry as experiment_geometry
+from iiwa_planning.experiments import motion as experiment_motion
 from iiwa_planning.experiments import metrics as experiment_metrics
+from iiwa_planning.experiments import swept_volume as experiment_swept_volume
 from iiwa_planning.experiments import parameters as experiment_parameters
 from iiwa_planning.experiments import plan as experiment_plan
 from iiwa_planning.experiments import replay as experiment_replay
@@ -3823,6 +3825,36 @@ class IiwaMotionServer(Node):
                         "available": True,
                     }
                 )
+        # Идентичность коллизионных ресурсов самой модели робота и инструмента.
+        try:
+            if self.has_parameter("robot_description"):
+                import xml.etree.ElementTree as ET
+
+                urdf = str(self.get_parameter("robot_description").value or "")
+                if urdf:
+                    root = ET.fromstring(urdf)
+                    seen: set[str] = set()
+                    for mesh in root.iter("mesh"):
+                        filename = str(mesh.get("filename") or "")
+                        if not filename or filename in seen:
+                            continue
+                        seen.add(filename)
+                        entry = {
+                            "name": f"robot_mesh_{Path(filename).name}",
+                            "uri": filename,
+                            "available": False,
+                            "reason": "ресурс геометрии модели недоступен",
+                        }
+                        try:
+                            path = experiment_swept_volume._resolve_resource_path(filename)
+                            entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                            entry["available"] = True
+                            entry.pop("reason", None)
+                        except Exception as exc:
+                            entry["reason"] = self._sanitize_server_text(str(exc))
+                        resources.append(entry)
+        except Exception:
+            pass
         return resources
 
     def _capture_current_snapshot(self, request_payload: dict, scene_state=None):
@@ -4203,6 +4235,24 @@ class IiwaMotionServer(Node):
                 manipulability = float(result.manipulability)
                 distance = float(result.min_distance)
                 pose = result.tcp_pose
+                elbow_raw = getattr(result, "elbow_position", None)
+                if elbow_raw is not None:
+                    elbow_position = [
+                        float(getattr(elbow_raw, "x", 0.0)),
+                        float(getattr(elbow_raw, "y", 0.0)),
+                        float(getattr(elbow_raw, "z", 0.0)),
+                    ]
+                else:
+                    elbow_position = None
+                link_names = [str(item) for item in list(getattr(result, "link_names", []) or [])]
+                raw_transforms = [float(value) for value in list(getattr(result, "link_transforms", []) or [])]
+                link_transforms: dict = {}
+                if link_names and len(raw_transforms) >= len(link_names) * 16:
+                    for link_index, link_name in enumerate(link_names):
+                        matrix_values = raw_transforms[link_index * 16:(link_index + 1) * 16]
+                        link_transforms[link_name] = [
+                            matrix_values[row * 4:(row + 1) * 4] for row in range(4)
+                        ]
                 results.append(
                     {
                         "tcp_position": [
@@ -4216,6 +4266,8 @@ class IiwaMotionServer(Node):
                             "z": float(pose.orientation.z),
                             "w": float(pose.orientation.w),
                         },
+                        "elbow_position_m": elbow_position,
+                        "link_transforms": link_transforms,
                         "jacobian": matrix,
                         "singular_values": [
                             float(value) for value in list(result.singular_values)
@@ -4240,21 +4292,49 @@ class IiwaMotionServer(Node):
             chunk_size=int(settings["chunk_size"]),
             frame_id=str(settings["frame_id"]),
         )
+        robot_info = snapshot.get("robot") if isinstance(snapshot, dict) else None
+        resources_info = copy.deepcopy(snapshot.get("geometry_resources") if isinstance(snapshot, dict) else []) or []
+        model_metadata = {}
+        if isinstance(robot_info, dict) and robot_info.get("urdf"):
+            model_metadata = {
+                "urdf": str(robot_info.get("urdf") or ""),
+                "model_sha256": str(
+                    robot_info.get("urdf_sha256")
+                    or (snapshot.get("checksum") if isinstance(snapshot, dict) else "")
+                    or ""
+                ),
+                "joint_names": [f"joint{i}" for i in range(1, 8)],
+                "tool_identity": copy.deepcopy(
+                    (snapshot.get("tool") if isinstance(snapshot, dict) else None) or {}
+                ),
+                "resources": resources_info,
+                "trusted": True,
+                "model_name": str(robot_info.get("model_name") or "iiwa"),
+            }
         metadata = {
             "status": "ok",
             "method": (
-                "локальная копия снимка: FK, якобиан TCP 6×7 и расстояния "
-                "столкновений в planning_native"
+                "локальная копия снимка: FK, якобиан TCP 6×7, положение joint4 и "
+                "преобразования подвижных тел; расстояния столкновений в planning_native"
             ),
             "frame_id": str(settings["frame_id"]),
             "link_name": str(settings["link_name"]),
             "snapshot_id": snapshot_id,
+            "reference_joint": "joint4",
             "characteristic_length_m": float(settings["characteristic_length_m"]),
             "rank_tolerance": float(settings["rank_tolerance"]),
             "chunk_size": int(settings["chunk_size"]),
             "point_count": len(batch["evaluations"]),
             "local_snapshot": bool(batch["local_snapshot"]),
             "visually_unchanged_scene": bool(batch["visually_unchanged_scene"]),
+            "model": model_metadata,
+            "model_identity": model_metadata.get("model_sha256"),
+            "tool_identity": copy.deepcopy(model_metadata.get("tool_identity") or {}),
+            "geometry_resources": resources_info,
+            "missing_resources": copy.deepcopy(
+                snapshot.get("missing_resources") if isinstance(snapshot, dict) else []
+            ) or [],
+            "processing_version": experiment_motion.MOTION_VERSION,
         }
         return batch["evaluations"], metadata
 
@@ -4275,6 +4355,8 @@ class IiwaMotionServer(Node):
         for point, evaluation in zip(points, evaluations):
             point["tcp_position"] = copy.deepcopy(evaluation["tcp_position"])
             point["tcp_orientation"] = copy.deepcopy(evaluation["tcp_orientation"])
+            if evaluation.get("elbow_position_m") is not None:
+                point["elbow_position_m"] = list(evaluation["elbow_position_m"])
             point["jacobian"] = copy.deepcopy(evaluation["jacobian"])
             point["singularities"] = {
                 "singular_values": copy.deepcopy(evaluation["singular_values"]),
@@ -4294,6 +4376,16 @@ class IiwaMotionServer(Node):
         record["has_tcp"] = True
         record["has_jacobian"] = True
         record["has_clearance"] = True
+        # Единый вычислитель метрик версии: тот же, что используется анализом источников.
+        frame_id = str(metadata.get("frame_id") or "world")
+        record["motion_metrics"] = experiment_motion.compute_motion_metrics(
+            points,
+            {"frame_id": frame_id},
+            version=str(record.get("version") or "raw"),
+            frame_id=frame_id,
+            processing_version=str(metadata.get("processing_version") or experiment_motion.MOTION_VERSION),
+            geometry_metadata=metadata,
+        )
         return record
 
     def _experiment_geometry_summary(self, record: dict) -> dict:
@@ -4334,6 +4426,14 @@ class IiwaMotionServer(Node):
         clearance["self_collisions"]["collision_detected"] = any(
             point.get("self_collision") is True for point in points
         )
+        motion_block = experiment_motion.compute_motion_metrics(
+            points,
+            {},
+            version=str(record.get("version") or "raw"),
+            frame_id=frame_id,
+            processing_version=str(geometry_meta.get("processing_version") or experiment_motion.MOTION_VERSION),
+            geometry_metadata=geometry_meta,
+        )
         return experiment_trajectory.generic_message_to_dict(
             {
                 "available": True,
@@ -4343,6 +4443,7 @@ class IiwaMotionServer(Node):
                 "tcp": tcp,
                 "singularities": singularities,
                 "clearance": clearance,
+                "motion_metrics": motion_block,
             }
         )
 
@@ -4798,6 +4899,10 @@ class IiwaMotionServer(Node):
                             "metrics": metrics,
                             "clearance_m": clearance,
                             "geometry": geometry_comparison,
+                            "motion_metrics": {
+                                "raw": copy.deepcopy(raw_record.get("motion_metrics")),
+                                "normalized": copy.deepcopy(normalized_record.get("motion_metrics")),
+                            },
                         }
                     )
             else:

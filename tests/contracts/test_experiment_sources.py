@@ -324,3 +324,149 @@ def test_rviz_config_has_separate_replay_trajectory_and_tcp_marker_displays():
     ]
     assert motion
     assert (motion[0].get("Planned Path") or {}).get("Trajectory Topic") == "/display_planned_path"
+
+
+def test_import_tcp_only_no_model_no_orientation_gap_and_normalized_units(tmp_path):
+    from iiwa_planning.experiments.analysis import analyze
+
+    def tcp_json(points, *, length_unit="м", order="xyzw"):
+        return json.dumps(
+            {
+                "schema": "trajectory-v1",
+                "units": {
+                    "position": "рад",
+                    "velocity": "рад/с",
+                    "acceleration": "рад/с^2",
+                    "time": "с",
+                    "length": length_unit,
+                },
+                "quaternion_order": order,
+                "points": points,
+            },
+            ensure_ascii=False,
+        )
+
+    store = ExperimentStore(tmp_path / "store_channels")
+    # Четыре точки только с положениями TCP, без ориентаций, модели и сцены.
+    points = [
+        {
+            "time_from_start": {
+                "sec": int(t),
+                "nanosec": int(round((t - int(t)) * 1e9)),
+            },
+            "positions": [0.0] * 7,
+            "tcp_position": [0.1 * t ** 3, -0.2 * t ** 3, t * t],
+        }
+        for t in (0.0, 0.1, 0.3, 0.6)
+    ]
+    source = create_source(store, tcp_json(points), analysis_scene=None)
+    saved = parse_saved_source(source)
+    assert saved["channels"]["tcp_positions"][1] == pytest.approx([0.0001, -0.0002, 0.01])
+    result = analyze([source["source_id"]], {}, store=store)
+    rows = {(row["trajectory_version"], row["metric"]): row for row in result["tables"]["motion_metrics"]}
+    jerk = rows[("raw", "tcp_linear_jerk_peak_m_s3")]
+    assert jerk["available"] is True
+    assert jerk["value"] == pytest.approx(math.hypot(0.6, 1.2), abs=1e-8)
+    assert jerk["unit"] == "м/с³"
+    angular = rows[("raw", "tcp_angular_acceleration_peak_rad_s2")]
+    assert angular["available"] is False and angular["value"] is None
+    assert "ориентац" in angular["reason"]
+    elbow = rows[("raw", "elbow_max_deviation_m")]
+    assert elbow["available"] is False and elbow["value"] is None
+    assert "joint4" in elbow["reason"]
+    swept = rows[("raw", "swept_volume_m3")]
+    assert swept["available"] is False and swept["value"] is None
+    assert "отключ" in swept["reason"]
+    # Явно включённый объём без модели недоступен с причиной, а не подменой.
+    with_model = analyze(
+        [source["source_id"]],
+        {"swept_volume": {"enabled": True}},
+        store=store,
+    )
+    swept_row = next(
+        row for row in with_model["tables"]["motion_metrics"]
+        if row["metric"] == "swept_volume_m3"
+    )
+    assert swept_row["available"] is False and swept_row["value"] is None
+    assert swept_row["reason_code"] == "missing_model"
+    assert "модел" in swept_row["reason"]
+    # Пропуск в середине ряда TCP не склеивается: рывок недоступен с индексом.
+    broken = copy.deepcopy(points)
+    broken[1].pop("tcp_position")
+    broken_source = create_source(store, tcp_json(broken))
+    broken_result = analyze([broken_source["source_id"]], {}, store=store)
+    broken_jerk = next(
+        row for row in broken_result["tables"]["motion_metrics"]
+        if row["metric"] == "tcp_linear_jerk_peak_m_s3"
+    )
+    assert broken_jerk["available"] is False and broken_jerk["value"] is None
+    assert "1" in broken_jerk["reason"]
+    assert "пропуски не соединяются" in broken_jerk["reason"] or "неполон" in broken_jerk["reason"]
+    # Единицы длины приводятся к метрам, порядок кватерниона wxyz — к xyzw.
+    normalized_points = [
+        {
+            "time_from_start_s": 0.0,
+            "time_from_start": {"sec": 0, "nanosec": 0},
+            "positions": [0.0] * 7,
+            "tcp_position": [1000.0, 0.0, 0.0],
+            "tcp_orientation": [1.0, 0.0, 0.0, 0.0],
+            "clearance_m": 50.0,
+        },
+        {
+            "time_from_start_s": 1.0,
+            "time_from_start": {"sec": 1, "nanosec": 0},
+            "positions": [0.0] * 7,
+            "tcp_position": [2000.0, 0.0, 0.0],
+            "tcp_orientation": [1.0, 0.0, 0.0, 0.0],
+            "clearance_m": 70.0,
+        },
+    ]
+    unit_source = create_source(
+        store, tcp_json(normalized_points, length_unit="мм", order="wxyz")
+    )
+    unit_saved = parse_saved_source(unit_source)
+    assert unit_saved["channels"]["tcp_positions"][0][0] == pytest.approx(1.0)
+    assert unit_saved["channels"]["tcp_positions"][1][0] == pytest.approx(2.0)
+    assert unit_saved["channels"]["tcp_orientations"][0] == pytest.approx([0.0, 0.0, 0.0, 1.0])
+    assert unit_saved["channels"]["clearance_m"] == pytest.approx([0.05, 0.07])
+    unit_analysis = analyze([unit_source["source_id"]], {}, store=store)
+    clearance_row = next(
+        row for row in unit_analysis["tables"]["motion_metrics"]
+        if row["metric"] == "max_clearance_m"
+    )
+    assert clearance_row["available"] is True
+    assert clearance_row["value"] == pytest.approx(0.07)
+    assert clearance_row["unit"] == "м"
+    # Внешние ссылки на геометрию из недоверенного импорта отклоняются.
+    with pytest.raises(ExperimentError) as error:
+        create_source(
+            store,
+            CSV_VALID,
+            metadata={
+                "geometry_resources": [
+                    {"name": "mesh", "uri": "https://evil.example/shape.stl"}
+                ]
+            },
+        )
+    assert error.value.code == "UNTRUSTED_RESOURCE"
+    with pytest.raises(ExperimentError) as error:
+        parse_source_content(
+            json.dumps(
+                {
+                    "schema": "trajectory-v1",
+                    "points": [
+                        {
+                            "time_from_start": 0.0,
+                            "positions": [0.0] * 7,
+                            "tcp_position": [0.0, 0.0, 0.0],
+                        }
+                    ],
+                    "geometry_resources": [
+                        {"name": "mesh", "uri": "file:///tmp/untrusted.stl"}
+                    ],
+                }
+            ),
+            fmt="json",
+        )
+    assert error.value.code == "UNTRUSTED_RESOURCE"
+    store.close()

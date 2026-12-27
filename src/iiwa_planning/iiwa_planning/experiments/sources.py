@@ -8,12 +8,15 @@
 from __future__ import annotations
 
 import copy
+import csv
 import hashlib
+import io
 import json
 import math
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,9 +24,345 @@ from .artifacts import ArtifactManager
 from .contracts import ExperimentError
 from .store import ExperimentStore
 from .trajectory import generic_message_to_dict, trajectory_to_dict
+from . import motion
 
 
 DEFAULT_MAX_IMPORT_BYTES = 16 * 1024 * 1024
+
+_LENGTH_UNITS = {
+    "м": 1.0,
+    "m": 1.0,
+    "метр": 1.0,
+    "метры": 1.0,
+    "mm": 0.001,
+    "мм": 0.001,
+    "миллиметр": 0.001,
+    "миллиметры": 0.001,
+}
+
+
+def _length_scale_from_units(units: Any) -> tuple[Optional[float], str]:
+    """Возвращает заявленный масштаб длины в метры; без объявления — None."""
+    if not isinstance(units, dict):
+        return None, ""
+    for key in ("length", "tcp_position", "position_length", "distance", "clearance"):
+        if key in units:
+            value = str(units.get(key) or "").strip().lower()
+            if value not in _LENGTH_UNITS:
+                raise ExperimentError(
+                    "INVALID_IMPORT",
+                    f"Недопустимая единица длины units.{key}: {units.get(key)!r} (ожидается м или мм)",
+                    f"units.{key}",
+                )
+            return _LENGTH_UNITS[value], f"units.{key}={units.get(key)}"
+    return None, ""
+
+
+def _quaternion_order_from_payload(payload: dict, units: Any = None) -> tuple[Optional[str], str]:
+    for source, name in ((payload, "quaternion_order"), (payload, "orientation_order")):
+        if name in source and source.get(name) is not None:
+            value = str(source.get(name) or "").strip().lower()
+            if value not in ("xyzw", "wxyz"):
+                raise ExperimentError(
+                    "INVALID_IMPORT",
+                    f"Недопустимый порядок кватерниона {name}: {source.get(name)!r} (ожидается xyzw или wxyz)",
+                    name,
+                )
+            return value, f"{name}={value}"
+    if isinstance(units, dict):
+        for name in ("quaternion_order", "orientation_order"):
+            if name in units and units.get(name) is not None:
+                value = str(units.get(name) or "").strip().lower()
+                if value not in ("xyzw", "wxyz"):
+                    raise ExperimentError(
+                        "INVALID_IMPORT",
+                        f"Недопустимый порядок кватерниона units.{name}: {units.get(name)!r}",
+                        f"units.{name}",
+                    )
+                return value, f"units.{name}={value}"
+    return None, ""
+
+
+def _optional_vector3(raw: Any) -> Optional[list[float]]:
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, dict):
+            raw = [raw.get("x"), raw.get("y"), raw.get("z")]
+        values = [float(item) for item in list(raw)[:3]]
+    except Exception:
+        return None
+    if len(values) != 3 or any(not math.isfinite(item) for item in values):
+        return None
+    return values
+
+
+def _optional_quaternion(raw: Any, order: Optional[str]) -> tuple[Optional[list[float]], str]:
+    if raw is None:
+        return None, ""
+    if isinstance(raw, dict):
+        if all(key in raw for key in ("x", "y", "z", "w")):
+            values = [raw.get("x"), raw.get("y"), raw.get("z"), raw.get("w")]
+        elif all(key in raw for key in ("qx", "qy", "qz", "qw")):
+            values = [raw.get("qx"), raw.get("qy"), raw.get("qz"), raw.get("qw")]
+        else:
+            return None, "кватернион должен содержать x,y,z,w или qx,qy,qz,qw"
+        try:
+            numbers = [float(item) for item in values]
+        except Exception:
+            return None, "кватернион содержит нечисловое значение"
+        return numbers, ""
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        if order is None:
+            return None, "порядок кватерниона не заявлен (xyzw или wxyz)"
+        try:
+            numbers = [float(item) for item in raw]
+        except Exception:
+            return None, "кватернион содержит нечисловое значение"
+        if order == "wxyz":
+            numbers = [numbers[1], numbers[2], numbers[3], numbers[0]]
+        return numbers, ""
+    return None, "кватернион должен содержать четыре координаты"
+
+
+def _extract_optional_channels_json(payload: dict, points: list) -> tuple[dict, dict]:
+    units = payload.get("units")
+    length_scale, length_source = _length_scale_from_units(units)
+    order, order_source = _quaternion_order_from_payload(payload, units)
+    channels_list = {
+        "tcp_positions": [],
+        "tcp_orientations": [],
+        "clearance_m": [],
+        "elbow_positions": [],
+        "self_distances": [],
+        "self_collisions": [],
+    }
+    reasons: dict[str, str] = {}
+    any_channels = {
+        "tcp_positions": False,
+        "tcp_orientations": False,
+        "clearance_m": False,
+        "elbow_positions": False,
+        "self_distances": False,
+        "self_collisions": False,
+    }
+    for index, point in enumerate(points):
+        point = point if isinstance(point, dict) else {}
+        # Положения TCP.
+        raw_tcp = None
+        for key in ("tcp_position", "tcp_position_m", "tcp", "tool_position"):
+            if key in point and point.get(key) is not None:
+                raw_tcp = point.get(key)
+                break
+        tcp_value = _optional_vector3(raw_tcp) if raw_tcp is not None else None
+        if tcp_value is not None:
+            any_channels["tcp_positions"] = True
+            if length_scale is None:
+                reasons.setdefault(
+                    "tcp_positions",
+                    "единица длины не заявлена в units; канал положений TCP недоступен",
+                )
+                tcp_value = None
+            else:
+                tcp_value = [item * length_scale for item in tcp_value]
+        channels_list["tcp_positions"].append(tcp_value)
+        # Ориентация TCP.
+        raw_orientation = None
+        for key in ("tcp_orientation", "orientation", "quaternion", "quat", "tool_orientation"):
+            if key in point and point.get(key) is not None:
+                raw_orientation = point.get(key)
+                break
+        if raw_orientation is not None:
+            any_channels["tcp_orientations"] = True
+            quat, quat_reason = _optional_quaternion(raw_orientation, order)
+            if quat is None:
+                reasons.setdefault("tcp_orientations", quat_reason)
+            channels_list["tcp_orientations"].append(quat)
+        else:
+            channels_list["tcp_orientations"].append(None)
+        # Зазор окружения.
+        raw_clearance = None
+        for key in ("clearance_m", "distance_m", "environment_distance_m", "clearance"):
+            if key in point and point.get(key) is not None:
+                raw_clearance = point.get(key)
+                break
+        clearance_value = None
+        if raw_clearance is not None:
+            any_channels["clearance_m"] = True
+            number = motion._finite(raw_clearance)
+            if number is not None:
+                if length_scale is None:
+                    reasons.setdefault(
+                        "clearance_m",
+                        "единица длины не заявлена в units; зазор окружения недоступен",
+                    )
+                else:
+                    clearance_value = number * length_scale
+        channels_list["clearance_m"].append(clearance_value)
+        # Координаты опоры joint4.
+        raw_elbow = None
+        for key in ("elbow_position_m", "joint4_position_m", "elbow_position", "joint4_position"):
+            if key in point and point.get(key) is not None:
+                raw_elbow = point.get(key)
+                break
+        elbow_value = _optional_vector3(raw_elbow) if raw_elbow is not None else None
+        if elbow_value is not None:
+            any_channels["elbow_positions"] = True
+            if length_scale is None:
+                reasons.setdefault(
+                    "elbow_positions",
+                    "единица длины не заявлена в units; координаты joint4 недоступны",
+                )
+                elbow_value = None
+            else:
+                elbow_value = [item * length_scale for item in elbow_value]
+        channels_list["elbow_positions"].append(elbow_value)
+        # Самоколлизии.
+        raw_self_distance = None
+        for key in ("self_distance_m", "self_collision_distance_m"):
+            if key in point and point.get(key) is not None:
+                raw_self_distance = point.get(key)
+                break
+        self_distance = None
+        if raw_self_distance is not None:
+            any_channels["self_distances"] = True
+            number = motion._finite(raw_self_distance)
+            if number is not None and length_scale is not None:
+                self_distance = number * length_scale
+        channels_list["self_distances"].append(self_distance)
+        self_flag = point.get("self_collision")
+        if self_flag is not None:
+            any_channels["self_collisions"] = True
+            channels_list["self_collisions"].append(bool(self_flag))
+        else:
+            channels_list["self_collisions"].append(None)
+    channels = {
+        name: values if any_channels[name] else None
+        for name, values in channels_list.items()
+    }
+    metadata = {
+        "units": {
+            "length": length_source or None,
+            "quaternion_order": order_source or order,
+        },
+        "channels": {
+            name: {
+                "available": bool(any_channels[name]) and name not in reasons,
+                "reason": reasons.get(name, ""),
+            }
+            for name in channels_list
+        },
+    }
+    return {key: value for key, value in channels.items() if value is not None}, metadata
+
+
+def _extract_optional_channels_csv(content: str, points_count: int) -> tuple[dict, dict]:
+    """Извлекает необязательные столбцы CSV с явными единицами в именах (*_m, qx…qw)."""
+    reader = csv.reader(io.StringIO(str(content or "").lstrip("\ufeff")))
+    try:
+        headers = [str(item).strip() for item in next(reader)]
+    except StopIteration:
+        return {}, {"units": {}, "channels": {}}
+    rows = [row for row in reader if any(str(cell).strip() for cell in row)]
+    lower = {name.lower(): index for index, name in enumerate(headers)}
+
+    def cell(row: list[str], *names: str) -> Optional[str]:
+        for name in names:
+            index = lower.get(name)
+            if index is not None and index < len(row):
+                value = str(row[index]).strip()
+                if value != "":
+                    return value
+        return None
+
+    def number(text: Optional[str]) -> Optional[float]:
+        if text is None:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+        return value if math.isfinite(value) else None
+
+    channels_list = {
+        "tcp_positions": [],
+        "tcp_orientations": [],
+        "clearance_m": [],
+        "elbow_positions": [],
+        "self_distances": [],
+        "self_collisions": [],
+    }
+    any_channels = {name: False for name in channels_list}
+    for row in rows[:points_count]:
+        x, y, z = (number(cell(row, name)) for name in ("tcp_x_m", "tcp_y_m", "tcp_z_m"))
+        tcp = [x, y, z] if None not in (x, y, z) else None
+        if tcp is not None:
+            any_channels["tcp_positions"] = True
+        channels_list["tcp_positions"].append(tcp)
+        qx, qy, qz, qw = (number(cell(row, name)) for name in ("tcp_qx", "tcp_qy", "tcp_qz", "tcp_qw"))
+        quat = [qx, qy, qz, qw] if None not in (qx, qy, qz, qw) else None
+        if quat is not None:
+            any_channels["tcp_orientations"] = True
+        channels_list["tcp_orientations"].append(quat)
+        clearance = number(cell(row, "clearance_m"))
+        if clearance is not None:
+            any_channels["clearance_m"] = True
+        channels_list["clearance_m"].append(clearance)
+        ex, ey, ez = (number(cell(row, name)) for name in ("elbow_x_m", "elbow_y_m", "elbow_z_m"))
+        elbow = [ex, ey, ez] if None not in (ex, ey, ez) else None
+        if elbow is not None:
+            any_channels["elbow_positions"] = True
+        channels_list["elbow_positions"].append(elbow)
+        self_distance = number(cell(row, "self_distance_m"))
+        if self_distance is not None:
+            any_channels["self_distances"] = True
+        channels_list["self_distances"].append(self_distance)
+        self_collision_text = cell(row, "self_collision")
+        self_collision = None
+        if self_collision_text is not None:
+            self_collision = self_collision_text.lower() in ("1", "true", "да", "yes")
+            any_channels["self_collisions"] = True
+        channels_list["self_collisions"].append(self_collision)
+    channels = {
+        name: values if any_channels[name] else None
+        for name, values in channels_list.items() if values
+    }
+    metadata = {
+        "units": {"length": "_m columns", "quaternion_order": "xyzw"},
+        "channels": {
+            name: {"available": bool(any_channels[name]), "reason": ""}
+            for name in channels_list
+        },
+    }
+    return {key: value for key, value in channels.items() if value is not None}, metadata
+
+
+def _validate_untrusted_links(value: Any, field: str = "metadata") -> None:
+    """Запрещает внешние ссылки на геометрию в недоверенном импорте."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_lower = str(key).lower()
+            if key_lower in (
+                "geometry_resources", "resources", "mesh", "meshes", "urdf", "mesh_path",
+            ):
+                _validate_untrusted_links(item, f"{field}.{key}")
+            elif key_lower in ("uri", "filename", "url", "href", "path") and isinstance(item, str):
+                text = item.strip().lower()
+                if (
+                    text.startswith(("http://", "https://", "file://", "package://", "data:"))
+                    or item.startswith("/")
+                    or ".." in Path(item).parts
+                ):
+                    raise ExperimentError(
+                        "UNTRUSTED_RESOURCE",
+                        f"Импорт не может ссылаться на внешний ресурс геометрии: {item}",
+                        field,
+                    )
+            else:
+                _validate_untrusted_links(item, f"{field}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_untrusted_links(item, f"{field}[{index}]")
 
 
 def detect_format(content: str, fmt: Optional[str] = None) -> str:
@@ -76,8 +415,75 @@ def parse_source_content(
     try:
         if format_name == "csv":
             parsed = trajectory_store.parse_csv(text)
+            channels, channel_metadata = _extract_optional_channels_csv(text, len(parsed.times))
         else:
-            parsed = trajectory_store.parse_json(text)
+            payload = json.loads(text)
+            prepared = payload
+            channels = {}
+            channel_metadata = {}
+            if isinstance(payload, dict):
+                for key in ("geometry_resources", "resources", "meshes", "mesh", "urdf"):
+                    if key in payload:
+                        _validate_untrusted_links(payload[key], f"payload.{key}")
+                points = payload.get("points")
+                if isinstance(points, list) and points:
+                    prepared = copy.deepcopy(payload)
+                    normalized_points = []
+                    parsed_times: list[float] = []
+                    for index, point in enumerate(points):
+                        if not isinstance(point, dict):
+                            normalized_points.append(point)
+                            parsed_times.append(0.0)
+                            continue
+                        time_value, reason, _code = motion.resolve_point_time(point, index)
+                        if time_value is None:
+                            raise ExperimentError(
+                                "INVALID_IMPORT",
+                                f"Точка {index}: {reason}",
+                                f"point:{index}",
+                            )
+                        if time_value < 0.0:
+                            raise ExperimentError(
+                                "INVALID_IMPORT",
+                                f"Точка {index}: отрицательное время {time_value!r} с",
+                                f"point:{index}",
+                            )
+                        parsed_times.append(float(time_value))
+                        point_copy = copy.deepcopy(point)
+                        point_copy["time_from_start"] = float(time_value)
+                        if "time_from_start_s" in point_copy:
+                            point_copy["time_from_start_s"] = float(time_value)
+                        normalized_points.append(point_copy)
+                    prepared = copy.deepcopy(payload)
+                    prepared["points"] = normalized_points
+                    channels, channel_metadata = _extract_optional_channels_json(payload, points)
+                    has_positions = any(
+                        isinstance(point, dict) and "positions" in point
+                        for point in points
+                    )
+                    if not has_positions:
+                        if not channels:
+                            raise ExperimentError(
+                                "INVALID_IMPORT",
+                                "Точка 1: в точке отсутствует список positions",
+                                "file",
+                            )
+                        parsed = SimpleNamespace(
+                            times=parsed_times,
+                            positions=[],
+                            velocities=[],
+                            accelerations=[],
+                            has_velocities=False,
+                            has_accelerations=False,
+                            source_lines=[index + 1 for index in range(len(points))],
+                        )
+                        prepared = None
+            if prepared is not None:
+                parsed = trajectory_store.parse_json(
+                    json.dumps(prepared, ensure_ascii=False)
+                )
+    except ExperimentError:
+        raise
     except trajectory_store.TrajectoryValidationError as exc:
         line = int(getattr(exc, "line", 0) or 0)
         reason = str(getattr(exc, "reason", str(exc)))
@@ -92,6 +498,8 @@ def parse_source_content(
     has_velocities = bool(getattr(parsed, "has_velocities", False))
     has_accelerations = bool(getattr(parsed, "has_accelerations", False))
     unknown_derivatives = []
+    if not list(getattr(parsed, "positions", []) or []):
+        unknown_derivatives.append("positions")
     if not has_velocities:
         unknown_derivatives.append("velocities")
     if not has_accelerations:
@@ -106,15 +514,17 @@ def parse_source_content(
     data = {
         "format": format_name,
         "original_content": text,
-        "original_sha256": __import__("hashlib").sha256(raw_bytes).hexdigest(),
+        "original_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "original_size": len(raw_bytes),
         "times": [float(v) for v in parsed.times],
-        "positions": [[float(v) for v in row] for row in parsed.positions],
+        "positions": [[float(v) for v in row] for row in getattr(parsed, "positions", []) or []],
         "velocities": velocities,
         "accelerations": accelerations,
         "has_velocities": has_velocities,
         "has_accelerations": has_accelerations,
         "unknown_derivatives": unknown_derivatives,
+        "channels": channels,
+        "channel_metadata": channel_metadata,
         "source_lines": [int(v) for v in getattr(parsed, "source_lines", [])],
         "origin": str(origin),
         "provenance": {
@@ -175,6 +585,7 @@ def create_source(
             "scene": copy.deepcopy(origin_scene),
         }
     if metadata:
+        _validate_untrusted_links(metadata, "metadata")
         parsed["metadata"] = copy.deepcopy(metadata)
     return store.save_source(
         source_id,
@@ -199,6 +610,8 @@ def parse_saved_source(source: dict) -> dict:
         "positions": copy.deepcopy(data.get("positions") or []),
         "velocities": copy.deepcopy(data.get("velocities")),
         "accelerations": copy.deepcopy(data.get("accelerations")),
+        "channels": copy.deepcopy(data.get("channels") or {}),
+        "channel_metadata": copy.deepcopy(data.get("channel_metadata") or {}),
         "has_velocities": bool(data.get("has_velocities", False)),
         "has_accelerations": bool(data.get("has_accelerations", False)),
         "unknown_derivatives": list(data.get("unknown_derivatives") or []),

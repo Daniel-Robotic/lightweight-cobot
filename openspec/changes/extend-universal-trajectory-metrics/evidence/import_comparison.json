@@ -1,0 +1,76 @@
+{
+  "comparisons": [
+    {
+      "delta": 1.7763568394002505e-15,
+      "import_available": true,
+      "import_reason": "",
+      "import_value": 0.6708203932499384,
+      "metric": "tcp_linear_jerk_peak_m_s3",
+      "new_attempt_available": true,
+      "new_attempt_value": 0.6708203932499401
+    },
+    {
+      "delta": 1.887379141862766e-15,
+      "import_available": true,
+      "import_reason": "",
+      "import_value": 0.6708203932499384,
+      "metric": "tcp_linear_jerk_mean_m_s3",
+      "new_attempt_available": true,
+      "new_attempt_value": 0.6708203932499402
+    },
+    {
+      "delta": 4.718447854656915e-16,
+      "import_available": true,
+      "import_reason": "",
+      "import_value": 0.0900000000000004,
+      "metric": "tcp_linear_jerk_squared_integral_m2_s5",
+      "new_attempt_available": true,
+      "new_attempt_value": 0.09000000000000087
+    },
+    {
+      "delta": 0.0,
+      "import_available": true,
+      "import_reason": "",
+      "import_value": 0.0,
+      "metric": "tcp_angular_acceleration_peak_rad_s2",
+      "new_attempt_available": true,
+      "new_attempt_value": 0.0
+    },
+    {
+      "delta": 0.0,
+      "import_available": true,
+      "import_reason": "",
+      "import_value": 0.0,
+      "metric": "tcp_angular_acceleration_rms_rad_s2",
+      "new_attempt_available": true,
+      "new_attempt_value": 0.0
+    },
+    {
+      "delta": 0.0,
+      "import_available": true,
+      "import_reason": "",
+      "import_value": 0.06,
+      "metric": "elbow_max_deviation_m",
+      "new_attempt_available": true,
+      "new_attempt_value": 0.06
+    },
+    {
+      "delta": 0.0,
+      "import_available": true,
+      "import_reason": "",
+      "import_value": 0.08,
+      "metric": "max_clearance_m",
+      "new_attempt_available": true,
+      "new_attempt_value": 0.08
+    }
+  ],
+  "swept_volume": {
+    "available": false,
+    "reason": "объём движения недоступен: отсутствует подтверждённая модель попытки и её геометрия",
+    "value": null
+  },
+  "swept_volume_new": {
+    "available": true,
+    "value": 0.024096000000000003
+  }
+}

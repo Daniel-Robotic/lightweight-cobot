@@ -253,3 +253,99 @@ def test_trajectory_order_ros_fields_last_partial_step_and_csv():
     assert rows[-1][1] == "2" and rows[-1][2] == "500000000"
     assert float(rows[-1][3]) == pytest.approx(2.5)
     assert float(rows[-1][4]) == pytest.approx(0.3)
+
+
+def test_common_motion_calculator_matches_sources_and_preserves_plan_outcome(tmp_path):
+    import copy as _copy
+    import math as _math
+
+    from iiwa_planning.experiments import motion as _motion
+    from iiwa_planning.experiments.analysis import analyze
+    from iiwa_planning.experiments.sources import create_source
+    from iiwa_planning.experiments.store import ExperimentStore
+
+    def quat_z(angle):
+        return {"x": 0.0, "y": 0.0, "z": _math.sin(angle / 2.0), "w": _math.cos(angle / 2.0)}
+
+    points = [
+        {
+            "index": index,
+            "time_from_start_s": t,
+            "time_from_start": {"sec": int(t), "nanosec": int(round((t % 1) * 1e9))},
+            "positions": [0.1 * index] + [0.0] * 6,
+            "tcp_position": [0.1 * t ** 3, -0.2 * t ** 3, t * t],
+            "tcp_orientation": quat_z(0.1 * t),
+            "clearance_m": 0.05 + 0.01 * index,
+            "elbow_position_m": [0.0, 0.0, 0.0] if index != 1 else [0.0, 0.1, 0.0],
+        }
+        for index, t in enumerate((0.0, 0.1, 0.3, 0.6))
+    ]
+    before = _copy.deepcopy(points)
+    first = _motion.compute_motion_metrics(points, {"frame_id": "world"}, version="raw", processing_version="2")
+    second = _motion.compute_motion_metrics(points, {"frame_id": "world"}, version="raw", processing_version="2")
+    assert first == second
+    assert points == before
+    assert first["scalars"]["tcp_linear_jerk_peak_m_s3"]["available"] is True
+    assert first["scalars"]["tcp_angular_acceleration_peak_rad_s2"]["available"] is True
+    # Тот же вычислитель через анализ импортированного источника даёт те же числа.
+    store = ExperimentStore(tmp_path / "store_worker_motion")
+    payload = {
+        "schema": "trajectory-v1",
+        "units": {
+            "position": "рад", "velocity": "рад/с",
+            "acceleration": "рад/с^2", "time": "с", "length": "м",
+        },
+        "quaternion_order": "xyzw",
+        "points": [
+            {
+                "time_from_start": point["time_from_start"],
+                "positions": point["positions"],
+                "tcp_position": point["tcp_position"],
+                "tcp_orientation": point["tcp_orientation"],
+                "clearance_m": point["clearance_m"],
+            }
+            for point in points
+        ],
+    }
+    source = create_source(store, json.dumps(payload, ensure_ascii=False))
+    analysis = analyze([source["source_id"]], {"frame_id": "world"}, store=store)
+    rows = {row["metric"]: row for row in analysis["tables"]["motion_metrics"]}
+    for key in (
+        "tcp_linear_jerk_peak_m_s3",
+        "tcp_linear_jerk_squared_integral_m2_s5",
+        "tcp_angular_acceleration_peak_rad_s2",
+    ):
+        assert rows[key]["available"] == first["scalars"][key]["available"]
+        assert rows[key]["value"] == pytest.approx(first["scalars"][key]["value"], abs=1e-12)
+    # Метрики не влияют на исход и время планирования.
+    store.create_experiment("exp_worker_motion")
+    store.create_series("s1", "exp_worker_motion")
+    store.create_slot(
+        "slot_1", "exp_worker_motion", "s1",
+        case_id="case_a", variant_id="var_1",
+        pipeline="ompl", planner_id="RRTConnect",
+    )
+    store.create_run(
+        "run_worker_motion",
+        "exp_worker_motion",
+        "s1",
+        "slot_1",
+        case_id="case_a",
+        variant_id="var_1",
+        pipeline="ompl",
+        planner_id="RRTConnect",
+        data={
+            "raw": {"version": "raw", "points": points},
+            "metrics": {"planning_time_s": 0.42},
+        },
+    )
+    store.update_run("run_worker_motion", outcome="SUCCESS", planning_time_s=0.42)
+    before_run = _copy.deepcopy(store.get_run("run_worker_motion"))
+    result = analyze(["run_worker_motion"], {"frame_id": "world"}, store=store)
+    run_row = result["tables"]["runs"][0]
+    assert run_row["outcome"] == "SUCCESS"
+    assert run_row["planning_time_s"] == pytest.approx(0.42)
+    assert run_row["metrics"]["planning_time_s"] == pytest.approx(0.42)
+    assert result["planning_calls"] == 0
+    assert store.get_run("run_worker_motion") == before_run
+    store.close()

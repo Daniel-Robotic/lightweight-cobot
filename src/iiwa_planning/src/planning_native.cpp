@@ -570,6 +570,9 @@ private:
       return;
     }
     const moveit::core::LinkModel* link = robot_model_->getLinkModel(link_name);
+    const std::vector<std::string> model_link_names = robot_model_->getLinkModelNames();
+    const moveit::core::LinkModel* elbow_link = robot_model_->hasLinkModel("link4")
+        ? robot_model_->getLinkModel("link4") : nullptr;
     response->results.clear();
     for (const auto& point : request->points)
     {
@@ -592,6 +595,7 @@ private:
       Eigen::Isometry3d model_to_link = state.getGlobalLinkTransform(link);
       Eigen::Isometry3d pose_in_frame = model_to_link;
       Eigen::Matrix3d rotation_to_frame = Eigen::Matrix3d::Identity();
+      Eigen::Isometry3d frame_to_model = Eigen::Isometry3d::Identity();
       const std::string frame_id = request->frame_id.empty() ? "world" : request->frame_id;
       if (!frame_id.empty() && frame_id != "world")
       {
@@ -604,7 +608,8 @@ private:
           response->results.clear();
           return;
         }
-        pose_in_frame = frame_transform.inverse() * model_to_link;
+        frame_to_model = frame_transform.inverse();
+        pose_in_frame = frame_to_model * model_to_link;
         rotation_to_frame = frame_transform.linear().inverse();
       }
       iiwa_msgs::msg::GeometryBatchResult result;
@@ -616,6 +621,36 @@ private:
       result.tcp_pose.orientation.y = quaternion.y();
       result.tcp_pose.orientation.z = quaternion.z();
       result.tcp_pose.orientation.w = quaternion.w();
+      if (elbow_link != nullptr)
+      {
+        const Eigen::Isometry3d elbow_in_frame =
+            frame_to_model * state.getGlobalLinkTransform(elbow_link);
+        result.elbow_position.x = elbow_in_frame.translation().x();
+        result.elbow_position.y = elbow_in_frame.translation().y();
+        result.elbow_position.z = elbow_in_frame.translation().z();
+      }
+      else
+      {
+        result.elbow_position.x = std::numeric_limits<double>::quiet_NaN();
+        result.elbow_position.y = std::numeric_limits<double>::quiet_NaN();
+        result.elbow_position.z = std::numeric_limits<double>::quiet_NaN();
+      }
+      result.link_names = model_link_names;
+      result.link_transforms.clear();
+      result.link_transforms.reserve(model_link_names.size() * 16);
+      for (const auto& link_item : model_link_names)
+      {
+        const moveit::core::LinkModel* link_model = robot_model_->getLinkModel(link_item);
+        const Eigen::Isometry3d link_in_frame =
+            frame_to_model * state.getGlobalLinkTransform(link_model);
+        for (int row = 0; row < 4; ++row)
+        {
+          for (int column = 0; column < 4; ++column)
+          {
+            result.link_transforms.push_back(link_in_frame.matrix()(row, column));
+          }
+        }
+      }
       Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(6, static_cast<int>(variables.size()));
       bool jacobian_ok = true;
       const auto& active_joints = group_->getActiveJointModels();

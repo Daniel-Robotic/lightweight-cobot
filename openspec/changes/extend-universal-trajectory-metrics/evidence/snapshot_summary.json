@@ -1,0 +1,30 @@
+{
+  "checksum": "snapshot_checksum_acceptance",
+  "complete": true,
+  "geometry_resources": [],
+  "missing_resources": [],
+  "robot": {
+    "model_name": "acceptance_model",
+    "urdf_sha256": "acceptance_model_v1"
+  },
+  "scene": {
+    "epoch": 2,
+    "objects": [
+      {
+        "id": "table"
+      },
+      {
+        "id": "barrier"
+      }
+    ],
+    "revision": 7,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "schema": "iiwa-experiment-passport-v1",
+  "snapshot_id": "snap_acceptance",
+  "tool": {
+    "name": "acceptance_tool",
+    "tcp": "tcp"
+  },
+  "version": "v1"
+}

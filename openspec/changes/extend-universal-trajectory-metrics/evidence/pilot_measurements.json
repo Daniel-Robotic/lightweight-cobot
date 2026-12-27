@@ -1,0 +1,50 @@
+[
+  {
+    "label": "voxel_10mm_step_0.01",
+    "voxel_size_m": 0.01,
+    "max_joint_step_rad": 0.01,
+    "available": true,
+    "volume_m3": 0.027719000000000004,
+    "input_pose_count": 5,
+    "interpolated_pose_count": 29,
+    "unique_cells": 27719,
+    "center_checks": 539668,
+    "analysis_time_s": 3.9909,
+    "volume_time_s": 3.0971,
+    "tracemalloc_peak_mb": 24.467,
+    "max_rss_mb": 101.79,
+    "reason": ""
+  },
+  {
+    "label": "voxel_5mm_step_0.01",
+    "voxel_size_m": 0.005,
+    "max_joint_step_rad": 0.01,
+    "available": true,
+    "volume_m3": 0.028296625000000006,
+    "input_pose_count": 5,
+    "interpolated_pose_count": 29,
+    "unique_cells": 226373,
+    "center_checks": 4432691,
+    "analysis_time_s": 20.268,
+    "volume_time_s": 19.9919,
+    "tracemalloc_peak_mb": 26.394,
+    "max_rss_mb": 150.43,
+    "reason": ""
+  },
+  {
+    "label": "voxel_10mm_step_0.005",
+    "voxel_size_m": 0.01,
+    "max_joint_step_rad": 0.005,
+    "available": true,
+    "volume_m3": 0.027950000000000006,
+    "input_pose_count": 5,
+    "interpolated_pose_count": 53,
+    "unique_cells": 27950,
+    "center_checks": 987427,
+    "analysis_time_s": 3.3612,
+    "volume_time_s": 3.1313,
+    "tracemalloc_peak_mb": 4.364,
+    "max_rss_mb": 150.43,
+    "reason": ""
+  }
+]

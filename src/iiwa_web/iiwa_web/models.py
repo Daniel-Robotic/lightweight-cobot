@@ -1446,6 +1446,57 @@ class ImportSourceRequest(ApiModel):
         return self
 
 
+class SweptVolumeSettings(ApiModel):
+    """Настройки опционального расчёта объёма движения в analysis.settings.
+
+    При отсутствии блока расчёт выключен. Шаги задаются в метрах и радианах,
+    начало сетки — три конечные координаты в метрах в кадре анализа.
+    """
+
+    enabled: bool = Field(
+        False,
+        description="Явное включение расчёта объёма движения (по умолчанию выключен)",
+    )
+    voxel_size_m: float = Field(
+        0.01,
+        gt=0.0,
+        description="Шаг воксельной сетки в метрах, положительное конечное число",
+    )
+    origin_m: list[float] = Field(
+        default_factory=lambda: [0.0, 0.0, 0.0],
+        min_length=3,
+        max_length=3,
+        description="Начало сетки в метрах: ровно три конечные координаты в кадре анализа",
+    )
+    max_joint_step_rad: float = Field(
+        0.01,
+        gt=0.0,
+        description="Максимальный шаг интерполяции суставов в радианах, положительное число",
+    )
+    limits: Optional[dict] = Field(
+        None,
+        description=(
+            "Защитные пределы: max_poses, max_cells, max_checks, max_time_s; "
+            "проверяются до выделения памяти"
+        ),
+    )
+
+    @field_validator("voxel_size_m", "max_joint_step_rad")
+    @classmethod
+    def _check_positive(cls, value: float, info) -> float:
+        number = _finite(value, info.field_name)
+        if number <= 0.0:
+            raise ValueError(f"Поле '{info.field_name}' должно быть положительным конечным числом")
+        return number
+
+    @field_validator("origin_m")
+    @classmethod
+    def _check_origin(cls, value: list[float]) -> list[float]:
+        if len(value) != 3:
+            raise ValueError("Поле 'origin_m' должно содержать ровно три конечные координаты в метрах")
+        return [_finite(float(item), f"origin_m[{index}]") for index, item in enumerate(value)]
+
+
 class AnalyzeRequest(ApiModel):
     """Запрос анализа сохранённых попыток или внешних источников."""
 
@@ -1455,7 +1506,43 @@ class AnalyzeRequest(ApiModel):
     run_ids: Optional[list[str]] = Field(
         None, min_length=1, description="Псевдоним source_ids для попыток"
     )
-    settings: dict = Field(default_factory=dict, description="Настройки и пороги анализа")
+    settings: dict = Field(
+        default_factory=dict,
+        description=(
+            "Настройки и пороги анализа; settings.swept_volume опционально включает объём "
+            "движения: enabled, voxel_size_m [м], origin_m [м, 3], max_joint_step_rad [рад], limits"
+        ),
+        json_schema_extra={
+            "description": (
+                "Настройки анализа. settings.swept_volume: enabled (явное включение, "
+                "по умолчанию false), voxel_size_m > 0 [м], origin_m (ровно 3 координаты [м]), "
+                "max_joint_step_rad > 0 [рад], limits (max_poses, max_cells, max_checks, max_time_s)."
+            ),
+            "properties": {
+                "swept_volume": {
+                    "type": "object",
+                    "description": "Опциональная воксельная оценка объёма движения",
+                    "properties": {
+                        "enabled": {"type": "boolean", "default": False, "description": "Явное включение расчёта объёма"},
+                        "voxel_size_m": {"type": "number", "exclusiveMinimum": 0, "default": 0.01, "description": "Шаг сетки в метрах"},
+                        "origin_m": {
+                            "type": "array", "minItems": 3, "maxItems": 3,
+                            "items": {"type": "number"},
+                            "default": [0.0, 0.0, 0.0],
+                            "description": "Начало сетки: три конечные координаты в метрах",
+                        },
+                        "max_joint_step_rad": {"type": "number", "exclusiveMinimum": 0, "default": 0.01, "description": "Максимальный шаг суставов в радианах"},
+                        "limits": {"type": "object", "description": "Защитные пределы max_poses, max_cells, max_checks, max_time_s"},
+                    },
+                },
+                "clearance_thresholds": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "Пороги зазоров в метрах",
+                },
+                "retime": {"type": "object", "description": "Повторная нормализация TOTG без планирования"},
+            },
+        },
+    )
     analysis_id: Optional[str] = Field(None, description="Идентификатор анализа")
     parent_id: Optional[str] = Field(None, description="Родительский анализ")
     experiment_id: Optional[str] = Field(None, description="Связь с экспериментом")
@@ -1465,7 +1552,55 @@ class AnalyzeRequest(ApiModel):
     def _check_sources(self):
         if not self.source_ids and not self.run_ids:
             raise ValueError("Укажите source_ids или run_ids")
+        settings = self.settings if isinstance(self.settings, dict) else {}
+        if "swept_volume" in settings:
+            raw = settings.get("swept_volume")
+            if not isinstance(raw, dict):
+                raise ValueError("settings.swept_volume должен быть объектом")
+            allowed = {
+                "enabled", "voxel_size_m", "origin_m", "max_joint_step_rad",
+                "limits", "max_poses", "max_cells", "max_checks", "max_time_s",
+            }
+            unknown = set(raw) - allowed
+            if unknown:
+                raise ValueError(
+                    "Неизвестные поля settings.swept_volume: " + ", ".join(sorted(unknown))
+                )
+            try:
+                from iiwa_planning.experiments.motion import normalize_swept_volume_settings
+
+                normalized = normalize_swept_volume_settings(settings)
+            except Exception as exc:
+                raise ValueError(str(getattr(exc, "message", exc))) from exc
+            self.settings = {
+                **settings,
+                "swept_volume": {
+                    "enabled": bool(raw.get("enabled", False)),
+                    "voxel_size_m": normalized["voxel_size_m"],
+                    "origin_m": list(normalized["origin_m"]),
+                    "max_joint_step_rad": normalized["max_joint_step_rad"],
+                    "limits": dict(normalized["limits"]),
+                },
+            }
         return self
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "source_ids": ["run_001"],
+                "settings": {
+                    "clearance_thresholds": [0.05],
+                    "swept_volume": {
+                        "enabled": True,
+                        "voxel_size_m": 0.01,
+                        "origin_m": [0.0, 0.0, 0.0],
+                        "max_joint_step_rad": 0.01,
+                    },
+                },
+            }
+        },
+    )
 
 
 class VisualizeRequest(ApiModel):

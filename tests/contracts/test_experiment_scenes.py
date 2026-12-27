@@ -229,3 +229,68 @@ def test_repeat_uses_saved_conditions_and_blocks_missing_resource(tmp_path):
     assert error.value.code == "REPEAT_BLOCKED"
     assert "missing" in error.value.message or "no/such/file" in error.value.message
     store.close()
+
+
+def test_repeat_tool_change_and_saved_elbow_identity_independent_of_model(tmp_path):
+    from iiwa_planning.experiments.motion import compute_motion_metrics
+    from iiwa_planning.experiments.swept_volume import swept_volume_for_configurations
+
+    store = ExperimentStore(tmp_path / "store_tool")
+    snapshot, _ = _snapshot(tool={"name": "old_tool", "tcp": "tcp_old"})
+    request = _request()
+    profile = {"max_repeats": 20, "max_runs": 64, "max_total_runs": 0}
+    plan = prepare(request, profile, {"current": snapshot}, REGISTRY, now=100.0)
+    store.create_experiment(
+        "exp_old_tool",
+        config={
+            "request": request,
+            "snapshots": {"current": snapshot},
+            "prepared": plan.to_dict(),
+        },
+    )
+    repeated = repeat("exp_old_tool", {}, store=store, registry=REGISTRY, now=200.0)
+    # Инструмент в живом окружении сменился, но повтор берёт сохранённую идентичность.
+    assert repeated.snapshots["current"]["tool"]["name"] == "old_tool"
+    assert repeated.snapshots["current"]["tool"]["tcp"] == "tcp_old"
+    assert repeated.fingerprint == plan.fingerprint
+    # Сохранённые координаты joint4 и TCP анализируются без текущей модели и инструмента.
+    points = [
+        {
+            "time_from_start_s": t,
+            "tcp_position": [0.1 * t ** 3, 0.0, 0.0],
+            "elbow_position_m": [0.0, 0.0, 0.0] if index != 1 else [0.0, 0.15, 0.0],
+        }
+        for index, t in enumerate((0.0, 0.1, 0.3, 0.6))
+    ]
+    block = compute_motion_metrics(
+        points,
+        {"swept_volume": {"enabled": True}},
+        geometry_metadata={"tool_identity": {"name": "old_tool"}},
+    )
+    assert block["scalars"]["elbow_max_deviation_m"]["available"] is True
+    assert block["scalars"]["elbow_max_deviation_m"]["value"] == pytest.approx(0.15)
+    assert block["scalars"]["tcp_linear_jerk_peak_m_s3"]["available"] is True
+    # Включённый объём без подтверждённой модели и ресурсов недоступен с причиной.
+    assert block["scalars"]["swept_volume_m3"]["available"] is False
+    assert block["scalars"]["swept_volume_m3"]["reason_code"] == "missing_model"
+    # Внешняя ссылка в модели отклоняется, отсутствующий ресурс даёт причину.
+    base_urdf = """<robot name="mesh_model">
+      <link name="world"/>
+      <link name="link1"><collision><geometry><mesh filename="{filename}"/></geometry></collision></link>
+      <joint name="joint1" type="revolute"><parent link="world"/><child link="link1"/><axis xyz="0 0 1"/></joint>
+    </robot>"""
+    untrusted = swept_volume_for_configurations(
+        {"urdf": base_urdf.format(filename="https://evil.example/mesh.stl"), "trusted": True},
+        [[0.0]],
+        settings={"voxel_size_m": 0.01, "origin_m": [0, 0, 0], "max_joint_step_rad": 0.1, "limits": {}},
+    )
+    assert untrusted["available"] is False
+    assert untrusted["reason_code"] == "UNTRUSTED_RESOURCE"
+    missing = swept_volume_for_configurations(
+        {"urdf": base_urdf.format(filename="package://iiwa_description/meshes/missing.stl"), "trusted": True},
+        [[0.0]],
+        settings={"voxel_size_m": 0.01, "origin_m": [0, 0, 0], "max_joint_step_rad": 0.1, "limits": {}},
+    )
+    assert missing["available"] is False
+    assert missing["reason_code"] in ("MISSING_RESOURCE", "UNTRUSTED_RESOURCE")
+    store.close()

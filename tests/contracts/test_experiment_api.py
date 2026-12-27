@@ -665,3 +665,177 @@ def test_api_archive_chunk_streaming_and_http_error_codes(monkeypatch):
     )
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "QUOTA_EXCEEDED"
+
+
+def test_api_analyze_swept_volume_defaults_validation_tables_and_old_requests(monkeypatch):
+    analyze_requests = []
+
+    def handler(srv_name, request, srv_type):
+        if srv_name == "/planning/experiment/command":
+            payload = json.loads(request.request_json or "{}")
+            if request.operation == "analyze":
+                analyze_requests.append(payload)
+                return SimpleNamespace(
+                    success=True,
+                    code="OK",
+                    message="ok",
+                    result_json=json.dumps(
+                        {
+                            "success": True,
+                            "analysis_id": "ana_motion",
+                            "immutable": True,
+                            "tables": {
+                                "motion_metrics": [{"metric": "swept_volume_m3", "value": None}],
+                                "motion_samples": [{"kind": "linear_jerk", "norm": 1.0}],
+                                "motion_statistics": [{"metric": "swept_volume_m3", "n": 0}],
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            if request.operation == "analysis_table":
+                name = payload.get("name")
+                if payload.get("format") == "csv":
+                    return SimpleNamespace(
+                        success=True,
+                        code="OK",
+                        message="ok",
+                        result_json=json.dumps(
+                            {
+                                "success": True,
+                                "format": "csv",
+                                "content": f"metric,value\n{name},0.0\n",
+                            }
+                        ),
+                    )
+                return SimpleNamespace(
+                    success=True,
+                    code="OK",
+                    message="ok",
+                    result_json=json.dumps(
+                        {
+                            "success": True,
+                            "format": "json",
+                            "table": [{"metric": name, "value": 0.0}],
+                            "rows": [{"metric": name, "value": 0.0}],
+                        }
+                    ),
+                )
+        raise AssertionError(f"Неожиданный сервис: {srv_name}")
+
+    client, calls = _client_with(monkeypatch, handler)
+    # Прежний запрос без блока swept_volume остаётся допустимым.
+    response = client.post(
+        "/api/v1/benchmarks/analyses",
+        json={"source_ids": ["run_1"], "settings": {"clearance_thresholds": [0.05]}},
+    )
+    assert response.status_code == 200
+    assert analyze_requests[-1]["settings"]["clearance_thresholds"] == [0.05]
+    assert "swept_volume" not in analyze_requests[-1]["settings"]
+    # Явное включение получает документированные значения по умолчанию.
+    response = client.post(
+        "/api/v1/benchmarks/analyses",
+        json={"source_ids": ["run_1"], "settings": {"swept_volume": {"enabled": True}}},
+    )
+    assert response.status_code == 200
+    forwarded = analyze_requests[-1]["settings"]["swept_volume"]
+    assert forwarded["enabled"] is True
+    assert forwarded["voxel_size_m"] == pytest.approx(0.01)
+    assert forwarded["origin_m"] == [0.0, 0.0, 0.0]
+    assert forwarded["max_joint_step_rad"] == pytest.approx(0.01)
+    assert set(forwarded["limits"]) >= {"max_poses", "max_cells", "max_checks", "max_time_s"}
+    # Недопустимые шаги и формат начала сетки отклоняются до вызова ROS.
+    calls_before = len(analyze_requests)
+    invalid_payloads = [
+        {"swept_volume": {"enabled": True, "voxel_size_m": 0}},
+        {"swept_volume": {"enabled": True, "voxel_size_m": -0.01}},
+        {"swept_volume": {"enabled": True, "max_joint_step_rad": 0}},
+        {"swept_volume": {"enabled": True, "max_joint_step_rad": -0.1}},
+        {"swept_volume": {"enabled": True, "origin_m": [0.0, 0.0]}},
+        {"swept_volume": {"enabled": True, "origin_m": [0.0, 0.0, 0.0, 0.0]}},
+        {"swept_volume": {"enabled": True, "origin_m": [0.0, "abc", 0.0]}},
+        {"swept_volume": {"enabled": True, "origin_m": "0,0,0"}},
+        {"swept_volume": {"enabled": True, "limits": {"max_cells": -1}}},
+        {"swept_volume": "on"},
+    ]
+    for settings in invalid_payloads:
+        response = client.post(
+            "/api/v1/benchmarks/analyses",
+            json={"source_ids": ["run_1"], "settings": settings},
+        )
+        assert response.status_code == 422, (settings, response.text)
+        body = response.json()
+        assert body["error"]["code"] == "VALIDATION_ERROR"
+        assert any("\u0400" <= ch <= "\u04ff" for ch in body["error"]["message"])
+    assert len(analyze_requests) == calls_before
+    # Другой допустимый шаг передаётся без подмены.
+    response = client.post(
+        "/api/v1/benchmarks/analyses",
+        json={
+            "source_ids": ["run_1"],
+            "settings": {
+                "swept_volume": {
+                    "enabled": True,
+                    "voxel_size_m": 0.02,
+                    "origin_m": [-0.5, 0.0, 0.25],
+                    "max_joint_step_rad": 0.005,
+                }
+            },
+        },
+    )
+    assert response.status_code == 200
+    assert analyze_requests[-1]["settings"]["swept_volume"]["voxel_size_m"] == pytest.approx(0.02)
+    assert analyze_requests[-1]["settings"]["swept_volume"]["origin_m"] == [-0.5, 0.0, 0.25]
+    # Каждая из трёх таблиц доступна в JSON и CSV UTF-8.
+    for name in ("motion_metrics", "motion_samples", "motion_statistics"):
+        json_response = client.get(f"/api/v1/benchmarks/analyses/ana_motion/tables/{name}")
+        assert json_response.status_code == 200
+        assert json_response.json()["table"][0]["metric"] == name
+        csv_response = client.get(
+            f"/api/v1/benchmarks/analyses/ana_motion/tables/{name}", params={"format": "csv"}
+        )
+        assert csv_response.status_code == 200
+        assert csv_response.headers["content-type"].startswith("text/csv")
+        assert f"metric,value\n{name},0.0" in csv_response.text
+    old_response = client.get("/api/v1/benchmarks/analyses/ana_motion/tables/summary_mean")
+    assert old_response.status_code == 200
+
+
+def test_openapi_describes_swept_volume_constraints_and_repeat_example(monkeypatch):
+    def handler(srv_name, request, srv_type):
+        if srv_name == "/planning/experiment/command":
+            return SimpleNamespace(
+                success=True,
+                code="OK",
+                message="ok",
+                result_json=json.dumps({"success": True, "analysis_id": "ana_example", "immutable": True}),
+            )
+        raise AssertionError(srv_name)
+
+    client, _calls = _client_with(monkeypatch, handler)
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+    openapi = response.json()
+    schema = openapi["components"]["schemas"]["AnalyzeRequest"]
+    example = schema.get("example") or schema.get("examples")
+    assert "example" in schema or "examples" in schema
+    if isinstance(example, list):
+        example = example[0]
+    assert example is not None
+    swept_example = example["settings"]["swept_volume"]
+    assert swept_example["enabled"] is True
+    assert swept_example["voxel_size_m"] > 0
+    assert len(swept_example["origin_m"]) == 3
+    assert swept_example["max_joint_step_rad"] > 0
+    settings_schema = schema["properties"]["settings"]
+    description = json.dumps(settings_schema, ensure_ascii=False)
+    for token in ("swept_volume", "voxel_size_m", "origin_m", "max_joint_step_rad", "enabled", "limits"):
+        assert token in description
+    swept_schema = settings_schema.get("properties", {}).get("swept_volume", {})
+    assert swept_schema.get("properties", {}).get("voxel_size_m", {}).get("exclusiveMinimum") == 0
+    assert swept_schema.get("properties", {}).get("origin_m", {}).get("minItems") == 3
+    assert swept_schema.get("properties", {}).get("origin_m", {}).get("maxItems") == 3
+    assert swept_schema.get("properties", {}).get("max_joint_step_rad", {}).get("exclusiveMinimum") == 0
+    # Документированный пример повторного анализа проходит схему и маршрут.
+    response = client.post("/api/v1/benchmarks/analyses", json=example)
+    assert response.status_code == 200

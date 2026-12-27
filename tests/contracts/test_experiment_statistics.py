@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import math
 from pathlib import Path
 
@@ -531,4 +532,170 @@ def test_analysis_mean_of_minima_differs_from_global_minimum(tmp_path):
     assert row["mean_of_minima"] == pytest.approx(0.035)
     assert row["global_minimum"] == pytest.approx(0.01)
     assert row["mean_of_minima"] != pytest.approx(row["global_minimum"])
+    store.close()
+
+
+def _motion_trajectory(amplitude, version, *, with_orientation=True, with_tcp=True):
+    points = []
+    for index, t in enumerate((0.0, 0.2, 0.4, 0.6)):
+        point = {
+            "index": index,
+            "time_from_start_s": t,
+            "time_from_start": {"sec": int(t), "nanosec": int(round((t % 1) * 1e9))},
+            "positions": [amplitude * t, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "clearance_m": (0.04 + 0.01 * index) if index != 2 else None,
+            "elbow_position_m": [0.0, 0.0, 0.0] if index != 1 else [0.0, 0.1, 0.0],
+        }
+        if with_tcp:
+            point["tcp_position"] = [0.1 * amplitude * t ** 3, -0.2 * amplitude * t ** 3, t * t]
+        if with_orientation:
+            point["tcp_orientation"] = {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}
+        points.append(point)
+    return {
+        "schema_version": "iiwa-trajectory-v1",
+        "version": version,
+        "joint_names": [f"joint{i}" for i in range(1, 8)],
+        "point_count": len(points),
+        "points": points,
+    }
+
+
+def test_analysis_motion_version_cache_keys_grouping_warmup_missing_and_id_conflict(tmp_path):
+    from iiwa_planning.experiments.contracts import ExperimentError
+
+    store = ExperimentStore(tmp_path / "store_motion_stats")
+    store.create_experiment("exp_motion", name="Метрики движения")
+    store.create_series("s1", "exp_motion")
+    conditions = {"case": "case_a", "scene": {"version": "v1"}}
+    specs = [
+        ("run_a", False, True, True, 0.04, 0.5),
+        ("run_b", False, True, True, 0.06, 0.7),
+        ("run_warm", True, True, True, 999.0, 5.0),
+        ("run_missing", False, False, False, 0.08, 0.3),
+    ]
+    for index, (run_id, warmup, with_orientation, with_tcp, planning_time, amplitude) in enumerate(specs):
+        slot_id = f"slot_{index}"
+        store.create_slot(
+            slot_id, "exp_motion", "s1", slot_index=index,
+            case_id="case_a", variant_id="var_1", pipeline="ompl",
+            planner_id="RRTConnect", repeat=index + 1, order_index=index,
+        )
+        store.create_run(
+            run_id,
+            "exp_motion",
+            "s1",
+            slot_id,
+            case_id="case_a",
+            variant_id="var_1",
+            pipeline="ompl",
+            planner_id="RRTConnect",
+            operation_id="op_home_work",
+            repeat=index + 1,
+            order_index=index,
+            warmup=warmup,
+            data={
+                "conditions": conditions,
+                "raw": _motion_trajectory(amplitude, "raw", with_orientation=with_orientation, with_tcp=with_tcp),
+                "normalized": _motion_trajectory(amplitude * 1.1, "normalized", with_orientation=with_orientation, with_tcp=with_tcp),
+                "metrics": {"planning_time_s": planning_time},
+                "case_id": "case_a",
+            },
+        )
+        store.update_run(run_id, outcome="SUCCESS", planning_time_s=planning_time)
+    ids = [item[0] for item in specs]
+    # Разные шаги сетки дают разные идентификаторы и не усредняются вместе.
+    first = analyze(
+        ids,
+        {"swept_volume": {"enabled": True, "voxel_size_m": 0.01}},
+        store=store,
+    )
+    second = analyze(
+        ids,
+        {"swept_volume": {"enabled": True, "voxel_size_m": 0.02}},
+        store=store,
+    )
+    assert first["analysis_id"] != second["analysis_id"]
+    assert first["analysis_version"] == "2"
+    assert first["effective_settings"]["swept_volume"]["voxel_size_m"] == 0.01
+    assert second["effective_settings"]["swept_volume"]["voxel_size_m"] == 0.02
+    first_rows = first["tables"]["motion_metrics"]
+    second_rows = second["tables"]["motion_metrics"]
+    assert {row["settings_id"] for row in first_rows} != {row["settings_id"] for row in second_rows}
+    # Обе версии траектории раздельны и одно наблюдение на попытку и версию скаляра.
+    versions = {row["trajectory_version"] for row in first_rows}
+    assert versions == {"raw", "normalized"}
+    jerk_rows = [
+        row for row in first_rows
+        if row["metric"] == "tcp_linear_jerk_peak_m_s3"
+        and row["trajectory_version"] == "raw"
+        and row["source_id"] in ("run_a", "run_b")
+    ]
+    assert len(jerk_rows) == 2
+    assert all(row["available"] for row in jerk_rows)
+    # Сводка группирует по версии, методу и настройкам, исключает прогрев.
+    stats_rows = first["tables"]["motion_statistics"]
+    raw_jerk_stat = next(
+        row for row in stats_rows
+        if row["metric"] == "tcp_linear_jerk_peak_m_s3"
+        and row["trajectory_version"] == "raw"
+        and row["settings_id"] == first_rows[0]["settings_id"]
+    )
+    normalized_jerk_stat = next(
+        row for row in stats_rows
+        if row["metric"] == "tcp_linear_jerk_peak_m_s3"
+        and row["trajectory_version"] == "normalized"
+        and row["settings_id"] == first_rows[0]["settings_id"]
+    )
+    assert raw_jerk_stat["n"] == 2
+    assert set(raw_jerk_stat["run_ids"]) == {"run_a", "run_b"}
+    assert "run_warm" not in raw_jerk_stat["run_ids"]
+    assert "run_warm" in raw_jerk_stat["warmup_excluded_run_ids"]
+    # Прогревочный выброс 999 не влияет на среднее и медиану.
+    assert raw_jerk_stat["maximum"] < 999.0
+    assert raw_jerk_stat["mean"] < 100.0
+    assert normalized_jerk_stat["n"] == 2
+    assert raw_jerk_stat["mean"] != pytest.approx(normalized_jerk_stat["mean"])
+    # Пропуски: неполный канал даёт n без него и missing с идентификатором.
+    missing_stat = next(
+        row for row in stats_rows
+        if row["metric"] == "tcp_linear_jerk_peak_m_s3"
+        and row["trajectory_version"] == "raw"
+        and row["settings_id"] == first_rows[0]["settings_id"]
+    )
+    assert missing_stat["missing"] == 1
+    assert missing_stat["missing_run_ids"] == ["run_missing"]
+    assert missing_stat["all_run_ids"] == ["run_a", "run_b", "run_missing"]
+    # Статистика по разным настройкам не объединяется.
+    raw_stats_second = next(
+        row for row in second["tables"]["motion_statistics"]
+        if row["metric"] == "tcp_linear_jerk_peak_m_s3"
+        and row["trajectory_version"] == "raw"
+        and row["settings_id"] == second_rows[0]["settings_id"]
+    )
+    assert raw_jerk_stat["settings_id"] != raw_stats_second["settings_id"]
+    assert len([row for row in stats_rows if row["metric"] == "tcp_linear_jerk_peak_m_s3" and row["trajectory_version"] == "raw"]) == 1
+    second_stats_rows = second["tables"]["motion_statistics"]
+    assert len([row for row in second_stats_rows if row["metric"] == "tcp_linear_jerk_peak_m_s3" and row["trajectory_version"] == "raw"]) == 1
+    assert {
+        row["settings_id"] for row in stats_rows
+    }.isdisjoint({row["settings_id"] for row in second_stats_rows})
+    # Прямая группировка учитывает версию, метод и идентификатор настроек.
+    grouped = group_observations(
+        [
+            {"run_id": "r1", "operation_id": "op", "trajectory_version": "raw", "method": "m", "settings_id": "s1", "value": 1.0},
+            {"run_id": "r2", "operation_id": "op", "trajectory_version": "normalized", "method": "m", "settings_id": "s1", "value": 2.0},
+            {"run_id": "r3", "operation_id": "op", "trajectory_version": "raw", "method": "m", "settings_id": "s2", "value": 3.0},
+        ]
+    )
+    assert len({json.dumps(item["group"], sort_keys=True) for item in grouped}) == 3
+    # Конфликт явного идентификатора с другим набором входов не перезаписывает результат.
+    custom = analyze(["run_a"], {"analysis_id": "custom_motion"}, store=store)
+    before = copy.deepcopy(store.get_analysis("custom_motion"))
+    with pytest.raises(ExperimentError) as error:
+        analyze(["run_b"], {"analysis_id": "custom_motion"}, store=store)
+    assert error.value.code == "ANALYSIS_ID_CONFLICT"
+    assert store.get_analysis("custom_motion") == before
+    reused = analyze(["run_a"], {"analysis_id": "custom_motion"}, store=store)
+    assert reused["analysis_id"] == custom["analysis_id"]
+    assert reused["reused"] is True
     store.close()

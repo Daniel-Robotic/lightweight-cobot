@@ -24,6 +24,7 @@ from .comparisons import plan_comparisons
 from .contracts import ExperimentError, canonical_json, sha256_value
 from .geometry import accuracy_metrics, clearance_metrics, jacobian_singularities, tcp_metrics
 from .metrics import JOINT_NAMES, METRIC_KEYS, UNITS, joint_metrics, normalize_points
+from . import motion
 from .segments import segment_metrics, validate_segments
 from .statistics import (
     descriptive_statistics,
@@ -35,11 +36,25 @@ from .store import ExperimentStore
 from .trajectory import trajectory_to_dict
 
 
-ANALYSIS_VERSION = "1"
+ANALYSIS_VERSION = "2"
+MOTION_PROCESSING_VERSION = motion.MOTION_VERSION
 _OBSERVATION_KEYS = (
     "operation_id", "case_id", "pipeline", "planner_id", "variant_id",
     "source", "source_kind", "processing_version", "scene_version",
 )
+
+
+def normalize_analysis_settings(settings: Optional[dict]) -> tuple[dict, dict]:
+    """Проверяет настройки анализа и фиксирует эффективные значения для кеша."""
+    raw = copy.deepcopy(settings or {})
+    if "swept_volume" in raw:
+        # Валидация выполняется до выделения памяти и до формирования идентификатора.
+        motion.normalize_swept_volume_settings(raw)
+    motion_info = motion.normalize_motion_settings(raw)
+    result = copy.deepcopy(raw)
+    result["frame_id"] = str(result.get("frame_id") or motion_info["frame_id"])
+    result["swept_volume"] = copy.deepcopy(motion_info["effective"]["swept_volume"])
+    return result, motion_info
 
 
 def _json_safe(value: Any, *, drop_callables: bool = True) -> Any:
@@ -128,7 +143,12 @@ def _record_from_points(points: list) -> dict:
             "time_from_start": {"sec": sec, "nanosec": nanosec},
         }
         if isinstance(points[index], dict):
-            for key in ("tcp_position", "tcp_orientation", "tcp", "orientation", "clearance_m", "collision", "closest_objects", "jacobian"):
+            for key in (
+                "tcp_position", "tcp_orientation", "tcp", "orientation",
+                "clearance_m", "distance_m", "collision", "closest_objects",
+                "jacobian", "elbow_position_m", "elbow_position",
+                "joint4_position", "self_collision",
+            ):
                 if key in points[index]:
                     point[key] = copy.deepcopy(points[index][key])
         trajectory["points"].append(point)
@@ -185,12 +205,15 @@ def _point_metric_values(record: dict, settings: dict) -> dict:
     if not points:
         return result
     metric_points = []
+    has_joint_positions = False
     for point in points:
         time_seconds = point.get("time_from_start_s")
         if time_seconds is None and isinstance(point.get("time_from_start"), dict):
             time_seconds = float(point["time_from_start"].get("sec", 0)) + float(
                 point["time_from_start"].get("nanosec", 0)
             ) * 1e-9
+        if point.get("positions") is not None:
+            has_joint_positions = True
         entry = {
             "time_from_start": float(time_seconds or 0.0),
             "positions": point.get("positions"),
@@ -198,16 +221,23 @@ def _point_metric_values(record: dict, settings: dict) -> dict:
             "accelerations": point.get("accelerations"),
         }
         metric_points.append(entry)
-    joint = joint_metrics(
-        metric_points,
-        limits=settings.get("joint_limits"),
-        settings={
-            **copy.deepcopy(settings.get("metric_settings") or {}),
-            "planning_time_s": settings.get("planning_time_s"),
-        },
-    )
-    result["joint_metrics"] = joint
-    result["metrics"] = copy.deepcopy(joint.get("old_metrics") or {})
+    if has_joint_positions:
+        joint = joint_metrics(
+            metric_points,
+            limits=settings.get("joint_limits"),
+            settings={
+                **copy.deepcopy(settings.get("metric_settings") or {}),
+                "planning_time_s": settings.get("planning_time_s"),
+            },
+        )
+        result["joint_metrics"] = joint
+        result["metrics"] = copy.deepcopy(joint.get("old_metrics") or {})
+    else:
+        result["joint_metrics"] = {
+            "available": False,
+            "reason": "положения суставов отсутствуют; суставные показатели недоступны",
+        }
+        result["metrics"] = {}
     # Зазоры: отдельные пороги дают отдельные строки в новом анализе.
     if settings.get("clearance_thresholds") is not None or any(
         "clearance_m" in point or "distance_m" in point for point in points
@@ -218,21 +248,37 @@ def _point_metric_values(record: dict, settings: dict) -> dict:
         ]
         collisions = [point.get("collision") for point in points]
         if any(value is not None for value in distances):
+            time_grid = motion.normalize_time_grid(points)
+            clearance_times = (
+                time_grid["times"]
+                if time_grid.get("available")
+                else [None for _ in points]
+            )
             clearance = clearance_metrics(
                 distances,
-                times=[
-                    float(point.get("time_from_start_s") or 0.0)
-                    for point in points
-                ],
+                times=clearance_times,
                 thresholds=settings.get("clearance_thresholds"),
                 collisions=collisions if any(item is not None for item in collisions) else None,
                 nearest_bodies=[point.get("closest_objects", point.get("nearest_bodies")) for point in points],
+                self_distances=[
+                    point.get("self_distance_m")
+                    for point in points
+                ] if any("self_distance_m" in point for point in points) else None,
+                self_collisions=[
+                    point.get("self_collision")
+                    for point in points
+                ] if any("self_collision" in point for point in points) else None,
                 measurement_resolution_m=settings.get("measurement_resolution_m"),
             )
             result["clearance"] = clearance
             if clearance["environment"].get("available"):
                 result["metrics"]["min_clearance_m"] = clearance["environment"]["minimum_m"]
                 result["point_minima"] = distances
+            result["max_clearance_m"] = (
+                clearance["environment"].get("maximum_m")
+                if clearance["environment"].get("available")
+                else None
+            )
     # TCP и точность при наличии пространственных полей.
     tcp_points = [
         point for point in points
@@ -271,6 +317,33 @@ def _point_metric_values(record: dict, settings: dict) -> dict:
             result["segments"] = segment_metrics(segments, record)
         except Exception as exc:
             result["segments"] = {"available": False, "reason": str(exc)}
+    frame_id = str(settings.get("frame_id") or "world")
+    geometry_metadata = record.get("geometry") if isinstance(record.get("geometry"), dict) else {}
+    motion_block = motion.compute_motion_metrics(
+        points,
+        settings,
+        version=str(record.get("version") or "raw"),
+        frame_id=frame_id,
+        processing_version=str(
+            record.get("processing_version")
+            or settings.get("motion_processing_version")
+            or MOTION_PROCESSING_VERSION
+        ),
+        geometry_metadata=geometry_metadata,
+    )
+    # Если в записи уже были сохранены координаты опоры и идентичность модели,
+    # используем их без обращения к текущей конфигурации.
+    result["motion_metrics"] = motion_block
+    record["motion_metrics"] = copy.deepcopy(motion_block)
+    if isinstance(result.get("tcp"), dict):
+        result["tcp"]["angular_acceleration"] = copy.deepcopy(
+            motion_block.get("angular_acceleration")
+        )
+        if isinstance(result["tcp"].get("angular"), dict):
+            result["tcp"]["angular"]["angular_acceleration"] = copy.deepcopy(
+                motion_block.get("angular_acceleration")
+            )
+        result["tcp"]["linear_jerk"] = copy.deepcopy(motion_block.get("linear_jerk"))
     return result
 
 
@@ -325,6 +398,10 @@ def _observation_from_run(run: dict, settings: dict, *, validator=None, normaliz
                 if key == "planning_time_s":
                     continue
                 observation["metrics"].setdefault(key, value)
+    observation["motion_metrics"] = {
+        version: copy.deepcopy((result or {}).get("motion_metrics"))
+        for version, result in diagnostics.items()
+    }
     if settings.get("clearance_thresholds") is not None and isinstance(settings.get("clearance_thresholds"), (list, tuple)):
         # Новый порог всегда пересчитывает показатель текущего анализа.
         for result in diagnostics.values():
@@ -441,30 +518,81 @@ def _observation_from_source(source: dict, settings: dict, *, validator=None, no
     }
     times = data.get("times") or []
     positions = data.get("positions") or []
-    if positions:
+    channels = data.get("channels") if isinstance(data.get("channels"), dict) else {}
+    channel_names = (
+        "tcp_positions", "tcp_orientations", "clearance_m", "elbow_positions",
+        "self_distances", "self_collisions",
+    )
+    has_channels = any(
+        isinstance(channels.get(name), list) and any(item is not None for item in channels.get(name) or [])
+        for name in channel_names
+    )
+    count = len(positions) if positions else len(times)
+    if count:
         points = []
         velocities = data.get("velocities")
         accelerations = data.get("accelerations")
-        for index, position in enumerate(positions):
-            time_value = float(times[index]) if index < len(times) else float(index)
-            points.append(
-                {
-                    "time_from_start": {
-                        "sec": int(time_value),
-                        "nanosec": int(round((time_value % 1) * 1e9)),
-                    },
-                    "time_from_start_s": time_value,
-                    "positions": position,
-                    "velocities": velocities[index] if velocities else None,
-                    "accelerations": accelerations[index] if accelerations else None,
-                }
-            )
-        record = trajectory_to_dict({"joint_names": list(JOINT_NAMES), "points": points}, version="raw")
-        record["source"] = observation["source"]
+        for index in range(count):
+            if index < len(times):
+                time_value = motion.resolve_point_time({"time_from_start_s": times[index]}, index)[0]
+            else:
+                time_value = None
+            sec = int(math.floor(time_value)) if time_value is not None else 0
+            nanosec = int(round((time_value - sec) * 1e9)) if time_value is not None else 0
+            if nanosec >= 1_000_000_000:
+                sec += 1
+                nanosec -= 1_000_000_000
+            point: dict[str, Any] = {
+                "index": index,
+                "time_from_start": {"sec": sec, "nanosec": nanosec},
+                "time_from_start_s": float(time_value) if time_value is not None else None,
+            }
+            if positions and index < len(positions):
+                point["positions"] = positions[index]
+                point["velocities"] = velocities[index] if velocities else None
+                point["accelerations"] = accelerations[index] if accelerations else None
+            if isinstance(channels.get("tcp_positions"), list) and index < len(channels["tcp_positions"]):
+                if channels["tcp_positions"][index] is not None:
+                    point["tcp_position"] = copy.deepcopy(channels["tcp_positions"][index])
+            if isinstance(channels.get("tcp_orientations"), list) and index < len(channels["tcp_orientations"]):
+                if channels["tcp_orientations"][index] is not None:
+                    point["tcp_orientation"] = copy.deepcopy(channels["tcp_orientations"][index])
+            if isinstance(channels.get("clearance_m"), list) and index < len(channels["clearance_m"]):
+                point["clearance_m"] = channels["clearance_m"][index]
+            if isinstance(channels.get("elbow_positions"), list) and index < len(channels["elbow_positions"]):
+                if channels["elbow_positions"][index] is not None:
+                    point["elbow_position_m"] = copy.deepcopy(channels["elbow_positions"][index])
+            if isinstance(channels.get("self_distances"), list) and index < len(channels["self_distances"]):
+                if channels["self_distances"][index] is not None:
+                    point["self_distance_m"] = channels["self_distances"][index]
+            if isinstance(channels.get("self_collisions"), list) and index < len(channels["self_collisions"]):
+                if channels["self_collisions"][index] is not None:
+                    point["self_collision"] = bool(channels["self_collisions"][index])
+            points.append(point)
+        duration = (float(times[-1]) - float(times[0])) if len(times) >= 2 else 0.0
+        record = {
+            "schema_version": "iiwa-trajectory-v1",
+            "version": "raw",
+            "source": observation["source"],
+            "joint_names": list(JOINT_NAMES),
+            "point_count": len(points),
+            "points": points,
+            "times_s": [float(value) for value in times],
+            "duration_s": duration,
+            "channel_metadata": copy.deepcopy(data.get("channel_metadata") or {}),
+            "geometry": copy.deepcopy(data.get("geometry") or {}),
+        }
         observation["trajectories"]["raw"] = record
+        observation["channel_metadata"] = copy.deepcopy(data.get("channel_metadata") or {})
     _process_observation_trajectories(observation, settings, validator=validator, normalizer=normalizer)
     for version, record in observation["trajectories"].items():
-        observation["processing"][version] = _point_metric_values(record, settings)
+        observation["processing"][version] = _point_metric_values(
+            record, {**settings, "planning_time_s": None}
+        )
+    observation["motion_metrics"] = {
+        version: copy.deepcopy((result or {}).get("motion_metrics"))
+        for version, result in observation["processing"].items()
+    }
     for result in observation["processing"].values():
         for key, value in (result.get("metrics") or {}).items():
             if key == "planning_time_s":
@@ -511,9 +639,215 @@ def _metric_unit(key: str) -> str:
     )
 
 
+def _motion_group_fields(observation: dict, version: str, block: dict, entry: dict) -> dict:
+    return {
+        **_group_key(observation),
+        "trajectory_version": str(version),
+        "method": str(entry.get("method") or ""),
+        "settings_id": str(block.get("settings_id") or entry.get("settings_id") or ""),
+    }
+
+
+def _build_motion_helpers(observations: list[dict], *, analysis_id: str = "") -> dict:
+    metric_rows: list[dict] = []
+    sample_rows: list[dict] = []
+    buckets: dict[str, dict] = {}
+    order: list[str] = []
+    for item in observations:
+        run_id = str(item.get("run_id") or "")
+        source_id = str(item.get("source_id") or "")
+        observation_id = str(item.get("observation_id") or run_id or source_id)
+        for version, result in (item.get("processing") or {}).items():
+            block = (result or {}).get("motion_metrics")
+            if not isinstance(block, dict):
+                continue
+            scalars = block.get("scalars") or {}
+            processing_version = str(
+                block.get("processing_version")
+                or (item.get("trajectories") or {}).get(version, {}).get("processing_version")
+                or item.get("processing_version")
+                or ""
+            )
+            for key in motion.MOTION_METRIC_KEYS:
+                entry = scalars.get(key) or {}
+                base = {
+                    "analysis_id": str(analysis_id),
+                    "observation_id": observation_id,
+                    "run_id": run_id,
+                    "source_id": source_id,
+                    "kind": str(item.get("kind") or ""),
+                    "series_id": str(item.get("series_id") or ""),
+                    "experiment_id": str(item.get("experiment_id") or ""),
+                    "operation_id": str(item.get("operation_id") or ""),
+                    "case_id": str(item.get("case_id") or ""),
+                    "pipeline": str(item.get("pipeline") or ""),
+                    "planner_id": str(item.get("planner_id") or ""),
+                    "variant_id": str(item.get("variant_id") or ""),
+                    "source": str(item.get("source") or item.get("source_kind") or ""),
+                    "scene_version": str(item.get("scene_version") or ""),
+                    "processing_version": processing_version,
+                    "trajectory_version": str(version),
+                    "version": str(version),
+                    "metric_version": str(block.get("metric_version") or motion.MOTION_VERSION),
+                    "frame_id": str(entry.get("frame_id") or block.get("frame_id") or "world"),
+                    "settings_id": str(block.get("settings_id") or entry.get("settings_id") or ""),
+                    "metric": key,
+                    "unit": str(entry.get("unit") or motion.MOTION_METRIC_UNITS.get(key, "")),
+                    "available": bool(entry.get("available")),
+                    "value": entry.get("value") if entry.get("available") else None,
+                    "reason": str(entry.get("reason") or ""),
+                    "reason_code": str(entry.get("reason_code") or ""),
+                    "method": str(entry.get("method") or ""),
+                    "parameters": copy.deepcopy(entry.get("parameters") or {}),
+                }
+                metric_rows.append(base)
+                group_fields = _motion_group_fields(item, version, block, entry)
+                group_payload = {
+                    **group_fields,
+                    "metric": key,
+                    "unit": base["unit"],
+                }
+                group_key = canonical_json(_json_safe(group_payload))
+                if group_key not in buckets:
+                    buckets[group_key] = {
+                        "group": group_payload,
+                        "values": [],
+                        "run_ids": [],
+                        "missing_run_ids": [],
+                        "all_run_ids": [],
+                        "warmup": [],
+                    }
+                    order.append(group_key)
+                bucket = buckets[group_key]
+                if item.get("warmup", False):
+                    bucket["warmup"].append(run_id or source_id)
+                    continue
+                bucket["all_run_ids"].append(run_id or source_id)
+                if base["available"] and base["value"] is not None:
+                    bucket["values"].append(base["value"])
+                    bucket["run_ids"].append(run_id or source_id)
+                else:
+                    bucket["values"].append(None)
+                    bucket["missing_run_ids"].append(run_id or source_id)
+            for sample in block.get("samples") or []:
+                if not isinstance(sample, dict):
+                    continue
+                sample_rows.append(
+                    {
+                        "analysis_id": str(analysis_id),
+                        "observation_id": observation_id,
+                        "run_id": run_id,
+                        "source_id": source_id,
+                        "version": str(version),
+                        "trajectory_version": str(version),
+                        "processing_version": processing_version,
+                        "kind": str(sample.get("kind") or ""),
+                        "start_index": sample.get("start_index"),
+                        "end_index": sample.get("end_index"),
+                        "time_s": sample.get("time_s"),
+                        "weight_s": sample.get("weight_s"),
+                        "x": sample.get("x"),
+                        "y": sample.get("y"),
+                        "z": sample.get("z"),
+                        "norm": sample.get("norm"),
+                        "unit": str(sample.get("unit") or ""),
+                        "frame_id": str(sample.get("frame_id") or block.get("frame_id") or "world"),
+                        "method": str(sample.get("method") or ""),
+                        "settings_id": str(sample.get("settings_id") or block.get("settings_id") or ""),
+                    }
+                )
+    summary_rows: list[dict] = []
+    statistics_rows: list[dict] = []
+    motion_rows: list[dict] = []
+    for group_key in order:
+        bucket = buckets[group_key]
+        stats = descriptive_statistics(bucket["values"])
+        n = int(stats.get("n", 0))
+        group = bucket["group"]
+        common = {
+            **group,
+            "n": n,
+            "missing": int(stats.get("missing", len(bucket["missing_run_ids"]))),
+            "run_ids": list(bucket["run_ids"]),
+            "all_run_ids": list(bucket["all_run_ids"]),
+            "missing_run_ids": list(bucket["missing_run_ids"]),
+            "warmup_excluded_run_ids": list(bucket["warmup"]),
+        }
+        summary_rows.append(
+            {
+                **common,
+                "mean": stats.get("mean"),
+                "median": stats.get("median"),
+                "minimum": stats.get("minimum"),
+                "maximum": stats.get("maximum"),
+                "mean_of_minima": stats.get("mean"),
+                "mean_of_run_minima": stats.get("mean"),
+                "global_minimum": stats.get("minimum"),
+                "minimum_overall": stats.get("minimum"),
+                "source": "motion_metrics по версии; единица наблюдения — попытка и версия траектории",
+                "method": "среднее по попыткам без взвешивания по числу точек; группировка по версии, методу и настройкам",
+            }
+        )
+        statistics_rows.append(
+            {
+                **common,
+                "statistics": stats,
+            }
+        )
+        motion_rows.append(
+            {
+                **common,
+                "mean": stats.get("mean"),
+                "median": stats.get("median"),
+                "minimum": stats.get("minimum"),
+                "maximum": stats.get("maximum"),
+                "q25": stats.get("q25"),
+                "q50": stats.get("q50"),
+                "q75": stats.get("q75"),
+                "q05": stats.get("p05"),
+                "q10": stats.get("p10"),
+                "p25": stats.get("p25"),
+                "p50": stats.get("p50"),
+                "p75": stats.get("p75"),
+                "p95": stats.get("p95"),
+                "quartiles": {
+                    "q25": stats.get("q25"),
+                    "q50": stats.get("q50"),
+                    "q75": stats.get("q75"),
+                },
+                "p95": stats.get("p95"),
+                "count": int(stats.get("total_count", len(bucket["values"]))),
+                "available_count": n,
+                "missing_count": int(stats.get("missing", len(bucket["missing_run_ids"]))),
+                "statistics": stats,
+                "method": "описательная статистика по совместимым попыткам и версиям; прогрев исключён",
+                "warmup_excluded_run_ids": list(bucket["warmup"]),
+            }
+        )
+    return {
+        "motion_metrics": metric_rows,
+        "motion_samples": sample_rows,
+        "motion_statistics": motion_rows,
+        "summary_rows": summary_rows,
+        "statistics_rows": statistics_rows,
+    }
+
+
+def build_motion_tables(observations: list[dict], *, analysis_id: str = "") -> dict:
+    """Строит таблицы motion_metrics, motion_samples и motion_statistics."""
+    helper = _build_motion_helpers(observations, analysis_id=analysis_id)
+    return {
+        "motion_metrics": helper["motion_metrics"],
+        "motion_samples": helper["motion_samples"],
+        "motion_statistics": helper["motion_statistics"],
+    }
+
+
 def build_summary_tables(
     observations: list[dict],
     settings: Optional[dict] = None,
+    *,
+    analysis_id: str = "",
 ) -> dict:
     """Строит сводки из идентификаторов попыток, а не из числа точек."""
     settings = dict(settings or {})
@@ -635,6 +969,9 @@ def build_summary_tables(
                 **copy.deepcopy(reliability),
             }
         )
+    motion_helper = _build_motion_helpers(observations, analysis_id=analysis_id)
+    summary_mean.extend(motion_helper["summary_rows"])
+    statistics_rows.extend(motion_helper["statistics_rows"])
     return {
         "summary_mean": summary_mean,
         "statistics": statistics_rows,
@@ -644,6 +981,9 @@ def build_summary_tables(
             str(item.get("run_id") or item.get("source_id"))
             for item in observations if item.get("warmup", False)
         ],
+        "motion_metrics": motion_helper["motion_metrics"],
+        "motion_samples": motion_helper["motion_samples"],
+        "motion_statistics": motion_helper["motion_statistics"],
     }
 
 
@@ -671,6 +1011,8 @@ def _table_to_csv(rows: list[dict]) -> str:
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(columns)
     for row in rows:
+        if not isinstance(row, dict):
+            row = {"value": row}
         writer.writerow([_flatten_for_csv(row.get(column)) for column in columns])
     return buffer.getvalue()
 
@@ -732,17 +1074,38 @@ def analyze(
     ids = [str(item) for item in source_ids]
     if not ids:
         raise ExperimentError("EMPTY_ANALYSIS", "Список источников анализа не должен быть пустым", "source_ids")
-    settings_dict = copy.deepcopy(settings or {})
+    settings_dict, motion_info = normalize_analysis_settings(settings)
     settings_safe = _json_safe(settings_dict)
     analysis_version = str(settings_dict.get("analysis_version") or ANALYSIS_VERSION)
-    identifier = str(settings_dict.get("analysis_id") or "") or make_analysis_id(
+    explicit_id = str(settings_dict.get("analysis_id") or "")
+    identifier = explicit_id or make_analysis_id(
         ids, settings_dict, analysis_version=analysis_version
     )
     existing = store.get_analysis(identifier)
     if existing is not None:
+        existing_sources = [str(item) for item in (existing.get("source_ids") or [])]
+        existing_settings = (existing.get("params") or {}).get("settings")
+        if existing_sources != ids or canonical_json(_json_safe(existing_settings)) != canonical_json(settings_safe):
+            raise ExperimentError(
+                "ANALYSIS_ID_CONFLICT",
+                (
+                    f"Явно переданный идентификатор анализа '{identifier}' уже связан "
+                    "с другим набором входов или настроек; результат не перезаписан"
+                ),
+                "analysis_id",
+            )
         existing = copy.deepcopy(existing)
         existing["immutable"] = True
         existing["reused"] = True
+        tables = existing.get("tables") or {}
+        if "checksum" in tables:
+            existing.setdefault("checksum", tables["checksum"])
+        if "manifest" in tables:
+            existing.setdefault("manifest", copy.deepcopy(tables["manifest"]))
+        existing.setdefault("planning_calls", 0)
+        existing["independent_observations"] = len(
+            {str(item) for item in existing_sources}
+        )
         return existing
     observations: list[dict] = []
     for source_id in ids:
@@ -798,6 +1161,11 @@ def analyze(
                     version: result.get("metrics")
                     for version, result in (observation.get("processing") or {}).items()
                 },
+                "motion_metrics": {
+                    version: copy.deepcopy(result.get("motion_metrics"))
+                    for version, result in (observation.get("processing") or {}).items()
+                },
+                "channel_metadata": copy.deepcopy(observation.get("channel_metadata") or {}),
                 "parameter_verification": copy.deepcopy(
                     observation.get("raw_record", {}).get("parameter_verification") or {}
                 ),
@@ -827,7 +1195,7 @@ def analyze(
                         "status": observation.get("outcome", ""),
                     }
                 )
-    summaries = build_summary_tables(observations, settings_dict)
+    summaries = build_summary_tables(observations, settings_dict, analysis_id=identifier)
     tables: dict[str, Any] = {
         "runs": run_table,
         "timeseries": timeseries_rows,
@@ -836,6 +1204,9 @@ def analyze(
         "success_rates": summaries["success_rates"],
         "reliability": summaries["reliability"],
         "warmup_excluded": summaries["warmup_excluded"],
+        "motion_metrics": summaries["motion_metrics"],
+        "motion_samples": summaries["motion_samples"],
+        "motion_statistics": summaries["motion_statistics"],
         "joints_summary": [],
         "segments": [],
         "geometry": [],
@@ -845,12 +1216,17 @@ def analyze(
         for version, result in (observation.get("processing") or {}).items():
             tables["geometry"].append(
                 {
+                    "analysis_id": identifier,
                     "observation_id": observation["observation_id"],
+                    "run_id": observation.get("run_id", ""),
+                    "source_id": observation.get("source_id", ""),
                     "version": version,
+                    "processing_version": observation.get("processing_version", ""),
                     "clearance": copy.deepcopy(result.get("clearance")),
                     "tcp": copy.deepcopy(result.get("tcp")),
                     "singularities": copy.deepcopy(result.get("singularities")),
                     "accuracy": copy.deepcopy(result.get("accuracy")),
+                    "motion_metrics": copy.deepcopy(result.get("motion_metrics")),
                     "validation": copy.deepcopy((observation.get("validation") or {}).get(version)),
                 }
             )
@@ -969,6 +1345,8 @@ def analyze(
         {str(item.get("run_id") or item.get("source_id")) for item in observations}
     )
     saved["planning_calls"] = 0
+    saved["motion_settings_id"] = motion_info["settings_id"]
+    saved["effective_settings"] = copy.deepcopy(settings_safe)
     return saved
 
 
@@ -1003,11 +1381,14 @@ def export_analysis_table_csv(analysis: dict, name: str) -> str:
 
 __all__ = [
     "ANALYSIS_VERSION",
+    "MOTION_PROCESSING_VERSION",
     "make_analysis_id",
+    "normalize_analysis_settings",
     "collect_observations",
     "analyze",
     "summarize_runs",
     "build_summary_tables",
+    "build_motion_tables",
     "analysis_table",
     "export_analysis_table_csv",
 ]

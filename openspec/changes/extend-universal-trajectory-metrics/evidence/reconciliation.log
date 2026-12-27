@@ -1,0 +1,21 @@
+Журнал сверки: новая попытка, повторный анализ, импорт и сохранность архива
+snapshot_unchanged=True
+run_unchanged=True
+old_archive_unchanged=True
+old_archive_valid=True
+old_analysis_unchanged=True
+new_archive_valid=True
+repeated_reused=True repeated_id_equal=True checksum_equal=True
+planning_calls=0 execution_commands=0
+swept_volume_new=True value=0.024096000000000003
+swept_volume_import_available=False reason=объём движения недоступен: отсутствует подтверждённая модель попытки и её геометрия
+import_max_delta=1.887379141862766e-15
+archive_json_motion_metrics_len=20
+archive_csv_motion_metrics_lines=21
+metric=tcp_linear_jerk_peak_m_s3 new=0.6708203932499401 import=0.6708203932499384 delta=1.7763568394002505e-15 import_reason=
+metric=tcp_linear_jerk_mean_m_s3 new=0.6708203932499402 import=0.6708203932499384 delta=1.887379141862766e-15 import_reason=
+metric=tcp_linear_jerk_squared_integral_m2_s5 new=0.09000000000000087 import=0.0900000000000004 delta=4.718447854656915e-16 import_reason=
+metric=tcp_angular_acceleration_peak_rad_s2 new=0.0 import=0.0 delta=0.0 import_reason=
+metric=tcp_angular_acceleration_rms_rad_s2 new=0.0 import=0.0 delta=0.0 import_reason=
+metric=elbow_max_deviation_m new=0.06 import=0.06 delta=0.0 import_reason=
+metric=max_clearance_m new=0.08 import=0.08 delta=0.0 import_reason=

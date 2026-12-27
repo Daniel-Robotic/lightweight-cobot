@@ -3,6 +3,16 @@
 Модуль работает с локальной копией снимка сцены и не изменяет живую сцену.
 Все линейные величины выражены в метрах, угловые — в радианах. Отсутствующие
 измерения получают причину и не заменяются нулями.
+
+Условия применимости производных TCP: временные метки нормализуются из
+``time_from_start_s`` и ROS ``time_from_start`` (секунды и наносекунды),
+расхождение двух форм свыше 1 нс считается ошибкой времени; метки должны
+быть конечными, строго возрастающими и не заменяться индексом точки.
+Ориентации приводятся к единичной норме в порядке ``xyzw``, смена знака
+кватерниона не влияет на результат. Векторное угловое ускорение требует не
+менее трёх точек и неоднозначности оси при угле π, линейный рывок — не менее
+четырёх точек с реальными временами. Геометрические оценки (отклонение
+локтя, максимум зазора) сохраняются независимо от ошибки временной сетки.
 """
 
 from __future__ import annotations
@@ -12,6 +22,9 @@ import math
 from typing import Any, Callable, Iterable, Optional
 
 import numpy as np
+
+from . import motion
+from .motion import weighted_derivative_summary
 
 
 DEFAULT_THRESHOLDS = (0.01, 0.05, 0.10)
@@ -205,11 +218,9 @@ def tcp_metrics(
     items = points if isinstance(points, (list, tuple)) else []
     if not items and positions is None:
         raise GeometryError("INVALID_TCP_POINTS", "Не переданы точки TCP")
-    times: list[float] = []
     pos_list: list[np.ndarray] = []
     quat_list: list[Optional[np.ndarray]] = []
     count = len(positions) if positions is not None else len(items)
-    times_ok = True
     for index in range(count):
         item = items[index] if index < len(items) else None
         if positions is not None:
@@ -248,14 +259,19 @@ def tcp_metrics(
                         if quat is not None:
                             break
         quat_list.append(quat)
-        t = _time_of(item, fallback=None) if item is not None else None
-        if t is None:
-            t = float(index) * float(settings.get("default_step_s", 1.0))
-            times_ok = False
-        times.append(float(t))
-    for index in range(1, len(times)):
-        if times[index] <= times[index - 1]:
-            times_ok = False
+    time_grid = motion.normalize_time_grid(items[:count]) if positions is None else motion.normalize_time_grid(items[:count]) if items else {
+        "available": False,
+        "times": [],
+        "reason": "временные метки не переданы",
+        "reason_code": "time_missing",
+        "index": 0,
+    }
+    times_ok = bool(time_grid.get("available"))
+    times = [float(value) for value in (time_grid.get("times") or [])] if times_ok else []
+    time_reason = str(time_grid.get("reason") or "")
+    time_index = time_grid.get("index")
+    if time_reason and time_index is not None and f" точке {time_index}" not in time_reason:
+        time_reason = f"{time_reason} (точка {time_index})"
     orientation_values: list[Optional[float]] = [None]
     orientation_increments: list[float] = []
     for index in range(1, count):
@@ -269,6 +285,29 @@ def tcp_metrics(
             orientation_values = []
             break
     total_angle = sum(orientation_increments) if orientation_increments else None
+    if positions is None:
+        analysis_points = items[:count]
+    else:
+        analysis_points = [
+            {
+                "index": index,
+                "time_from_start_s": times[index] if times_ok and index < len(times) else None,
+                "tcp_position": positions[index],
+                "tcp_orientation": orientations[index] if orientations is not None else None,
+            }
+            for index in range(count)
+        ]
+    angular_acceleration = motion.angular_acceleration_metrics(
+        analysis_points,
+        frame_id=frame_id,
+        quaternion_order=str(settings.get("quaternion_order") or "xyzw"),
+        time_result=time_grid,
+    )
+    linear_jerk = motion.linear_jerk_metrics(
+        analysis_points,
+        frame_id=frame_id,
+        time_result=time_grid,
+    )
     # Позиции уже проверены и нормализованы в pos_list.
     return _tcp_payload(
         frame_id=frame_id,
@@ -279,6 +318,9 @@ def tcp_metrics(
         orientation_angle_total=total_angle,
         orientation_angle_increments=orientation_increments,
         settings=settings,
+        time_reason=time_reason,
+        angular_acceleration=angular_acceleration,
+        linear_jerk=linear_jerk,
     )
 
 
@@ -292,6 +334,9 @@ def _tcp_payload(
     orientation_angle_total: Optional[float],
     orientation_angle_increments: list[float],
     settings: dict,
+    time_reason: str = "",
+    angular_acceleration: Optional[dict] = None,
+    linear_jerk: Optional[dict] = None,
 ) -> dict:
     """Собирает показатели TCP после извлечения массивов."""
     path_length = 0.0
@@ -331,20 +376,28 @@ def _tcp_payload(
             "duration_s": "с",
             "velocity": "м/с",
             "acceleration": "м/с²",
+            "jerk": "м/с³",
             "angle": "рад",
             "angular_velocity": "рад/с",
             "angular_acceleration": "рад/с²",
         },
     }
     if not has_valid_time:
+        reason = time_reason or "временные метки отсутствуют или не возрастают"
         result["linear"] = {
             "available": False,
-            "reason": "временные метки отсутствуют или не возрастают",
+            "reason": reason,
         }
         result["angular"] = {
             "available": False,
-            "reason": "временные метки отсутствуют или не возрастают",
+            "reason": reason,
         }
+        if angular_acceleration is not None:
+            result["angular"]["angular_acceleration"] = angular_acceleration
+            result["angular_acceleration"] = angular_acceleration
+        if linear_jerk is not None:
+            result["linear"]["jerk"] = linear_jerk
+            result["linear_jerk"] = linear_jerk
         return result
     linear = _derivative_stats(positions, times, "linear")
     result["linear"] = {
@@ -380,7 +433,7 @@ def _tcp_payload(
             dt = times[i + 1] - times[i]
             if dt > 0:
                 angular_rates.append(abs(orientation_angle_increments[i]) / dt)
-        result["angular"] = {
+        angular_block = {
             "available": True,
             "peak_angular_velocity_rad_s": max(angular_rates, default=0.0),
             "mean_angular_velocity_rad_s": (
@@ -390,16 +443,54 @@ def _tcp_payload(
                 math.sqrt(sum(v * v for v in angular_rates) / len(angular_rates))
                 if angular_rates else None
             ),
-            "angular_acceleration": {
+            "angular_acceleration": angular_acceleration or {
                 "available": False,
                 "reason": "недостаточно измерений для оценки углового ускорения",
             },
         }
+        result["angular"] = angular_block
     else:
         result["angular"] = {
             "available": False,
             "reason": "ориентация или временная шкала недоступна",
         }
+        if angular_acceleration is not None:
+            result["angular"]["angular_acceleration"] = angular_acceleration
+    if angular_acceleration is not None:
+        result["angular_acceleration"] = angular_acceleration
+    if linear_jerk is not None:
+        result["linear"]["jerk"] = linear_jerk
+        result["linear_jerk"] = linear_jerk
+    result["motion_scalars"] = {
+        "tcp_angular_acceleration_peak_rad_s2": (
+            angular_acceleration.get("peak")
+            if angular_acceleration and angular_acceleration.get("available") else None
+        ),
+        "tcp_angular_acceleration_mean_rad_s2": (
+            angular_acceleration.get("mean")
+            if angular_acceleration and angular_acceleration.get("available") else None
+        ),
+        "tcp_angular_acceleration_rms_rad_s2": (
+            angular_acceleration.get("rms")
+            if angular_acceleration and angular_acceleration.get("available") else None
+        ),
+        "tcp_linear_jerk_peak_m_s3": (
+            linear_jerk.get("peak")
+            if linear_jerk and linear_jerk.get("available") else None
+        ),
+        "tcp_linear_jerk_mean_m_s3": (
+            linear_jerk.get("mean")
+            if linear_jerk and linear_jerk.get("available") else None
+        ),
+        "tcp_linear_jerk_rms_m_s3": (
+            linear_jerk.get("rms")
+            if linear_jerk and linear_jerk.get("available") else None
+        ),
+        "tcp_linear_jerk_squared_integral_m2_s5": (
+            linear_jerk.get("integral_square")
+            if linear_jerk and linear_jerk.get("available") else None
+        ),
+    }
     return result
 
 
@@ -630,7 +721,16 @@ def clearance_metrics(
                 "reason": "все измерения отсутствуют или служебные значения исключены",
                 "missing_indices": missing_indices,
                 "valid_count": 0,
+                "used_count": 0,
+                "missing_count": len(missing_indices),
+                "skipped_count": len(missing_indices),
                 "sample_count": len(values),
+                "start_distance_m": None,
+                "end_distance_m": None,
+                "minimum_m": None,
+                "maximum_m": None,
+                "maximum_index": None,
+                "maximum_time_s": None,
                 "measurement_resolution_m": measurement_resolution_m,
                 "method": method,
                 "collision_source": "collision_check" if source_collision else "distance_zero_only",
@@ -642,6 +742,7 @@ def clearance_metrics(
         min_index_in_valid = int(np.argmin(arr))
         min_index = next(i for i in range(len(clean)) if clean[i] == min_value)
         max_value = float(np.max(arr))
+        max_index = next(i for i in range(len(clean)) if clean[i] == max_value)
         mean_value = float(np.mean(arr))
         median_value = float(np.median(arr))
         # Линейные квантили с индексом (n-1)p.
@@ -676,7 +777,9 @@ def clearance_metrics(
             "available": True,
             "sample_count": len(values),
             "valid_count": len(valid_values),
+            "used_count": len(valid_values),
             "missing_count": len(missing_indices),
+            "skipped_count": len(missing_indices),
             "missing_indices": missing_indices,
             "measurement_resolution_m": measurement_resolution_m,
             "method": method,
@@ -687,6 +790,8 @@ def clearance_metrics(
             "minimum_index": min_index,
             "minimum_time_s": parsed_times[min_index] if min_index < len(parsed_times) else None,
             "maximum_m": max_value,
+            "maximum_index": max_index,
+            "maximum_time_s": parsed_times[max_index] if max_index < len(parsed_times) else None,
             "mean_m": mean_value,
             "median_m": median_value,
             "p05_m": quantile(0.05),
@@ -716,6 +821,7 @@ def clearance_metrics(
     return {
         "environment": environment,
         "self_collisions": self_block,
+        "max_clearance_m": environment.get("maximum_m") if environment.get("available") else None,
         "measurement_resolution_m": measurement_resolution_m,
         "warning": "между точками дискретной проверки безопасность не гарантируется",
         "units": {"distance": "м", "time": "с"},
@@ -1041,4 +1147,18 @@ __all__ = [
     "deviation_from_reference",
     "accuracy_metrics",
     "evaluate_geometry_batch",
+    "normalize_time_grid",
+    "angular_acceleration_metrics",
+    "linear_jerk_metrics",
+    "elbow_deviation_metrics",
+    "max_clearance_metrics",
+    "compute_motion_metrics",
+    "weighted_derivative_summary",
 ]
+
+normalize_time_grid = motion.normalize_time_grid
+angular_acceleration_metrics = motion.angular_acceleration_metrics
+linear_jerk_metrics = motion.linear_jerk_metrics
+elbow_deviation_metrics = motion.elbow_deviation_metrics
+max_clearance_metrics = motion.max_clearance_metrics
+compute_motion_metrics = motion.compute_motion_metrics

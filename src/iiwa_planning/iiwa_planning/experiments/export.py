@@ -38,6 +38,12 @@ DEFAULT_TOLERANCES = {
     "integrals": 1e-6,
     "clearance_m": 1e-9,
     "angle_rad": 1e-9,
+    "elbow_max_deviation_m": 1e-6,
+    "max_clearance_m": 1e-9,
+    "swept_volume_m3": 1e-12,
+    "tcp_angular_acceleration_rad_s2": 1e-6,
+    "tcp_linear_jerk_m_s3": 1e-6,
+    "tcp_linear_jerk_squared_integral_m2_s5": 1e-6,
 }
 
 METRIC_DEFINITIONS = {
@@ -100,6 +106,66 @@ METRIC_DEFINITIONS = {
         "scope": "кинематический интеграл квадратов рывка",
         "formula": "I_j = Σ_k Δt_k Σ_j j_{k,j}², рывок постоянен на интервале",
         "version": "experiment-metric-1",
+    },
+    "elbow_max_deviation_m": {
+        "unit": "м",
+        "scope": "максимальное отклонение центра joint4 от отрезка между крайними положениями версии",
+        "formula": "max_i ‖r_i − u·clamp((r_i·u)/(u·u),0,1)‖, u=E_last−E_first; при ‖u‖≤10⁻¹² м ‖r_i‖",
+        "version": "experiment-metric-2",
+    },
+    "max_clearance_m": {
+        "unit": "м",
+        "scope": "максимум environment.maximum_m по версии; самоколлизии отдельно",
+        "formula": "max действительных расстояний окружения; служебные значения ≥10⁹ и пропуски исключены",
+        "version": "experiment-metric-2",
+    },
+    "swept_volume_m3": {
+        "unit": "м³",
+        "scope": "опциональный объём объединения занятых ячеек подвижных звеньев и инструмента",
+        "formula": "V=N·h³; центр ячейки origin+h·(index+0.5) внутри замкнутого тела; приближённая оценка",
+        "version": "experiment-metric-2",
+    },
+    "tcp_angular_acceleration_peak_rad_s2": {
+        "unit": "рад/с²",
+        "scope": "пик нормы векторного углового ускорения TCP в неподвижных осях",
+        "formula": "ω=log(R[i+1]R[i]ᵀ)/Δt; α=(ω[i+1]−ω[i])/(m[i+1]−m[i]); peak=max‖α‖",
+        "version": "experiment-metric-2",
+    },
+    "tcp_angular_acceleration_mean_rad_s2": {
+        "unit": "рад/с²",
+        "scope": "взвешенное среднее нормы углового ускорения TCP",
+        "formula": "Σ w‖α‖/Σ w, w=(t[i+2]−t[i])/2",
+        "version": "experiment-metric-2",
+    },
+    "tcp_angular_acceleration_rms_rad_s2": {
+        "unit": "рад/с²",
+        "scope": "взвешенный RMS нормы углового ускорения TCP",
+        "formula": "√(Σ w‖α‖²/Σ w)",
+        "version": "experiment-metric-2",
+    },
+    "tcp_linear_jerk_peak_m_s3": {
+        "unit": "м/с³",
+        "scope": "пик нормы линейного рывка TCP",
+        "formula": "Dₖ[i]=(Dₖ₋₁[i+1]−Dₖ₋₁[i])/(t[i+k]−t[i]); j=6D₃; peak=max‖j‖",
+        "version": "experiment-metric-2",
+    },
+    "tcp_linear_jerk_mean_m_s3": {
+        "unit": "м/с³",
+        "scope": "взвешенное среднее нормы линейного рывка TCP",
+        "formula": "Σ w‖j‖/Σ w, w=(t[i+3]−t[i])/3",
+        "version": "experiment-metric-2",
+    },
+    "tcp_linear_jerk_rms_m_s3": {
+        "unit": "м/с³",
+        "scope": "взвешенный RMS нормы линейного рывка TCP",
+        "formula": "√(Σ w‖j‖²/Σ w)",
+        "version": "experiment-metric-2",
+    },
+    "tcp_linear_jerk_squared_integral_m2_s5": {
+        "unit": "м²/с⁵",
+        "scope": "взвешенный интеграл квадрата нормы линейного рывка TCP",
+        "formula": "Σ w‖j‖², w=(t[i+3]−t[i])/3; покрытие — сумма весов",
+        "version": "experiment-metric-2",
     },
 }
 
@@ -415,6 +481,38 @@ def _suite_rows(tables: dict) -> dict[str, tuple[list[str], list[dict]]]:
             ],
             joints_summary,
         ),
+        "motion_metrics": (
+            [
+                "analysis_id", "observation_id", "run_id", "source_id", "kind",
+                "series_id", "experiment_id", "operation_id", "case_id",
+                "pipeline", "planner_id", "variant_id", "source", "scene_version",
+                "processing_version", "trajectory_version", "version",
+                "metric_version", "frame_id", "settings_id", "metric", "unit",
+                "available", "value", "reason", "reason_code", "method", "parameters",
+            ],
+            tables.get("motion_metrics") or [],
+        ),
+        "motion_samples": (
+            [
+                "analysis_id", "observation_id", "run_id", "source_id", "version",
+                "trajectory_version", "processing_version", "kind", "start_index",
+                "end_index", "time_s", "weight_s", "x", "y", "z", "norm", "unit",
+                "frame_id", "method", "settings_id",
+            ],
+            tables.get("motion_samples") or [],
+        ),
+        "motion_statistics": (
+            [
+                "analysis_id", "operation_id", "case_id", "conditions", "pipeline",
+                "planner_id", "variant_id", "source", "scene_version",
+                "processing_version", "trajectory_version", "method",
+                "settings_id", "metric", "unit", "n", "missing", "mean", "median",
+                "minimum", "maximum", "q25", "q50", "q75", "p95", "count",
+                "available_count", "missing_count", "run_ids", "all_run_ids",
+                "missing_run_ids", "warmup_excluded_run_ids", "statistics",
+            ],
+            tables.get("motion_statistics") or [],
+        ),
     }
 
 
@@ -585,13 +683,20 @@ def _archive_files(
     run_ids = [str(run.get("run_id")) for run in runs]
     observations = collect_observations(run_ids, {}, store=store) if run_ids else []
     settings = {"experiment_id": str(meta.get("experiment_id", "")), "series_id": str(meta.get("series_id", ""))}
-    tables = copy.deepcopy(analysis_tables) if analysis_tables else build_summary_tables(observations, settings)
+    tables = copy.deepcopy(analysis_tables) if analysis_tables else build_summary_tables(
+        observations,
+        settings,
+        analysis_id=str(meta.get("analysis_id") or ""),
+    )
     tables.setdefault("summary_mean", [])
     tables.setdefault("statistics", [])
     tables.setdefault("success_rates", [])
     tables.setdefault("comparisons", [])
     tables.setdefault("joints_summary", [])
     tables.setdefault("segments", [])
+    tables.setdefault("motion_metrics", [])
+    tables.setdefault("motion_samples", [])
+    tables.setdefault("motion_statistics", [])
     if not tables.get("joints_summary"):
         joint_rows = []
         for observation in observations:
@@ -778,6 +883,12 @@ def _archive_files(
         if name == "joints_summary" and not rows:
             rows = joints_rows
         files[f"summary/{name}.csv"] = _csv_bytes(columns, rows)
+    # JSON выбранного анализа — в составе архива для внешней обработки.
+    if analysis_tables or meta.get("analysis_id"):
+        for name in ("motion_metrics", "motion_samples", "motion_statistics"):
+            files[f"analysis/{name}.json"] = _strict_dumps(
+                _sanitize(tables.get(name) or [], store=store), indent=2
+            )
     # Словарь метрик и манифест файлов.
     manifest = [
         {

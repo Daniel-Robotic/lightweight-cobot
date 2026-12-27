@@ -226,6 +226,9 @@ def group_observations(
             "segment": str(record.get("segment") or ""),
             "joint": str(record.get("joint") or ""),
             "processing_version": str(record.get("processing_version") or record.get("metric_version") or record.get("run_version") or ""),
+            "trajectory_version": str(record.get("trajectory_version") or record.get("version") or ""),
+            "method": str(record.get("method") or ""),
+            "settings_id": str(record.get("settings_id") or ""),
         }
         import json
 
